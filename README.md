@@ -2,7 +2,7 @@
 
 # meta-erp
 
-### A 4.5 MB, zero-dependency, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
+### A ~5 MB, zero-dependency, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -47,7 +47,7 @@ cargo run -- --seed
 |  | 1C:Enterprise | Odoo | Heavy ERPs | **meta-erp** |
 |---|---|---|---|---|
 | Setup | Server + DB + licenses | Server + PostgreSQL + Docker | Weeks of consultants | **One binary, `./meta-erp --seed`** |
-| Size | Hundreds of MB | Hundreds of MB | GBs | **4.5 MB** |
+| Size | Hundreds of MB | Hundreds of MB | GBs | **~5 MB** |
 | License | Proprietary, expensive | Open Core (paid modules) | Proprietary | **MIT** |
 | Business logic | Built-in language | Python modules | Custom code | **YAML metadata + Rhai scripts** |
 | Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file** |
@@ -190,11 +190,27 @@ registers:
 - **Built-in MCP server** — AI agents (Cursor, Claude Desktop, Windsurf)
   can read the schema, list records, check stock, read the latest price,
   and create + post documents from natural language.
+- **Auth & RBAC** — declare `roles:` in `schema.yaml` (e.g. `admin`
+  with `*` / `*`, `cashier` with products read + sales invoices only).
+  Login at `/login` (cookie session) or `POST /api/login`
+  (`Authorization: Bearer <token>`); forbidden actions return 403.
+  Passwords are Argon2 hashes in `_users`. **No `roles:` = open mode**
+  (backward compatible). MCP mode is a trusted local channel, no auth.
+  Default users are `admin/admin` and `cashier/cashier` — **change the
+  passwords after the first login** (they are seeded only for roles the
+  schema defines).
+- **Scheduled jobs** — declare `jobs:` in `schema.yaml`: a `backup`
+  job (`VACUUM INTO` a timestamped copy in `backups/`, no server stop)
+  or a `script` job (a read-only Rhai script, e.g. low-stock check).
+  Every run is recorded in `_job_runs` and visible in the UI's
+  **Scheduled jobs** page; `GET /api/jobs`, `POST /api/jobs/<name>/run`.
 - **Real-world templates** — `examples/retail-shop` (with customer
-  returns) and `examples/service-center` (spare parts; its register's item
-  dimension is `part`, proving the engine is generic).
+  returns), `examples/service-center` (spare parts; its register's item
+  dimension is `part`, proving the engine is generic) and
+  `examples/rbac-shop` (roles + jobs enabled: admin/admin and
+  cashier/cashier).
 - **Demo data** — `--seed` fills an empty database with a small shop.
-- **Tiny** — 4.5 MB release binary, zero external dependencies.
+- **Tiny** — ~5 MB release binary, zero external dependencies.
 
 ## AI & MCP Integration
 
@@ -274,7 +290,11 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 | `GET /api/reports/stock` | Current balances (`SUM(quantity)` by item × warehouse) |
 | `GET /api/registers/{name}/latest?{dimension}={value}` | Newest record of an information register for the filter |
 | `GET /api/schema` | The loaded metadata as JSON |
+| `POST /api/login` | Log in: `{"username", "password"}` → `{token, username, role}` |
+| `GET /api/jobs` | Scheduled jobs with each job's latest run |
+| `POST /api/jobs/{name}/run` | Run a job now (200 with `{job, status, output, run}`) |
 | `GET /ui/dashboard` | Dashboard (counts + stock cards) |
+| `GET /ui/jobs` | Scheduled jobs page (jobs + run history) |
 
 ## Development
 
@@ -282,8 +302,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (67 checks) — must pass
-cargo build --release        # 4.5 MB binary
+./smoke-test.sh              # full end-to-end suite (92 checks) — must pass
+cargo build --release        # ~5 MB binary
 ```
 
 The rules for adding a new business module (Cash, Payroll, CRM) live in

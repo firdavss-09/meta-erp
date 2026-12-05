@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 /// Whole metadata file: catalogs, documents, registers, enums.
 /// (v0.2.0: `enums` + register `type`/`periodic` are optional — old
 /// schemas without them keep working exactly as before.)
+/// (v0.2.0, part 2: `roles` and `jobs` are optional too — a schema
+/// without `roles:` runs in open mode, exactly like v0.1.0.)
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Schema {
     #[serde(default)]
@@ -13,6 +15,10 @@ pub struct Schema {
     pub registers: Vec<RegisterDef>,
     #[serde(default)]
     pub enums: Vec<EnumDef>,
+    #[serde(default)]
+    pub roles: Vec<RoleDef>,
+    #[serde(default)]
+    pub jobs: Vec<JobDef>,
 }
 
 impl Schema {
@@ -20,6 +26,83 @@ impl Schema {
     pub fn find_enum(&self, name: &str) -> Option<&EnumDef> {
         self.enums.iter().find(|e| e.name.eq_ignore_ascii_case(name))
     }
+
+    /// Auth is on only when the schema declares at least one role.
+    /// Without `roles:` the system runs in open mode (v0.1.0 behavior).
+    pub fn auth_enabled(&self) -> bool {
+        !self.roles.is_empty()
+    }
+
+    /// Find a role by name (case-insensitive).
+    pub fn find_role(&self, name: &str) -> Option<&RoleDef> {
+        self.roles.iter().find(|r| r.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Does the named role allow this (entity, action)?
+    /// An unknown role allows nothing.
+    pub fn role_allows(&self, role_name: &str, entity: &str, action: &str) -> bool {
+        let Some(role) = self.find_role(role_name) else {
+            return false;
+        };
+        role.can(entity, action)
+    }
+}
+
+/// One role: a name plus the (entity, action) pairs it may do.
+/// `entity: "*"` means every entity; an action `"*"` means every action.
+/// Actions: read, create, post, unpost, run (scheduled jobs).
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct RoleDef {
+    pub name: String,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+}
+
+impl RoleDef {
+    pub fn can(&self, entity: &str, action: &str) -> bool {
+        self.permissions.iter().any(|p| {
+            (p.entity == "*" || p.entity.eq_ignore_ascii_case(entity))
+                && p
+                    .actions
+                    .iter()
+                    .any(|a| a == "*" || a.eq_ignore_ascii_case(action))
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct Permission {
+    pub entity: String,
+    #[serde(default)]
+    pub actions: Vec<String>,
+}
+
+/// One scheduled job (step 7.4). `type: backup` copies the SQLite file;
+/// `type: script` runs a Rhai script in the background.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct JobDef {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub job_type: JobType,
+    /// Script jobs only: path to the .rhai file, relative to the
+    /// schema directory (e.g. `scripts/low_stock_check.rhai`).
+    #[serde(default)]
+    pub script: Option<String>,
+    /// How often the job runs, in seconds (default 3600).
+    #[serde(default = "default_job_interval")]
+    pub interval_seconds: u64,
+}
+
+fn default_job_interval() -> u64 {
+    3600
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum JobType {
+    #[default]
+    Backup,
+    Script,
 }
 
 /// One enumeration: a closed set of allowed string values.
@@ -172,6 +255,28 @@ fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
     for r in &schema.registers {
         check_fields(&r.dimensions)?;
         check_fields(&r.resources)?;
+    }
+    // Roles: unique names.
+    let mut seen_roles: HashSet<String> = HashSet::new();
+    for role in &schema.roles {
+        if !seen_roles.insert(role.name.to_lowercase()) {
+            anyhow::bail!("duplicate role '{}'", role.name);
+        }
+    }
+    // Jobs: unique names; a script job must name its script.
+    let mut seen_jobs: HashSet<String> = HashSet::new();
+    for job in &schema.jobs {
+        if !seen_jobs.insert(job.name.to_lowercase()) {
+            anyhow::bail!("duplicate job '{}'", job.name);
+        }
+        if job.job_type == JobType::Script
+            && job.script.as_deref().unwrap_or("").is_empty()
+        {
+            anyhow::bail!("script job '{}' has no `script:` path", job.name);
+        }
+        if job.interval_seconds == 0 {
+            anyhow::bail!("job '{}' has interval_seconds 0", job.name);
+        }
     }
     Ok(())
 }

@@ -1,12 +1,13 @@
 # examples/ — ready business configurations
 
-Two complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
+Three complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
 — copy one as the starting point for a new business, or run it as-is:
 
 | Config | What it is | Interesting bit |
 |---|---|---|
 | [retail-shop/](retail-shop/) | Small shop + warehouse | Adds a third document: **customer return** (stock back in) |
 | [service-center/](service-center/) | Service/repair center + spare parts | The stock register's item dimension is **`part`**, not `product` — the engine is generic |
+| [rbac-shop/](rbac-shop/) | Same shop, with **roles + jobs** | RBAC (`admin` / `cashier`) and scheduled jobs (hourly backup, low-stock check every 5 s for the demo) |
 
 ## Run one
 
@@ -14,11 +15,13 @@ Two complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
 DATABASE_URL=sqlite:retail.db cargo run -- examples/retail-shop/schema.yaml
 # or
 DATABASE_URL=sqlite:service.db cargo run -- examples/service-center/schema.yaml
+# or (RBAC demo: browser redirects to /login; default users admin/admin, cashier/cashier)
+DATABASE_URL=sqlite:rbac.db PORT=3004 cargo run -- --seed examples/rbac-shop/schema.yaml
 ```
 
 Scripts live next to the schema file (`{config}/scripts/`), so the
 examples work without any code changes. The smoke test (`./smoke-test.sh`)
-runs both configs end-to-end.
+runs all three configs end-to-end.
 
 ## Make your own
 

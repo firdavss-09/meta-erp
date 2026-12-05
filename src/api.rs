@@ -20,6 +20,10 @@ pub struct ApiState {
     pub pool: SqlitePool,
     /// Directory holding the posting scripts ({doc}.rhai) — next to schema.yaml.
     pub scripts_dir: std::path::PathBuf,
+    /// Server-side sessions (step 7.3): token -> user.
+    pub sessions: crate::auth::Sessions,
+    /// SQLite file path (from DATABASE_URL), for the backup job.
+    pub database_path: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -211,4 +215,41 @@ pub async fn latest_register_row(
             ))
         })?;
     Ok(Json(row))
+}
+
+// ---------------------------------------------------------------------------
+// Step 7.4 — scheduled jobs.
+// ---------------------------------------------------------------------------
+
+/// GET /api/jobs — every job in the schema with its latest run (or null).
+pub async fn list_jobs(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
+    let jobs = crate::jobs::list_jobs(&state).await?;
+    Ok(Json(json!(jobs)))
+}
+
+/// POST /api/jobs/{name}/run — run one job right now and return its
+/// run record. The job's own outcome is in `status` (ok/error);
+/// the HTTP status is 200 whenever the run was recorded.
+pub async fn run_job_now(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let job = state
+        .schema
+        .jobs
+        .iter()
+        .find(|j| j.name.eq_ignore_ascii_case(&name))
+        .ok_or_else(|| ApiError::not_found(format!("job '{}' not found", name)))?
+        .clone();
+    let (status, output) = crate::jobs::run_job(&state, &job).await;
+    let last = crate::jobs::recent_runs(&state, 1)
+        .await?
+        .into_iter()
+        .next();
+    Ok(Json(json!({
+        "job": job.name,
+        "status": status,
+        "output": output,
+        "run": last,
+    })))
 }

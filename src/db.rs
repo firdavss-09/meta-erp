@@ -84,6 +84,31 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
         ensure_register_document_type(pool, &register.name).await?;
     }
 
+    // System tables (step 7.3 + 7.4): users and job-run history.
+    // They are not in schema.yaml — they belong to the engine itself.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _users (
+           id TEXT PRIMARY KEY,
+           username TEXT UNIQUE NOT NULL,
+           password_hash TEXT NOT NULL,
+           role TEXT NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _job_runs (
+           id TEXT PRIMARY KEY,
+           job_name TEXT NOT NULL,
+           started_at TEXT NOT NULL,
+           finished_at TEXT NOT NULL,
+           status TEXT NOT NULL,
+           output TEXT NOT NULL DEFAULT ''
+         )",
+    )
+    .execute(pool)
+    .await?;
+
     Ok(())
 }
 
@@ -467,17 +492,21 @@ pub async fn latest_info_row(
 }
 
 /// All rows of an information register, newest first — the snapshot
-/// Rhai `get_latest` reads from during a posting (inside the same
+/// Rhai `get_latest` reads from (during a posting, inside the same
 /// transaction, so the script sees the pre-posting state).
-pub async fn load_info_rows(
-    tx: &mut Tx<'_>,
+/// Works with a pool or inside a transaction (generic executor).
+pub async fn load_info_rows<'e, E>(
+    executor: E,
     register: &crate::metadata::RegisterDef,
-) -> Result<Vec<JsonValue>, ApiError> {
+) -> Result<Vec<JsonValue>, ApiError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     let rows = sqlx::query(&format!(
         "SELECT * FROM register_{} ORDER BY date DESC, rowid DESC",
         register.name
     ))
-    .fetch_all(&mut **tx)
+    .fetch_all(executor)
     .await?;
     Ok(rows.iter().map(row_to_json).collect())
 }

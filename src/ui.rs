@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{Form, Path, Query, State},
+    extract::{Extension, Form, Path, Query, State},
     response::Html,
     Json,
 };
@@ -14,7 +14,7 @@ use crate::metadata::{EntityDef, EntityKind, FieldDef, Schema};
 use crate::values::{coerce_str, DynValue};
 
 /// Minimal HTML escaping — values from the DB must never break the page.
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -51,20 +51,46 @@ fn fmt_value(col: &str, value: &JsonValue) -> String {
 }
 
 /// GET /ui/menu — left sidebar: all catalogs, documents, registers + reports.
-pub async fn menu(State(state): State<ApiState>) -> Html<String> {
+/// Step 7.3: in auth mode only the entities this user may read are shown.
+pub async fn menu(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
+) -> Html<String> {
     let schema = &state.schema;
     let mut out = String::new();
     out.push_str(
         "<div class=\"space-y-4 text-sm\">\
          <a href=\"#\" class=\"block px-2 py-2 rounded bg-slate-800 text-white font-semibold\" hx-get=\"/ui/dashboard\" hx-target=\"#content\">Dashboard</a>",
     );
-    out.push_str(&group_html(schema, "Catalogs", &schema.catalogs.iter().map(|c| (c.name.clone(), c.label.clone())).collect::<Vec<_>>()));
-    out.push_str(&group_html(schema, "Documents", &schema.documents.iter().map(|d| (d.name.clone(), d.label.clone())).collect::<Vec<_>>()));
-    out.push_str(&group_html(schema, "Registers", &schema.registers.iter().map(|r| (r.name.clone(), r.label.clone())).collect::<Vec<_>>()));
-    out.push_str(
-        "<div><h3 class=\"font-semibold text-slate-500 uppercase text-xs mb-1\">Reports</h3>\
-         <a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/reports/stock\" hx-target=\"#content\">Stock balances</a></div>",
+    let visible = |items: Vec<(String, String)>| -> Vec<(String, String)> {
+        items
+            .into_iter()
+            .filter(|(name, _)| auth.can(schema, name, "read"))
+            .collect()
+    };
+    out.push_str(&group_html(schema, "Catalogs", &visible(schema.catalogs.iter().map(|c| (c.name.clone(), c.label.clone())).collect::<Vec<_>>())));
+    out.push_str(&group_html(schema, "Documents", &visible(schema.documents.iter().map(|d| (d.name.clone(), d.label.clone())).collect::<Vec<_>>())));
+    out.push_str(&group_html(schema, "Registers", &visible(schema.registers.iter().map(|r| (r.name.clone(), r.label.clone())).collect::<Vec<_>>())));
+    let mut reports = String::from(
+        "<div><h3 class=\"font-semibold text-slate-500 uppercase text-xs mb-1\">Reports</h3>",
     );
+    let stock_name = crate::metadata::stock_register(schema).map(|r| r.name);
+    if stock_name
+        .as_deref()
+        .map(|n| auth.can(schema, n, "read"))
+        .unwrap_or(true)
+    {
+        reports.push_str(
+            "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/reports/stock\" hx-target=\"#content\">Stock balances</a>",
+        );
+    }
+    if auth.can(schema, "jobs", "read") {
+        reports.push_str(
+            "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/jobs\" hx-target=\"#content\">Scheduled jobs</a>",
+        );
+    }
+    reports.push_str("</div>");
+    out.push_str(&reports);
     out.push_str("</div>");
     Html(out)
 }
@@ -766,4 +792,105 @@ pub async fn stock_report_fragment(State(state): State<ApiState>) -> Html<String
         Ok(_) => err_html("unexpected report shape"),
         Err(e) => err_html(&e.message),
     }
+}
+
+/// GET /ui/jobs — scheduled jobs (step 7.4): each job with its latest
+/// run, plus the recent run history.
+pub async fn jobs_fragment(State(state): State<ApiState>) -> Html<String> {
+    match jobs_inner(&state).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn jobs_inner(state: &ApiState) -> Result<String, ApiError> {
+    let jobs = crate::jobs::list_jobs(state).await?;
+    let runs = crate::jobs::recent_runs(state, 20).await?;
+    let mut s = String::from("<h2 class=\"text-lg font-semibold mb-3\">Scheduled jobs</h2>");
+    if jobs.is_empty() {
+        s.push_str("<p class=\"text-sm text-slate-500\">No jobs in schema.yaml — add a <code>jobs:</code> section to schedule backups or scripts.</p>");
+        return Ok(s);
+    }
+    s.push_str("<div class=\"overflow-x-auto bg-white rounded shadow mb-6\"><table class=\"min-w-full text-sm\"><thead><tr class=\"bg-slate-50 text-left\"><th class=\"px-3 py-2\">Job</th><th class=\"px-3 py-2\">Type</th><th class=\"px-3 py-2\">Interval</th><th class=\"px-3 py-2\">Last run</th><th class=\"px-3 py-2\"></th></tr></thead><tbody>");
+    for job in &jobs {
+        let name = job.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let kind = job.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+        let interval = job.get("interval_seconds").map(|v| v.to_string()).unwrap_or_default();
+        let last = job.get("last_run");
+        let last_html = match last {
+            Some(JsonValue::Object(run)) => {
+                let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                let started = run.get("started_at").and_then(|v| v.as_str()).unwrap_or("?");
+                let badge = if status == "ok" {
+                    "<span class=\"bg-green-100 text-green-800 px-2 py-0.5 rounded text-xs\">ok</span>"
+                } else {
+                    "<span class=\"bg-red-100 text-red-800 px-2 py-0.5 rounded text-xs\">error</span>"
+                };
+                format!("{} {}", badge, esc(started))
+            }
+            _ => "<span class=\"text-slate-400\">never run</span>".to_string(),
+        };
+        s.push_str(&format!(
+            "<tr class=\"border-t\"><td class=\"px-3 py-2 font-medium\">{}</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}s</td><td class=\"px-3 py-2\">{}</td>\
+             <td class=\"px-3 py-2\"><button hx-post=\"/ui/jobs/{}/run\" hx-target=\"#content\" class=\"bg-blue-600 text-white px-3 py-1 rounded text-xs\">Run now</button></td></tr>",
+            esc(name),
+            esc(kind),
+            esc(&interval),
+            last_html,
+            esc(name)
+        ));
+    }
+    s.push_str("</tbody></table></div>");
+    s.push_str("<h3 class=\"font-semibold mb-2\">Run history</h3>");
+    if runs.is_empty() {
+        s.push_str("<p class=\"text-sm text-slate-500\">No runs yet.</p>");
+    } else {
+        s.push_str("<div class=\"overflow-x-auto bg-white rounded shadow\"><table class=\"min-w-full text-sm\"><thead><tr class=\"bg-slate-50 text-left\"><th class=\"px-3 py-2\">Job</th><th class=\"px-3 py-2\">Started</th><th class=\"px-3 py-2\">Status</th><th class=\"px-3 py-2\">Output</th></tr></thead><tbody>");
+        for run in &runs {
+            let job = run.get("job_name").and_then(|v| v.as_str()).unwrap_or("?");
+            let started = run.get("started_at").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let output = run.get("output").and_then(|v| v.as_str()).unwrap_or("");
+            let badge = if status == "ok" {
+                "<span class=\"bg-green-100 text-green-800 px-2 py-0.5 rounded text-xs\">ok</span>"
+            } else {
+                "<span class=\"bg-red-100 text-red-800 px-2 py-0.5 rounded text-xs\">error</span>"
+            };
+            s.push_str(&format!(
+                "<tr class=\"border-t align-top\"><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2 whitespace-nowrap\">{}</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2 whitespace-pre-wrap text-xs\">{}</td></tr>",
+                esc(job),
+                esc(started),
+                badge,
+                esc(output)
+            ));
+        }
+        s.push_str("</tbody></table></div>");
+    }
+    Ok(s)
+}
+
+/// POST /ui/jobs/{name}/run — run one job now, refresh the Jobs page.
+pub async fn run_job_form(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Html<String> {
+    match run_job_form_inner(&state, &name).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn run_job_form_inner(state: &ApiState, name: &str) -> Result<String, ApiError> {
+    let job = state
+        .schema
+        .jobs
+        .iter()
+        .find(|j| j.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| ApiError::not_found(format!("job '{}' not found", name)))?
+        .clone();
+    let (status, _output) = crate::jobs::run_job(state, &job).await;
+    let banner = ok_html(&format!("Job '{}' finished: {}.", job.name, status));
+    let mut html = jobs_inner(state).await?;
+    html.insert_str(0, &banner);
+    Ok(html)
 }

@@ -73,3 +73,14 @@ registers:
       - { name: product, type: reference, ref: products }
     resources:
       - { name: price, type: number }
+
+# Scheduled jobs (step 7.4): a database backup every hour and a
+# low-stock check every 5 minutes. Run history: UI -> Scheduled jobs.
+jobs:
+  - name: backup
+    type: backup
+    interval_seconds: 3600
+  - name: low_stock_check
+    type: script
+    script: scripts/low_stock_check.rhai
+    interval_seconds: 300

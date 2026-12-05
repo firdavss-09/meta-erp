@@ -40,6 +40,10 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 
+# Password hashing for _users (step 7.3). Argon2 is pure Rust —
+# keeps the single-binary, zero-dependency promise.
+argon2 = "0.5"
+
 [profile.release]
 # Small single binary (~20 MB target)
 opt-level = "z"

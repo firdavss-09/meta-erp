@@ -286,6 +286,79 @@ check "unposting the dedup receipt removes 0 info rows" \
 check "stock is back to Laptop 2, Mouse 2 after unposting both test receipts" \
   bash -c "curl -sf $BASE/api/reports/stock | python3 -c \"import sys,json; rows={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert rows=={'Laptop': 2.0, 'Mouse': 2.0}, rows\""
 
+echo "== step 7.3: auth + RBAC (rbac-shop example) =="
+rm -f /tmp/meta-erp-rbac.db
+DATABASE_URL=sqlite:/tmp/meta-erp-rbac.db PORT=3004 ./target/debug/meta-erp --seed examples/rbac-shop/schema.yaml > /tmp/rbac-test.log 2>&1 &
+RBAC_PID=$!
+sleep 3
+RBASE=http://localhost:3004
+check "unauthenticated GET /api/products is 401" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' $RBASE/api/products)\" = 401"
+check "unauthenticated GET / redirects to /login" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' $RBASE/)\" = 303"
+check "wrong password is 401" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"nope\"}')\" = 401"
+ADMIN_TOK=$(curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin"}' | jget "['token']")
+CASH_TOK=$(curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"cashier","password":"cashier"}' | jget "['token']")
+check "admin login returns a token with role admin" \
+  bash -c "curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"admin\"}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['role']=='admin' and len(d['token'])==36, d\""
+check "admin reads 6 products (seeded)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/products | python3 -c \"import sys,json; assert len(json.load(sys.stdin))==6\""
+check "cashier reads products (200)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/products)\" = 200"
+check "cashier GET goods_receipt is 403" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/goods_receipt)\" = 403"
+check "cashier POST goods_receipt is 403" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer $CASH_TOK\" -H 'Content-Type: application/json' -d '{}' $RBASE/api/goods_receipt)\" = 403"
+check "cashier GET stock report is 403" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/reports/stock)\" = 403"
+check "cashier GET /api/jobs is 403" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/jobs)\" = 403"
+RPROD=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/products | jget "[0]['id']")
+RWH=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/warehouses | jget "[0]['id']")
+RCLIENT=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/clients | jget "[1]['id']")
+RINV=$(curl -sf -H "Authorization: Bearer $CASH_TOK" -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":1,\"price\":1500}]}" $RBASE/api/sales_invoice | jget "['id']")
+check "cashier creates a sales invoice (201)" \
+  bash -c "test -n '$RINV'"
+check "cashier posts the sales invoice" \
+  bash -c "curl -sf -X POST -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/documents/sales_invoice/$RINV/post | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted'] is True\""
+ADMIN_COOKIE=$(curl -s -i -X POST $RBASE/login --data-urlencode "username=admin" --data-urlencode "password=admin" | grep -i '^set-cookie:' | sed 's/^[^:]*: //i; s/;.*//' | tr -d '\r')
+CASH_COOKIE=$(curl -s -i -X POST $RBASE/login --data-urlencode "username=cashier" --data-urlencode "password=cashier" | grep -i '^set-cookie:' | sed 's/^[^:]*: //i; s/;.*//' | tr -d '\r')
+check "cookie login works: admin opens /ui/jobs" \
+  bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'low_stock_check'"
+check "cashier menu shows Products but hides Goods Receipt" \
+  bash -c "curl -sf -H \"Cookie: $CASH_COOKIE\" $RBASE/ui/menu | grep -q Products && ! curl -sf -H \"Cookie: $CASH_COOKIE\" $RBASE/ui/menu | grep -q 'Goods Receipt'"
+check "cashier GET /ui/goods_receipt is 403" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Cookie: $CASH_COOKIE\" $RBASE/ui/goods_receipt)\" = 403"
+check "unauthenticated GET /ui/menu is 401" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' $RBASE/ui/menu)\" = 401"
+check "GET /login shows the login page" \
+  bash -c "curl -sf $RBASE/login | grep -q 'Sign in to continue'"
+
+echo "== step 7.4: scheduled jobs =="
+check "admin GET /api/jobs lists backup + low_stock_check" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/jobs | python3 -c \"import sys,json; jobs={j['name']: j for j in json.load(sys.stdin)}; assert set(jobs)=={'backup','low_stock_check'} and jobs['low_stock_check']['interval_seconds']==5, jobs\""
+sleep 4
+check "scheduled low_stock_check ran on its own (5s interval)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/jobs | python3 -c \"import sys,json; jobs={j['name']: j for j in json.load(sys.stdin)}; r=jobs['low_stock_check']['last_run']; assert r and r['status']=='ok' and 'checked 6 items' in r['output'], r\""
+check "manual backup trigger writes a backup file" \
+  bash -c "curl -sf -X POST -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/jobs/backup/run | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['status']=='ok' and 'backup written to' in d['output'], d\" && ls backups/meta-erp-rbac-*.db > /dev/null"
+check "backup file is a valid SQLite DB with the demo data" \
+  bash -c "python3 -c \"import sqlite3,glob; f=sorted(glob.glob('backups/meta-erp-rbac-*.db'))[-1]; con=sqlite3.connect(f); assert con.execute('SELECT COUNT(*) FROM catalog_products').fetchone()[0]==6; assert con.execute(\\\"SELECT COUNT(*) FROM _users\\\").fetchone()[0]==2\""
+check "cashier cannot trigger a backup (403)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/jobs/backup/run)\" = 403"
+# Sell 3 more laptops (8 - 1 - 3 = 4, below the threshold of 5).
+RINV2=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":3,\"price\":1500}]}" $RBASE/api/sales_invoice | jget "['id']")
+curl -sf -X POST -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/documents/sales_invoice/$RINV2/post > /dev/null
+check "manual low_stock_check reports LOW Laptop (4 left)" \
+  bash -c "curl -sf -X POST -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/jobs/low_stock_check/run | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['status']=='ok' and 'LOW: Laptop' in d['output'] and '1 low' in d['output'], d\""
+check "UI Jobs page shows the run history" \
+  bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'Run history' && curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'LOW: Laptop'"
+check "main server Jobs page lists backup + low_stock_check (open mode)" \
+  bash -c "curl -sf $BASE/ui/jobs | grep -q backup && curl -sf $BASE/ui/jobs | grep -q low_stock_check"
+kill $RBAC_PID 2>/dev/null || true
+rm -rf backups
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 test "$FAIL" = 0

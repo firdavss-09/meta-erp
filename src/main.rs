@@ -1,6 +1,8 @@
 mod api;
+mod auth;
 mod db;
 mod error;
+mod jobs;
 mod mcp;
 mod metadata;
 mod posting;
@@ -26,6 +28,9 @@ async fn main() -> anyhow::Result<()> {
     //   meta-erp --seed [schema.yaml]       create demo data if the DB is empty (step 6.1)
     //   meta-erp --help
     // Env: DATABASE_URL (default: sqlite:data.db), PORT (default: 3000)
+    // Step 7.3: when schema.yaml declares roles:, the web UI and the API
+    // require a login (/login, or POST /api/login for a Bearer token);
+    // without roles: the system runs open, like v0.1.0.
     let mut mcp_mode = false;
     let mut seed_flag = false;
     let mut schema_path = "schema.yaml".to_string();
@@ -64,6 +69,14 @@ async fn main() -> anyhow::Result<()> {
     db::init_from_schema(&pool, &schema).await?;
     tracing::info!("SQLite tables created from schema ({})", database_url);
 
+    // Step 7.3: default users (admin/admin, cashier/cashier) for the
+    // roles the schema defines — created at startup, so a fresh DB
+    // started without --seed still has someone who can log in.
+    if schema.auth_enabled() {
+        auth::ensure_default_users(&pool, &schema).await?;
+        tracing::info!("RBAC on: {} role(s) — login at /login", schema.roles.len());
+    }
+
     // Posting scripts live next to the schema file, so examples/ configs
     // (examples/retail-shop/schema.yaml + scripts/) work as-is.
     let scripts_dir = std::path::Path::new(&schema_path)
@@ -85,20 +98,36 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // The backup job needs the SQLite file path (DATABASE_URL without
+    // the sqlite: prefix).
+    let database_path = database_url
+        .strip_prefix("sqlite:")
+        .unwrap_or(&database_url)
+        .to_string();
+
     let state = api::ApiState {
         schema,
         pool,
         scripts_dir,
+        sessions: auth::new_sessions(),
+        database_path,
     };
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        // Step 7.3: login / logout.
+        .route("/login", get(auth::login_page).post(auth::login_form))
+        .route("/api/login", post(auth::login_api))
+        .route("/logout", post(auth::logout))
         // Step 1: schema as JSON.
         .route("/api/schema", get(schema_handler))
         // Step 3: posting + stock report. Step 4.1: unposting.
         .route("/api/reports/stock", get(api::stock_report))
         // Step 7.2: latest record of an information register.
         .route("/api/registers/{name}/latest", get(api::latest_register_row))
+        // Step 7.4: scheduled jobs.
+        .route("/api/jobs", get(api::list_jobs))
+        .route("/api/jobs/{name}/run", post(api::run_job_now))
         .route(
             "/api/documents/{doc}/{id}/post",
             post(api::post_document),
@@ -111,10 +140,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/{entity}", get(api::list_entities).post(api::create_entity))
         .route("/api/{entity}/{id}", get(api::get_entity))
         // Step 2: auto-generated HTMX UI fragments. Step 4.2: line rows.
-        // Step 5.2: dashboard.
+        // Step 5.2: dashboard. Step 7.4: jobs page.
         .route("/ui/menu", get(ui::menu))
         .route("/ui/dashboard", get(ui::dashboard_fragment))
         .route("/ui/reports/stock", get(ui::stock_report_fragment))
+        .route("/ui/jobs", get(ui::jobs_fragment))
+        .route("/ui/jobs/{name}/run", post(ui::run_job_form))
         .route("/ui/{entity}/line-row", get(ui::line_row))
         .route(
             "/ui/{entity}",
@@ -125,7 +156,30 @@ async fn main() -> anyhow::Result<()> {
         .route("/ui/{entity}/{id}/post", post(ui::post_document_form))
         .route("/ui/{entity}/{id}/unpost", post(ui::unpost_document_form))
         .route("/", get(index_handler))
-        .with_state(state);
+        // Step 7.3: auth middleware — every /api/* and /ui/* request is
+        // authenticated + authorized here (open mode when the schema
+        // has no roles:). Public paths (/health, /login, /api/login,
+        // /logout) and the `/` redirect are handled inside it.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    // Step 7.4: background jobs (web mode only).
+    if !state.schema.jobs.is_empty() {
+        tracing::info!(
+            "Scheduled jobs: {}",
+            state
+                .schema
+                .jobs
+                .iter()
+                .map(|j| j.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        jobs::spawn_jobs(state);
+    }
 
     let addr = format!(
         "0.0.0.0:{}",

@@ -1,0 +1,85 @@
+# RBAC shop — the same small shop as the main schema.yaml, but with
+# roles (step 7.3) and scheduled jobs (step 7.4) turned on.
+#
+# Roles:
+#   admin   — everything ("*" / "*").
+#   cashier — read products, create + post sales invoices; no access to
+#             goods_receipt (or anything else).
+# Default users (created at startup): admin / admin, cashier / cashier.
+# Change the passwords after the first login.
+#
+# Jobs: an hourly backup and a low-stock check every 5 seconds
+# (the short interval is for the demo/smoke test — use 300+ in production).
+#
+# Run it:
+#   DATABASE_URL=sqlite:rbac.db PORT=3004 ./meta-erp --seed examples/rbac-shop/schema.yaml
+# Then open http://localhost:3004 — the browser redirects to /login.
+# API: POST /api/login {"username": "cashier", "password": "cashier"}
+#      -> {"token": ...} -> Authorization: Bearer <token>.
+
+catalogs:
+  - name: products
+    label: Products
+    fields:
+      - { name: code, type: string }
+      - { name: name, type: string }
+      - { name: price, type: number }
+
+  - name: clients
+    label: Clients
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+
+documents:
+  - name: goods_receipt
+    label: Goods Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: reference, ref: clients }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+  - name: sales_invoice
+    label: Sales Invoice
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: client, type: reference, ref: clients }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+registers:
+  - name: stock
+    label: Stock Register
+    dimensions:
+      - { name: product, type: reference, ref: products }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }
+
+roles:
+  - name: admin
+    permissions:
+      - { entity: "*", actions: ["*"] }
+  - name: cashier
+    permissions:
+      - { entity: products, actions: [read] }
+      - { entity: sales_invoice, actions: [create, post] }
+
+jobs:
+  - name: backup
+    type: backup
+    interval_seconds: 3600
+  - name: low_stock_check
+    type: script
+    script: scripts/low_stock_check.rhai
+    interval_seconds: 5

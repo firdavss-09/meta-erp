@@ -29,6 +29,8 @@ cargo build --release              # release binary (target ~20 MB, currently ~4
 | `src/ui.rs` | HTMX fragments (menu, tables, forms, dashboard) |
 | `src/posting.rs` | Post/unpost: Rhai script + movements + transaction + safety nets |
 | `src/mcp.rs` | MCP server over stdio (5 tools) |
+| `src/auth.rs` | RBAC (7.3): roles, users, Argon2, `/login`, Bearer tokens, middleware |
+| `src/jobs.rs` | Scheduled jobs (7.4): backup + Rhai script jobs, `_job_runs` |
 | `src/values.rs` | `DynValue`, `coerce_json`/`coerce_str`/`coerce_fields`, `validate_enum_fields` |
 | `scripts/*.rhai` | Posting logic, one file per document |
 | `static/index.html` | App shell (Tailwind + HTMX via CDN) |
@@ -119,6 +121,69 @@ fields. Never name the parent link `document_id` again (renamed in step
 → `get_latest_record` (newest row of an information register).
 Reference fields always take **IDs**, never names. See `src/mcp.rs` and
 the smoke test's MCP section for the exact wire format.
+
+## Auth + RBAC (v0.2.0, step 7.3)
+
+Top-level `roles:` in `schema.yaml`, e.g. `admin` (entity `*`, actions
+`*`) and `cashier` (`products` read; `sales_invoice` create + post).
+**If `roles:` is absent, the server runs in open mode** (no auth) — this
+is how the main schema and the retail-shop / service-center examples
+stay backward compatible.
+
+- **Users** live in the `_users` table (id, username UNIQUE,
+  password_hash, role). At startup `ensure_default_users` creates
+  **admin/admin and cashier/cashier** — only for roles the schema
+  actually defines. Passwords are Argon2 hashes, never plaintext.
+  **Change the default passwords after the first login.**
+- **Login:** `GET /login` (Tailwind form) + `POST /login` (302 `/` with
+  a `Set-Cookie: session=<token>; HttpOnly; Path=/; SameSite=Lax`);
+  `POST /api/login` JSON → `{token, username, role}`. Wrong credentials
+  → 401. `POST /logout` drops the session.
+- **Auth:** `Authorization: Bearer <token>` (API) or the `session`
+  cookie (browser). Tokens are UUIDs in an in-memory map — they do not
+  survive a restart.
+- **Enforcement** is a single Axum middleware (`auth_middleware`) that
+  maps every route to an (entity, action) pair — read / create / post /
+  unpost / run — and returns **403** when the role lacks it. Public
+  paths: `/health`, `/login`, `/api/login`, `/logout`. Unauthenticated
+  browser traffic to `/` is 302'd to `/login`; `/api/*` gets 401 JSON;
+  `/ui/*` gets 401 HTML. The UI menu hides links the user cannot read,
+  so a cashier sees only the entities they may open.
+- **MCP mode has no auth** — it is a trusted local stdio channel.
+  Never expose it over a network socket.
+- **Example:** `examples/rbac-shop/` — the main shop schema with roles
+  + jobs enabled, plus a ready `scripts/low_stock_check.rhai`.
+
+## Scheduled jobs (v0.2.0, step 7.4)
+
+Top-level `jobs:` in `schema.yaml`. Each job has `name`, `type`
+(`backup` | `script`), `script:` (for script jobs — a path relative to
+the schema directory) and `interval_seconds` (default 3600, must be > 0).
+`spawn_jobs` starts one tokio task per job; each task sleeps the
+interval FIRST, then runs and loops.
+
+- **Backup jobs** run `VACUUM INTO 'backups/<db-file-stem>-YYYYMMDD-HHMMSS.db'`
+  (UTC timestamp; a collision gets a `-2`/`-3` suffix). VACUUM INTO is
+  a safe online copy — no server stop needed. `backups/` is gitignored.
+  The path is relative to the process's working directory, and the DB
+  file stem comes from `DATABASE_URL`.
+- **Script jobs** run a read-only Rhai script in a fresh engine with
+  inputs `stock` (`"item|warehouse" -> balance`), `totals` (item id ->
+  total across warehouses, catalog items with no movements included as
+  `0.0`), `items` (`[{id, name}]` of the stock register's item catalog),
+  plus `log(msg)` (collected into the run output) and `get_latest`
+  (the same function posting scripts use). They cannot write anything.
+  See `scripts/low_stock_check.rhai` (threshold 5).
+- **Every run is recorded in `_job_runs`** (id, job_name, started_at,
+  finished_at, status `ok`/`error`, output). A failing job is recorded,
+  never crashes the scheduler.
+- **API + UI:** `GET /api/jobs` (list with each job's latest run),
+  `POST /api/jobs/<name>/run` (run now; 200 with `{job, status, output,
+  run}`, 404 for an unknown job). Both need the `jobs` read / run
+  permission. UI: "Scheduled jobs" page (`GET /ui/jobs`) with a table,
+  "Run now" buttons and a run-history list (newest 20).
+- **In open mode the jobs API/UI are open too** (any visitor can run a
+  backup) — enable `roles:` if that matters.
 
 ## Enums + information registers (v0.2.0, step 7.1–7.2)
 

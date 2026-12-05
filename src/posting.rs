@@ -94,7 +94,7 @@ async fn post_inner(
     let mut info_data: HashMap<String, Vec<JsonValue>> = HashMap::new();
     for reg in &schema.registers {
         if reg.register_type == RegisterType::Information {
-            info_data.insert(reg.name.clone(), db::load_info_rows(tx, reg).await?);
+            info_data.insert(reg.name.clone(), db::load_info_rows(&mut **tx, reg).await?);
         }
     }
     let info_data = Arc::new(info_data);
@@ -148,22 +148,7 @@ async fn post_inner(
             Arc::new(Mutex::new(Vec::new()));
         let mut engine = rhai::Engine::new();
         {
-            let info_data = info_data.clone();
-            engine.register_fn(
-                "get_latest",
-                move |register: String, filter: rhai::Map| -> rhai::Dynamic {
-                    let Some(rows) = info_data.get(&register) else {
-                        return rhai::Dynamic::UNIT;
-                    };
-                    for row in rows {
-                        if row_matches_filter(row, &filter) {
-                            return rhai::serde::to_dynamic(row)
-                                .unwrap_or(rhai::Dynamic::UNIT);
-                        }
-                    }
-                    rhai::Dynamic::UNIT
-                },
-            );
+            register_get_latest(&mut engine, info_data.clone());
         }
         {
             let pending_info = pending_info.clone();
@@ -549,9 +534,33 @@ async fn load_balances(
     Ok(map)
 }
 
+/// Register the Rhai `get_latest(register, filter)` function on an
+/// engine: the newest matching row of an information register as a
+/// Map, or `()` when there is none. `info_data` is the pre-loaded
+/// snapshot (newest first). Shared by posting scripts and job scripts.
+pub(crate) fn register_get_latest(
+    engine: &mut rhai::Engine,
+    info_data: Arc<HashMap<String, Vec<JsonValue>>>,
+) {
+    engine.register_fn(
+        "get_latest",
+        move |register: String, filter: rhai::Map| -> rhai::Dynamic {
+            let Some(rows) = info_data.get(&register) else {
+                return rhai::Dynamic::UNIT;
+            };
+            for row in rows {
+                if row_matches_filter(row, &filter) {
+                    return rhai::serde::to_dynamic(row).unwrap_or(rhai::Dynamic::UNIT);
+                }
+            }
+            rhai::Dynamic::UNIT
+        },
+    );
+}
+
 /// Does one information-register row match every entry of a Rhai
 /// `get_latest` filter map? A missing column never matches.
-fn row_matches_filter(row: &JsonValue, filter: &rhai::Map) -> bool {
+pub(crate) fn row_matches_filter(row: &JsonValue, filter: &rhai::Map) -> bool {
     for (key, want) in filter.iter() {
         let Some(have) = row.get(key.as_str()) else {
             return false;
