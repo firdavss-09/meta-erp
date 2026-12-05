@@ -32,7 +32,15 @@ jobs:
             archive: meta-erp-${{ github.ref_name }}-macos-x86_64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      # GitHub created this repo with SHA-256 object format, but
+      # actions/checkout@v4 initialises a SHA-1 repo and then cannot fetch
+      # SHA-256 objects ("couldn't find remote ref <sha>"). A plain
+      # `git clone` auto-detects the remote's object format, so clone
+      # manually instead of using the checkout action.
+      - name: Checkout (SHA-256 repo)
+        run: |
+          git clone "https://github.com/${{ github.repository }}.git" .
+          git checkout "${{ github.sha }}"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
