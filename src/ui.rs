@@ -1,0 +1,713 @@
+use std::collections::HashMap;
+
+use axum::{
+    extract::{Form, Path, Query, State},
+    response::Html,
+    Json,
+};
+use serde_json::Value as JsonValue;
+
+use crate::api::ApiState;
+use crate::db;
+use crate::error::ApiError;
+use crate::metadata::{EntityDef, EntityKind, FieldDef, Schema};
+use crate::values::{coerce_str, DynValue};
+
+/// Minimal HTML escaping — values from the DB must never break the page.
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn err_html(message: &str) -> Html<String> {
+    Html(format!(
+        "<div class=\"error-box bg-red-100 border border-red-400 text-red-800 px-4 py-3 rounded\">Error: {}</div>",
+        esc(message)
+    ))
+}
+
+fn ok_html(message: &str) -> String {
+    format!(
+        "<div class=\"success-box bg-green-100 border border-green-400 text-green-800 px-4 py-3 rounded mb-3\">{}</div>",
+        esc(message)
+    )
+}
+
+fn fmt_value(col: &str, value: &JsonValue) -> String {
+    if col == "posted" {
+        return match value.as_i64() {
+            Some(1) => "<span class=\"bg-green-100 text-green-800 px-2 py-0.5 rounded text-xs\">Posted</span>".to_string(),
+            _ => "<span class=\"bg-slate-200 text-slate-700 px-2 py-0.5 rounded text-xs\">Draft</span>".to_string(),
+        };
+    }
+    match value {
+        JsonValue::Null => "<span class=\"text-slate-400\">—</span>".to_string(),
+        JsonValue::String(s) => esc(s),
+        other => esc(&other.to_string()),
+    }
+}
+
+/// GET /ui/menu — left sidebar: all catalogs, documents, registers + reports.
+pub async fn menu(State(state): State<ApiState>) -> Html<String> {
+    let schema = &state.schema;
+    let mut out = String::new();
+    out.push_str(
+        "<div class=\"space-y-4 text-sm\">\
+         <a href=\"#\" class=\"block px-2 py-2 rounded bg-slate-800 text-white font-semibold\" hx-get=\"/ui/dashboard\" hx-target=\"#content\">Dashboard</a>",
+    );
+    out.push_str(&group_html(schema, "Catalogs", &schema.catalogs.iter().map(|c| (c.name.clone(), c.label.clone())).collect::<Vec<_>>()));
+    out.push_str(&group_html(schema, "Documents", &schema.documents.iter().map(|d| (d.name.clone(), d.label.clone())).collect::<Vec<_>>()));
+    out.push_str(&group_html(schema, "Registers", &schema.registers.iter().map(|r| (r.name.clone(), r.label.clone())).collect::<Vec<_>>()));
+    out.push_str(
+        "<div><h3 class=\"font-semibold text-slate-500 uppercase text-xs mb-1\">Reports</h3>\
+         <a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/reports/stock\" hx-target=\"#content\">Stock balances</a></div>",
+    );
+    out.push_str("</div>");
+    Html(out)
+}
+
+fn group_html(_schema: &Schema, title: &str, items: &[(String, String)]) -> String {
+    let mut s = format!(
+        "<div><h3 class=\"font-semibold text-slate-500 uppercase text-xs mb-1\">{}</h3>",
+        esc(title)
+    );
+    for (name, label) in items {
+        let shown = if label.is_empty() { name } else { label };
+        s.push_str(&format!(
+            "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/{}\" hx-target=\"#content\">{}</a>",
+            esc(name),
+            esc(shown)
+        ));
+    }
+    s.push_str("</div>");
+    s
+}
+
+/// GET /ui/{entity} — table of rows + add form (auto-generated from schema).
+pub async fn entity_fragment(
+    State(state): State<ApiState>,
+    Path(entity_name): Path<String>,
+) -> Html<String> {
+    match entity_fragment_inner(&state, &entity_name).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn entity_fragment_inner(state: &ApiState, entity_name: &str) -> Result<String, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    let rows = db::list_rows(&state.pool, &entity).await?;
+
+    let mut out = format!(
+        "<h2 class=\"text-lg font-semibold mb-3\">{}</h2>",
+        esc(&entity.label)
+    );
+    out.push_str(&table_html(state, &entity, &rows, true));
+
+    if entity.kind == EntityKind::Register {
+        out.push_str(
+            "<p class=\"mt-3 text-xs text-slate-500\">Registers are written by document posting — no manual entry.</p>",
+        );
+    } else {
+        out.push_str(&add_form_html(state, &entity).await?);
+    }
+    Ok(out)
+}
+
+/// Render a rows table. `link_id` makes the id column open the detail view.
+fn table_html(_state: &ApiState, entity: &EntityDef, rows: &[JsonValue], link_id: bool) -> String {
+    let mut cols: Vec<String> = vec!["id".to_string()];
+    if entity.kind == EntityKind::Document {
+        cols.push("date".to_string());
+        cols.push("posted".to_string());
+    }
+    if entity.kind == EntityKind::Register {
+        cols.push("document_id".to_string());
+        cols.push("date".to_string());
+    }
+    for f in &entity.fields {
+        cols.push(f.name.clone());
+    }
+
+    let mut s = String::from("<div class=\"overflow-x-auto bg-white rounded shadow\"><table class=\"min-w-full text-sm\"><thead><tr class=\"bg-slate-50 text-left\">");
+    for col in &cols {
+        s.push_str(&format!("<th class=\"px-3 py-2 font-semibold\">{}</th>", esc(col)));
+    }
+    s.push_str("</tr></thead><tbody>");
+    if rows.is_empty() {
+        s.push_str(&format!(
+            "<tr><td colspan=\"{}\" class=\"px-3 py-4 text-center text-slate-400\">No rows yet</td></tr>",
+            cols.len()
+        ));
+    }
+    for row in rows {
+        s.push_str("<tr class=\"border-t hover:bg-slate-50\">");
+        for col in &cols {
+            let value = row.get(col).cloned().unwrap_or(JsonValue::Null);
+            if link_id && col == "id" {
+                let id = value.as_str().unwrap_or("");
+                s.push_str(&format!(
+                    "<td class=\"px-3 py-2\"><a href=\"#\" class=\"text-blue-600 hover:underline\" hx-get=\"/ui/{}/{}\" hx-target=\"#content\">{}</a></td>",
+                    esc(&entity.name),
+                    esc(id),
+                    esc(id)
+                ));
+            } else {
+                s.push_str(&format!(
+                    "<td class=\"px-3 py-2\">{}</td>",
+                    fmt_value(col, &value)
+                ));
+            }
+        }
+        s.push_str("</tr>");
+    }
+    s.push_str("</tbody></table></div>");
+    s
+}
+
+/// Add form, inputs generated from the schema field types.
+async fn add_form_html(state: &ApiState, entity: &EntityDef) -> Result<String, ApiError> {
+    let mut s = format!(
+        "<form hx-post=\"/ui/{}\" hx-target=\"#content\" class=\"mt-4 bg-white rounded shadow p-4 space-y-3\">",
+        esc(&entity.name)
+    );
+    s.push_str("<h3 class=\"font-semibold\">Add new</h3>");
+    s.push_str("<div class=\"grid grid-cols-2 gap-3\">");
+    for field in &entity.fields {
+        s.push_str(&format!(
+            "<label class=\"block text-sm\"><span class=\"text-slate-600\">{}</span>{}</label>",
+            esc(&field.name),
+            input_html(state, field, &field.name).await?
+        ));
+    }
+    s.push_str("</div>");
+    if entity.kind == EntityKind::Document {
+        // Tabular section (step 4.2): rows can be added in the creation
+        // form itself. "+ Add Row" fetches one more row from the server;
+        // the button replaces itself with the row + a new button.
+        s.push_str("<h3 class=\"font-semibold mt-4\">Lines</h3>");
+        s.push_str("<div id=\"lines\">");
+        s.push_str(&line_row_html(state, entity, 0).await?);
+        s.push_str("</div>");
+        s.push_str(&format!(
+            "<button id=\"add-row\" hx-get=\"/ui/{}/line-row?index=1\" hx-target=\"#add-row\" hx-swap=\"outerHTML\" type=\"button\" class=\"mt-2 bg-slate-600 text-white px-3 py-1 rounded text-sm\">+ Add Row</button>",
+            esc(&entity.name)
+        ));
+    }
+    s.push_str("<button class=\"bg-blue-600 text-white px-4 py-2 rounded text-sm\">Add</button>");
+    s.push_str("</form>");
+    Ok(s)
+}
+
+async fn input_html(state: &ApiState, field: &FieldDef, input_name: &str) -> Result<String, ApiError> {
+    use crate::metadata::FieldType;
+    let name = esc(input_name);
+    Ok(match field.field_type {
+        FieldType::Boolean => format!(
+            "<input type=\"checkbox\" name=\"{}\" class=\"mt-1\">",
+            name
+        ),
+        FieldType::Number => format!(
+            "<input type=\"number\" step=\"any\" name=\"{}\" class=\"mt-1 block w-full border rounded px-2 py-1\">",
+            name
+        ),
+        FieldType::Integer => format!(
+            "<input type=\"number\" step=\"1\" name=\"{}\" class=\"mt-1 block w-full border rounded px-2 py-1\">",
+            name
+        ),
+        FieldType::Reference => {
+            let ref_name = field.reference.clone().unwrap_or_default();
+            let options = reference_options(state, &ref_name).await?;
+            let mut opts = String::from("<option value=\"\">—</option>");
+            for (id, label) in options {
+                opts.push_str(&format!(
+                    "<option value=\"{}\">{}</option>",
+                    esc(&id),
+                    esc(&label)
+                ));
+            }
+            format!(
+                "<select name=\"{}\" class=\"mt-1 block w-full border rounded px-2 py-1\">{}</select>",
+                name, opts
+            )
+        }
+        _ => format!(
+            "<input type=\"text\" name=\"{}\" class=\"mt-1 block w-full border rounded px-2 py-1\">",
+            name
+        ),
+    })
+}
+
+/// (id, display label) options for a reference field's catalog.
+async fn reference_options(
+    state: &ApiState,
+    catalog_name: &str,
+) -> Result<Vec<(String, String)>, ApiError> {
+    let Some(entity) = crate::metadata::resolve_entity(&state.schema, catalog_name) else {
+        return Ok(vec![]);
+    };
+    let rows = db::list_rows(&state.pool, &entity).await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let id = row
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let label = row
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| id.clone());
+            (id, label)
+        })
+        .collect())
+}
+
+/// One tabular-section row for the creation form (step 4.2).
+/// Inputs are named lines[{index}][{field}] so the form handler can
+/// rebuild the lines array from the flat form data.
+async fn line_row_html(
+    state: &ApiState,
+    entity: &EntityDef,
+    index: usize,
+) -> Result<String, ApiError> {
+    let mut s = String::from("<div class=\"grid grid-cols-3 gap-3\">");
+    for field in &entity.lines {
+        let input_name = format!("lines[{}][{}]", index, field.name);
+        s.push_str(&format!(
+            "<label class=\"block text-sm\"><span class=\"text-slate-600\">{}</span>{}</label>",
+            esc(&field.name),
+            input_html(state, field, &input_name).await?
+        ));
+    }
+    s.push_str("</div>");
+    Ok(s)
+}
+
+/// GET /ui/{entity}/line-row?index=N — one more empty row + a new
+/// "+ Add Row" button with the next index (pure HTMX, no JS).
+pub async fn line_row(
+    State(state): State<ApiState>,
+    Path(entity_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let index: usize = params.get("index").and_then(|v| v.parse().ok()).unwrap_or(0);
+    match line_row_inner(&state, &entity_name, index).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn line_row_inner(
+    state: &ApiState,
+    entity_name: &str,
+    index: usize,
+) -> Result<String, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    if entity.kind != EntityKind::Document {
+        return Err(ApiError::bad_request("only documents have lines"));
+    }
+    let mut s = line_row_html(state, &entity, index).await?;
+    s.push_str(&format!(
+        "<button id=\"add-row\" hx-get=\"/ui/{}/line-row?index={}\" hx-target=\"#add-row\" hx-swap=\"outerHTML\" type=\"button\" class=\"mt-2 bg-slate-600 text-white px-3 py-1 rounded text-sm\">+ Add Row</button>",
+        esc(&entity.name),
+        index + 1
+    ));
+    Ok(s)
+}
+
+/// Rebuild document lines from flat form keys like lines[0][product].
+fn parse_form_lines(
+    form: &HashMap<String, String>,
+    entity: &EntityDef,
+) -> Result<Vec<Vec<(String, DynValue)>>, ApiError> {
+    use std::collections::BTreeMap;
+    let mut by_index: BTreeMap<usize, Vec<(String, DynValue)>> = BTreeMap::new();
+    for (key, raw) in form {
+        let Some(rest) = key.strip_prefix("lines[") else {
+            continue;
+        };
+        let Some((idx_str, field_part)) = rest.split_once("][") else {
+            continue;
+        };
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        let Some(field_name) = field_part.strip_suffix(']') else {
+            continue;
+        };
+        let Some(field) = entity.lines.iter().find(|f| f.name == field_name) else {
+            return Err(ApiError::bad_request(format!(
+                "unknown line field '{}'",
+                field_name
+            )));
+        };
+        let value = coerce_str(field.field_type, raw)
+            .map_err(|e| ApiError::bad_request(format!("line field '{}': {}", field.name, e)))?;
+        by_index
+            .entry(idx)
+            .or_default()
+            .push((field.name.clone(), value));
+    }
+    let mut lines = vec![];
+    for (_idx, mut fields) in by_index {
+        // Missing line fields become NULL, like header fields.
+        for field in &entity.lines {
+            if !fields.iter().any(|(n, _)| n == &field.name) {
+                fields.push((field.name.clone(), DynValue::Null));
+            }
+        }
+        lines.push(fields);
+    }
+    Ok(lines)
+}
+
+/// POST /ui/{entity} — create from an HTML form, then show the refreshed view.
+/// Documents open their detail view (so lines can be added); others show the list.
+pub async fn create_entity_form(
+    State(state): State<ApiState>,
+    Path(entity_name): Path<String>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Html<String> {
+    match create_entity_form_inner(&state, &entity_name, form).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn create_entity_form_inner(
+    state: &ApiState,
+    entity_name: &str,
+    form: HashMap<String, String>,
+) -> Result<String, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    if entity.kind == EntityKind::Register {
+        return Err(ApiError::bad_request(
+            "registers are written by document posting, not by hand",
+        ));
+    }
+    let mut fields: Vec<(String, DynValue)> = vec![];
+    for field in &entity.fields {
+        let raw = form.get(&field.name).map(|s| s.as_str()).unwrap_or("");
+        let value = coerce_str(field.field_type, raw)
+            .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
+        fields.push((field.name.clone(), value));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let date = form.get("date").map(|s| s.as_str());
+    db::insert_row(&state.pool, &entity, &id, &fields, date).await?;
+
+    // Lines entered in the creation form itself (step 4.2).
+    if entity.kind == EntityKind::Document {
+        let lines = parse_form_lines(&form, &entity)?;
+        for (i, line_fields) in lines.iter().enumerate() {
+            db::insert_line(&state.pool, &entity, &id, i as i64, line_fields).await?;
+        }
+    }
+
+    if entity.kind == EntityKind::Document {
+        entity_detail_inner(state, &entity_name, &id).await
+    } else {
+        entity_fragment_inner(state, &entity_name).await
+    }
+}
+
+/// GET /ui/{entity}/{id} — detail view (documents: header + lines + add-line form).
+pub async fn entity_detail(
+    State(state): State<ApiState>,
+    Path((entity_name, id)): Path<(String, String)>,
+) -> Html<String> {
+    match entity_detail_inner(&state, &entity_name, &id).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn entity_detail_inner(
+    state: &ApiState,
+    entity_name: &str,
+    id: &str,
+) -> Result<String, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    let row = db::get_row(&state.pool, &entity, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+
+    let mut out = format!(
+        "<h2 class=\"text-lg font-semibold mb-3\">{} — {}</h2>",
+        esc(&entity.label),
+        esc(id)
+    );
+    // Key-value view of the header.
+    out.push_str("<div class=\"bg-white rounded shadow p-4 mb-4\"><dl class=\"grid grid-cols-2 gap-2 text-sm\">");
+    if let JsonValue::Object(map) = &row {
+        for (k, v) in map {
+            out.push_str(&format!(
+                "<dt class=\"text-slate-500\">{}</dt><dd>{}</dd>",
+                esc(k),
+                fmt_value(k, v)
+            ));
+        }
+    }
+    out.push_str("</dl></div>");
+
+    if entity.kind == EntityKind::Document {
+        let posted = row.get("posted").and_then(|v| v.as_i64()).unwrap_or(0);
+        let lines = db::get_lines(&state.pool, &entity, id).await?;
+        out.push_str("<h3 class=\"font-semibold mb-2\">Lines</h3>");
+        let mut line_entity = entity.clone();
+        line_entity.fields = entity.lines.clone();
+        out.push_str(&table_html(state, &line_entity, &lines, false));
+        if posted == 0 {
+            out.push_str(&add_line_form_html(state, &entity, id).await?);
+            out.push_str(&format!(
+                "<button hx-post=\"/ui/{}/{}/post\" hx-target=\"#content\" hx-confirm=\"Post this document?\" class=\"mt-4 bg-green-600 text-white px-4 py-2 rounded text-sm\">Post document</button>",
+                esc(&entity.name),
+                esc(id)
+            ));
+        } else {
+            out.push_str("<p class=\"mt-4 text-sm text-green-700\">This document is posted.</p>");
+            out.push_str(&format!(
+                "<button hx-post=\"/ui/{}/{}/unpost\" hx-target=\"#content\" hx-confirm=\"Unpost this document? Its register movements will be deleted.\" class=\"mt-2 bg-amber-600 text-white px-4 py-2 rounded text-sm\">Unpost document</button>",
+                esc(&entity.name),
+                esc(id)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+async fn add_line_form_html(
+    state: &ApiState,
+    entity: &EntityDef,
+    id: &str,
+) -> Result<String, ApiError> {
+    let mut s = format!(
+        "<form hx-post=\"/ui/{}/{}/lines\" hx-target=\"#content\" class=\"mt-4 bg-white rounded shadow p-4 space-y-3\">",
+        esc(&entity.name),
+        esc(id)
+    );
+    s.push_str("<h3 class=\"font-semibold\">Add line</h3>");
+    s.push_str("<div class=\"grid grid-cols-3 gap-3\">");
+    for field in &entity.lines {
+        s.push_str(&format!(
+            "<label class=\"block text-sm\"><span class=\"text-slate-600\">{}</span>{}</label>",
+            esc(&field.name),
+            input_html(state, field, &field.name).await?
+        ));
+    }
+    s.push_str("</div>");
+    s.push_str("<button class=\"bg-blue-600 text-white px-4 py-2 rounded text-sm\">Add line</button>");
+    s.push_str("</form>");
+    Ok(s)
+}
+
+/// POST /ui/{entity}/{id}/lines — add one document line, refresh the detail view.
+pub async fn add_line_form(
+    State(state): State<ApiState>,
+    Path((entity_name, id)): Path<(String, String)>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Html<String> {
+    match add_line_form_inner(&state, &entity_name, &id, form).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn add_line_form_inner(
+    state: &ApiState,
+    entity_name: &str,
+    id: &str,
+    form: HashMap<String, String>,
+) -> Result<String, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    if entity.kind != EntityKind::Document {
+        return Err(ApiError::bad_request("only documents have lines"));
+    }
+    let header = db::get_row(&state.pool, &entity, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("document not found"))?;
+    if header.get("posted").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+        return Err(ApiError::bad_request("cannot edit a posted document"));
+    }
+    let mut fields: Vec<(String, DynValue)> = vec![];
+    for field in &entity.lines {
+        let raw = form.get(&field.name).map(|s| s.as_str()).unwrap_or("");
+        let value = coerce_str(field.field_type, raw)
+            .map_err(|e| ApiError::bad_request(format!("line field '{}': {}", field.name, e)))?;
+        fields.push((field.name.clone(), value));
+    }
+    let line_no = db::next_line_no(&state.pool, &entity, id).await?;
+    db::insert_line(&state.pool, &entity, id, line_no, &fields).await?;
+    entity_detail_inner(state, &entity_name, id).await
+}
+
+/// POST /ui/{entity}/{id}/post — post the document, refresh the detail view.
+pub async fn post_document_form(
+    State(state): State<ApiState>,
+    Path((entity_name, id)): Path<(String, String)>,
+) -> Html<String> {
+    match crate::posting::post_document(
+        &state.pool,
+        &state.schema,
+        &state.scripts_dir,
+        &entity_name,
+        &id,
+    )
+    .await
+    {
+        Ok(_) => match entity_detail_inner(&state, &entity_name, &id).await {
+            Ok(html) => Html(format!("{}{}", ok_html("Document posted successfully."), html)),
+            Err(e) => err_html(&e.message),
+        },
+        Err(e) => err_html(&e.message),
+    }
+}
+
+/// POST /ui/{entity}/{id}/unpost — unpost the document, refresh the detail view.
+pub async fn unpost_document_form(
+    State(state): State<ApiState>,
+    Path((entity_name, id)): Path<(String, String)>,
+) -> Html<String> {
+    match crate::posting::unpost_document(&state.pool, &state.schema, &entity_name, &id).await {
+        Ok(_) => match entity_detail_inner(&state, &entity_name, &id).await {
+            Ok(html) => Html(format!(
+                "{}{}",
+                ok_html("Document unposted. Its register movements were deleted."),
+                html
+            )),
+            Err(e) => err_html(&e.message),
+        },
+        Err(e) => err_html(&e.message),
+    }
+}
+
+/// GET /ui/dashboard — home: entity counts + stock balance cards.
+pub async fn dashboard_fragment(State(state): State<ApiState>) -> Html<String> {
+    match dashboard_inner(&state).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
+    let mut s = String::from("<h2 class=\"text-xl font-semibold mb-4\">Dashboard</h2>");
+
+    // Summary counts.
+    s.push_str("<div class=\"grid grid-cols-2 md:grid-cols-4 gap-4 mb-6\">");
+    let mut total_docs = 0i64;
+    let mut posted_docs = 0i64;
+    for doc in &state.schema.documents {
+        let table = format!("document_{}", doc.name);
+        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", table))
+            .fetch_one(&state.pool)
+            .await?;
+        total_docs += n;
+        let p: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {} WHERE posted = 1", table))
+            .fetch_one(&state.pool)
+            .await?;
+        posted_docs += p;
+    }
+    let mut total_rows = 0i64;
+    for cat in &state.schema.catalogs {
+        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM catalog_{}", cat.name))
+            .fetch_one(&state.pool)
+            .await?;
+        total_rows += n;
+    }
+    let movements: i64 = match crate::metadata::stock_register(&state.schema) {
+        Some(reg) => sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", reg.table()))
+            .fetch_one(&state.pool)
+            .await?,
+        None => 0,
+    };
+    for (label, value) in [
+        ("Catalog rows", total_rows),
+        ("Documents", total_docs),
+        ("Posted", posted_docs),
+        ("Stock movements", movements),
+    ] {
+        s.push_str(&format!(
+            "<div class=\"bg-white rounded shadow p-4\"><div class=\"text-2xl font-bold\">{}</div><div class=\"text-sm text-slate-500\">{}</div></div>",
+            value, label
+        ));
+    }
+    s.push_str("</div>");
+
+    // Stock balance cards.
+    let balances = db::stock_report(&state.pool, &state.schema).await?;
+    s.push_str("<h3 class=\"font-semibold mb-2\">Stock balances</h3>");
+    if balances.is_empty() {
+        s.push_str("<p class=\"text-sm text-slate-500\">No stock movements yet — post a goods receipt to see balances here.</p>");
+    } else {
+        s.push_str("<div class=\"grid grid-cols-2 md:grid-cols-3 gap-4\">");
+        for row in &balances {
+            let product = row
+                .get("product_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let warehouse = row
+                .get("warehouse_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let balance = row.get("balance").map(|v| v.to_string()).unwrap_or_default();
+            s.push_str(&format!(
+                "<div class=\"bg-white rounded shadow p-4\"><div class=\"text-lg font-semibold\">{}</div><div class=\"text-sm text-slate-500\">{}</div><div class=\"text-2xl font-bold text-blue-700 mt-1\">{}</div></div>",
+                esc(product),
+                esc(warehouse),
+                esc(&balance)
+            ));
+        }
+        s.push_str("</div>");
+    }
+    Ok(s)
+}
+
+/// GET /ui/reports/stock — stock balances as an HTML table.
+pub async fn stock_report_fragment(State(state): State<ApiState>) -> Html<String> {
+    match crate::api::stock_report(State(state.clone())).await {
+        Ok(Json(JsonValue::Array(rows))) => {
+            let mut s = String::from(
+                "<h2 class=\"text-lg font-semibold mb-3\">Stock balances</h2>\
+                 <div class=\"overflow-x-auto bg-white rounded shadow\"><table class=\"min-w-full text-sm\">\
+                 <thead><tr class=\"bg-slate-50 text-left\">\
+                 <th class=\"px-3 py-2\">Product</th><th class=\"px-3 py-2\">Warehouse</th><th class=\"px-3 py-2\">Balance</th>\
+                 </tr></thead><tbody>",
+            );
+            if rows.is_empty() {
+                s.push_str("<tr><td colspan=\"3\" class=\"px-3 py-4 text-center text-slate-400\">No stock movements yet</td></tr>");
+            }
+            for row in &rows {
+                let product = row
+                    .get("product_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let warehouse = row
+                    .get("warehouse_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let balance = row.get("balance").cloned().unwrap_or(JsonValue::Null);
+                s.push_str(&format!(
+                    "<tr class=\"border-t\"><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td></tr>",
+                    esc(product),
+                    esc(warehouse),
+                    esc(&balance.to_string())
+                ));
+            }
+            s.push_str("</tbody></table></div>");
+            Html(s)
+        }
+        Ok(_) => err_html("unexpected report shape"),
+        Err(e) => err_html(&e.message),
+    }
+}

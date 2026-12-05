@@ -1,0 +1,75 @@
+# Retail Shop — example business configuration
+#
+# A small shop + warehouse: products with barcodes, customers with a
+# discount, suppliers, and three documents: goods receipt, sales invoice
+# and customer return (a return puts the goods back into stock).
+#
+# Run it:
+#   DATABASE_URL=sqlite:retail.db cargo run -- examples/retail-shop/schema.yaml
+#   # then open http://localhost:3000
+#
+# Everything (API, UI, MCP tools) is generated from this file — no code
+# changes needed. See AGENTS.md for the schema rules.
+
+catalogs:
+  - name: products
+    label: Products
+    fields:
+      - { name: code, type: string }
+      - { name: name, type: string }
+      - { name: category, type: string }
+      - { name: price, type: number }
+      - { name: barcode, type: string }
+  - name: customers
+    label: Customers
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+      - { name: discount, type: number }
+  - name: suppliers
+    label: Suppliers
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+
+documents:
+  - name: goods_receipt
+    label: Goods Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: reference, ref: suppliers }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+  - name: sales_invoice
+    label: Sales Invoice
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: customer, type: reference, ref: customers }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+  - name: customer_return
+    label: Customer Return
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: customer, type: reference, ref: customers }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+registers:
+  - name: stock
+    label: Stock
+    dimensions:
+      - { name: product, type: reference, ref: products }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }

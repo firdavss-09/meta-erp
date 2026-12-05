@@ -1,0 +1,48 @@
+[package]
+name = "meta-erp"
+version = "0.1.0"
+edition = "2021"
+description = "Metadata-driven ERP and business-logic engine — single binary, zero external dependencies"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "meta-erp"
+path = "src/main.rs"
+
+[dependencies]
+# Web server + async runtime
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["macros"] }
+
+# Embedded database (SQLite is bundled — no system libsqlite3 needed)
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+
+# Serialization / metadata
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# Scripting for business logic (step 3: document posting rules).
+# Rhai is pure Rust — keeps the single-binary, zero-dependency promise.
+# (Lua/mlua was considered; it needs a C toolchain for the vendored Lua.)
+# Feature "serde": convert JSON <-> Rhai values for scripts.
+rhai = { version = "1", features = ["serde"] }
+
+# Static UI embedded into the binary (step 2: full HTMX pages via rust-embed).
+rust-embed = "8"
+
+# IDs + timestamps
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["clock"] }
+
+# Errors + logging
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[profile.release]
+# Small single binary (~20 MB target)
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

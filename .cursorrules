@@ -1,0 +1,40 @@
+# .cursorrules — Meta-ERP
+
+You are working in meta-erp: a metadata-driven ERP engine (1C architecture:
+Catalog → Document → Register) in Rust, single binary, embedded SQLite.
+
+## First: read AGENTS.md in the repo root. It is the source of truth.
+
+## Hard rules
+
+- **Schema is the source of truth.** New business objects go in `schema.yaml`
+  only. Never write per-entity handlers — the API, UI and MCP are generic.
+- **Posting scripts** live in `scripts/{doc}.rhai` (next to the schema file).
+  Iterate `doc.items`, read `stock["item-id|warehouse-id"]`, return movements
+  `#{ product, warehouse, quantity }` (`product` = item-dimension value).
+  Throw `"Omborda tovar yetarli emas: ..."` on insufficient stock.
+- **Axum 0.8 routes use `{param}`**, never `:param` (it panics at startup).
+- **Rhai Engine/Scope are `!Send`** — evaluate inside a block that ends
+  before any `.await`.
+- **SQL values are always bound parameters**, never interpolated.
+- **Lines tables use `parent_id`** (FK to the document), never `document_id`.
+- **In `--mcp` mode stdout is pure JSON-RPC** — log only to stderr.
+- **After every change run `./smoke-test.sh`** — it must pass (37+ checks).
+
+## Adding a module (Cash, Payroll, CRM...)
+
+1. `schema.yaml`: catalogs/documents/registers (+ lines for documents).
+2. `scripts/{new_doc}.rhai`: copy `scripts/sales_invoice.rhai` as template.
+3. Add smoke-test checks: create → post → balance → unpost → oversell rollback.
+4. New reports go in `src/db.rs` (generic over the schema), exposed in
+   `src/api.rs` + `src/ui.rs` + `src/mcp.rs`.
+
+## Key files
+
+- `schema.yaml` — the business model
+- `src/metadata.rs` — schema structs, entity resolution, stock register
+- `src/db.rs` — pool, schema→tables, CRUD, stock report
+- `src/posting.rs` — post/unpost transactions + Rhai
+- `src/mcp.rs` — MCP server (get_schema, list_records,
+  create_and_post_document, get_stock_balance)
+- `examples/` — retail-shop and service-center configs to copy from

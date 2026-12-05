@@ -1,0 +1,53 @@
+# Meta-ERP metadata — the whole data model lives here, not in code.
+# Catalogs = reference lists, Documents = business operations,
+# Registers = movements written when a document is posted.
+# Field types: string, number, integer, boolean, date, uuid, reference (ref: <catalog>).
+
+catalogs:
+  - name: products
+    label: Products
+    fields:
+      - { name: code, type: string }
+      - { name: name, type: string }
+      - { name: price, type: number }
+
+  - name: clients
+    label: Clients
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+
+documents:
+  - name: goods_receipt
+    label: Goods Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: reference, ref: clients }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+  - name: sales_invoice
+    label: Sales Invoice
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: client, type: reference, ref: clients }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+registers:
+  - name: stock
+    label: Stock Register
+    dimensions:
+      - { name: product, type: reference, ref: products }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }

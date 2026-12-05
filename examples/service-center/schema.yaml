@@ -1,0 +1,67 @@
+# Service Center — example business configuration
+#
+# A service/repair center: spare parts in stock, clients with cars,
+# technicians, and two documents: parts receipt (parts in) and service
+# order (parts used + labor). The stock register here is called
+# `parts_stock` and its item dimension is `part` (not `product`) — this
+# proves the engine is generic: any item dimension + warehouse works.
+#
+# Run it:
+#   DATABASE_URL=sqlite:service.db cargo run -- examples/service-center/schema.yaml
+#   # then open http://localhost:3000
+
+catalogs:
+  - name: spare_parts
+    label: Spare Parts
+    fields:
+      - { name: sku, type: string }
+      - { name: name, type: string }
+      - { name: price, type: number }
+  - name: clients
+    label: Clients
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+      - { name: car, type: string }
+  - name: technicians
+    label: Technicians
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+      - { name: specialty, type: string }
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+
+documents:
+  - name: parts_receipt
+    label: Parts Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: string }
+    lines:
+      - { name: part, type: reference, ref: spare_parts }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+  - name: service_order
+    label: Service Order
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: client, type: reference, ref: clients }
+      - { name: technician, type: reference, ref: technicians }
+      - { name: service_name, type: string }
+      - { name: labor_price, type: number }
+    lines:
+      - { name: part, type: reference, ref: spare_parts }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+registers:
+  - name: parts_stock
+    label: Parts Stock
+    dimensions:
+      - { name: part, type: reference, ref: spare_parts }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }

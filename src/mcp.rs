@@ -1,0 +1,298 @@
+//! Step 5.1 — built-in MCP server (Model Context Protocol) over stdio.
+//!
+//! Pure Rust, no extra crates: newline-delimited JSON-RPC 2.0 on stdin/stdout.
+//! Run: `./meta-erp --mcp [schema.yaml]`
+//! AI clients (Cursor, Claude Desktop, Windsurf, Muse) connect via stdio.
+//!
+//! Protocol (MCP 2024-11-05):
+//!   client -> initialize { protocolVersion, capabilities, clientInfo }
+//!   server -> { protocolVersion, capabilities: { tools: {} },
+//!               serverInfo: { name: "meta-erp", version } }
+//!   client -> notifications/initialized (no reply)
+//!   client -> tools/list   -> the 4 tools below
+//!   client -> tools/call { name, arguments } -> { content: [{type: "text", text}], isError? }
+//!   client -> ping -> {}
+//!
+//! IMPORTANT: nothing is ever written to stdout except JSON-RPC replies —
+//! logs go to stderr (see main.rs), or the client's parser breaks.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{json, Value as JsonValue};
+use sqlx::SqlitePool;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::db;
+use crate::error::ApiError;
+use crate::metadata::{EntityKind, Schema};
+use crate::values::{coerce_fields, DynValue};
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Run the MCP server until stdin closes.
+pub async fn run_mcp(
+    schema: Arc<Schema>,
+    pool: SqlitePool,
+    scripts_dir: PathBuf,
+) -> anyhow::Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(response) = handle_message(&schema, &pool, &scripts_dir, line).await {
+            out.write_all(response.as_bytes()).await?;
+            out.write_all(b"\n").await?;
+            out.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Handle one JSON-RPC message. Returns None for notifications (no reply).
+async fn handle_message(
+    schema: &Arc<Schema>,
+    pool: &SqlitePool,
+    scripts_dir: &PathBuf,
+    line: &str,
+) -> Option<String> {
+    let msg: JsonValue = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => return Some(error_response(JsonValue::Null, -32700, "Parse error")),
+    };
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    // A message without "id" is a notification: never reply to it.
+    let Some(id) = msg.get("id").cloned() else {
+        return None;
+    };
+    if method.is_empty() {
+        return Some(error_response(id, -32600, "Invalid Request: no method"));
+    }
+    match method {
+        "initialize" => {
+            let client_version = msg
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(PROTOCOL_VERSION);
+            Some(result_response(
+                id,
+                json!({
+                    "protocolVersion": client_version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "meta-erp",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            ))
+        }
+        "ping" => Some(result_response(id, json!({}))),
+        "tools/list" => Some(result_response(id, json!({ "tools": tool_defs() }))),
+        "tools/call" => {
+            let params = msg.get("params").cloned().unwrap_or(JsonValue::Null);
+            let name = params
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Some(result_response(
+                id,
+                call_tool(schema, pool, scripts_dir, &name, &args).await,
+            ))
+        }
+        _ => Some(error_response(id, -32601, "Method not found")),
+    }
+}
+
+fn result_response(id: JsonValue, result: JsonValue) -> String {
+    serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        .unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_string())
+}
+
+fn error_response(id: JsonValue, code: i64, message: &str) -> String {
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    }))
+    .unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_string())
+}
+
+/// The four tools exposed to AI clients.
+fn tool_defs() -> JsonValue {
+    json!([
+        {
+            "name": "get_schema",
+            "description": "Return the current schema.yaml: all catalogs, documents (with lines) and registers with their fields and types. Call this first to learn what exists.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "list_records",
+            "description": "List rows of a catalog or document (documents include their lines). Use get_schema first to see entity names and fields.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string", "description": "Catalog or document name, e.g. products, clients, sales_invoice" },
+                    "limit": { "type": "integer", "description": "Max rows to return (default 100, max 1000)" },
+                },
+                "required": ["entity"],
+            },
+        },
+        {
+            "name": "create_and_post_document",
+            "description": "Create a document AND post it immediately (one transaction). Use this for a natural-language business command once you parsed it: resolve names to IDs with list_records first, then pass header fields and lines. Reference fields take IDs, not names. Returns the posting summary {document, id, posted: true, movements}. If stock is insufficient the whole operation rolls back and an error is returned.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "doc": { "type": "string", "description": "Document name, e.g. goods_receipt, sales_invoice" },
+                    "fields": { "type": "object", "description": "Header fields, e.g. {\"warehouse\": \"<id>\", \"client\": \"<id>\"}" },
+                    "lines": { "type": "array", "items": { "type": "object" }, "description": "Tabular lines, e.g. [{\"product\": \"<id>\", \"quantity\": 5, \"price\": 1200}]" },
+                },
+                "required": ["doc", "fields"],
+            },
+        },
+        {
+            "name": "get_stock_balance",
+            "description": "Current warehouse balances: [{product, product_name, warehouse, warehouse_name, balance}]. Use it to check stock before a sale, or to answer 'how much do we have'.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
+    ])
+}
+
+fn text_result(text: String) -> JsonValue {
+    json!({ "content": [{ "type": "text", "text": text }] })
+}
+
+fn error_result(message: String) -> JsonValue {
+    json!({ "content": [{ "type": "text", "text": format!("Error: {}", message) }], "isError": true })
+}
+
+async fn call_tool(
+    schema: &Arc<Schema>,
+    pool: &SqlitePool,
+    scripts_dir: &PathBuf,
+    name: &str,
+    args: &JsonValue,
+) -> JsonValue {
+    match name {
+        "get_schema" => text_result(
+            serde_json::to_string_pretty(&json!({
+                "catalogs": schema.catalogs,
+                "documents": schema.documents,
+                "registers": schema.registers,
+            }))
+            .unwrap_or_else(|_| "{}".to_string()),
+        ),
+        "list_records" => match list_records(schema, pool, args).await {
+            Ok(text) => text_result(text),
+            Err(e) => error_result(e.message),
+        },
+        "create_and_post_document" => {
+            match create_and_post(schema, pool, scripts_dir, args).await {
+                Ok(text) => text_result(text),
+                Err(e) => error_result(e.message),
+            }
+        }
+        "get_stock_balance" => match db::stock_report(pool, schema).await {
+            Ok(rows) => text_result(
+                serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string()),
+            ),
+            Err(e) => error_result(e.message),
+        },
+        _ => error_result(format!("unknown tool '{}'", name)),
+    }
+}
+
+async fn list_records(
+    schema: &Arc<Schema>,
+    pool: &SqlitePool,
+    args: &JsonValue,
+) -> Result<String, ApiError> {
+    let entity_name = args
+        .get("entity")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::bad_request("list_records needs an 'entity' argument"))?;
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .clamp(1, 1000) as usize;
+    let entity = crate::metadata::resolve_entity(schema, entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    let mut rows = db::list_rows(pool, &entity).await?;
+    rows.truncate(limit);
+    if entity.kind == EntityKind::Document {
+        for row in &mut rows {
+            let id = row
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let lines = db::get_lines(pool, &entity, &id).await?;
+            if let JsonValue::Object(map) = row {
+                map.insert("lines".to_string(), JsonValue::Array(lines));
+            }
+        }
+    }
+    Ok(serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string()))
+}
+
+/// Create a document from structured arguments, then post it right away.
+async fn create_and_post(
+    schema: &Arc<Schema>,
+    pool: &SqlitePool,
+    scripts_dir: &PathBuf,
+    args: &JsonValue,
+) -> Result<String, ApiError> {
+    let doc_name = args
+        .get("doc")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::bad_request("create_and_post_document needs a 'doc' argument"))?;
+    let fields_obj = args
+        .get("fields")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| ApiError::bad_request("'fields' must be an object"))?;
+    let entity = crate::metadata::resolve_entity(schema, doc_name)
+        .filter(|e| e.kind == EntityKind::Document)
+        .ok_or_else(|| ApiError::not_found(format!("document '{}' not found", doc_name)))?;
+
+    let fields = coerce_fields(&entity.fields, fields_obj, &["id", "date"])
+        .map_err(ApiError::bad_request)?;
+    let mut lines: Vec<Vec<(String, DynValue)>> = vec![];
+    if let Some(JsonValue::Array(arr)) = args.get("lines") {
+        for (i, item) in arr.iter().enumerate() {
+            let line_obj = item
+                .as_object()
+                .ok_or_else(|| ApiError::bad_request(format!("lines[{}] must be an object", i)))?;
+            let line_fields = coerce_fields(&entity.lines, line_obj, &[])
+                .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
+            lines.push(line_fields);
+        }
+    }
+
+    let id = fields_obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let date = fields_obj
+        .get("date")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    db::insert_row(pool, &entity, &id, &fields, date.as_deref()).await?;
+    for (i, line_fields) in lines.iter().enumerate() {
+        db::insert_line(pool, &entity, &id, i as i64, line_fields).await?;
+    }
+    let summary =
+        crate::posting::post_document(pool, schema, scripts_dir, doc_name, &id).await?;
+    Ok(serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string()))
+}
