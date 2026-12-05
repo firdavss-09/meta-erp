@@ -635,7 +635,7 @@ rm -rf /tmp/plugin-test /tmp/plugin-test.db
 mkdir -p /tmp/plugin-test/plugins && cp schema.yaml /tmp/plugin-test/schema.yaml && cp -r scripts /tmp/plugin-test/scripts
 cp examples/wasm-plugin/allow-all.wasm examples/wasm-plugin/reject-expensive.wasm /tmp/plugin-test/plugins/
 DATABASE_URL=sqlite:/tmp/plugin-test.db PORT=3011 ./target/debug/meta-erp /tmp/plugin-test/schema.yaml > /tmp/plugin-test.log 2>&1 &
-PPID=$!
+PLUGIN_PID=$!
 sleep 2
 PB=http://localhost:3011
 PPROD=$(curl -sf -X POST $PB/api/products -H 'Content-Type: application/json' -d '{"code":"P-PL","name":"PluginWidget","price":300}' | jget "['id']")
@@ -652,7 +652,7 @@ check "plugins: the rejected sale stayed a draft and stock is untouched (10)" \
 PSMALL=$(curl -sf -X POST $PB/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$PWH\",\"client\":\"$PCLIENT\",\"lines\":[{\"product\":\"$PPROD\",\"quantity\":5,\"price\":100}]}" | jget "['id']")
 check "plugins: a 500-total sale posts fine" \
   bash -c "curl -sf -X POST $PB/api/documents/sales_invoice/$PSMALL/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['posted'] is True and d['plugins']==2, d\""
-kill $PPID 2>/dev/null || true
+kill $PLUGIN_PID 2>/dev/null || true
 # A broken plugin must fail startup loudly, not silently not run.
 rm -rf /tmp/plugin-bad && mkdir -p /tmp/plugin-bad/plugins && cp schema.yaml /tmp/plugin-bad/schema.yaml && cp -r scripts /tmp/plugin-bad/scripts
 echo "this is not wasm" > /tmp/plugin-bad/plugins/bad.wasm
