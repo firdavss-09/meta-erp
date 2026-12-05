@@ -1,7 +1,15 @@
 # Meta-ERP metadata — the whole data model lives here, not in code.
 # Catalogs = reference lists, Documents = business operations,
 # Registers = movements written when a document is posted.
-# Field types: string, number, integer, boolean, date, uuid, reference (ref: <catalog>).
+# Field types: string, number, integer, boolean, date, uuid, reference (ref: <catalog>),
+# enum (enum: <name>, see top-level enums:).
+# Registers: type: accumulation (default, summed movements like stock)
+# or type: information (current values / history like prices;
+# periodic: true keeps every dated record).
+
+enums:
+  - name: payment_method
+    values: [cash, card, transfer]
 
 catalogs:
   - name: products
@@ -38,6 +46,7 @@ documents:
     fields:
       - { name: warehouse, type: reference, ref: warehouses }
       - { name: client, type: reference, ref: clients }
+      - { name: payment_method, type: enum, enum: payment_method }
     lines:
       - { name: product, type: reference, ref: products }
       - { name: quantity, type: number }
@@ -51,3 +60,16 @@ registers:
       - { name: warehouse, type: reference, ref: warehouses }
     resources:
       - { name: quantity, type: number }
+
+  # Information register (step 7.2): the price history of each product.
+  # Written by goods_receipt posting (scripts/goods_receipt.rhai) and
+  # directly via POST /api/price_history; read via
+  # GET /api/registers/price_history/latest?product=<id>.
+  - name: price_history
+    label: Price History
+    type: information
+    periodic: true
+    dimensions:
+      - { name: product, type: reference, ref: products }
+    resources:
+      - { name: price, type: number }

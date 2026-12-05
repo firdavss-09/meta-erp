@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// Whole metadata file: catalogs, documents, registers.
+/// Whole metadata file: catalogs, documents, registers, enums.
+/// (v0.2.0: `enums` + register `type`/`periodic` are optional — old
+/// schemas without them keep working exactly as before.)
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Schema {
     #[serde(default)]
@@ -9,6 +11,24 @@ pub struct Schema {
     pub documents: Vec<DocumentDef>,
     #[serde(default)]
     pub registers: Vec<RegisterDef>,
+    #[serde(default)]
+    pub enums: Vec<EnumDef>,
+}
+
+impl Schema {
+    /// Find an enum by name (case-insensitive).
+    pub fn find_enum(&self, name: &str) -> Option<&EnumDef> {
+        self.enums.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// One enumeration: a closed set of allowed string values.
+/// A field with `type: enum, enum: <name>` only accepts these values.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct EnumDef {
+    pub name: String,
+    #[serde(default)]
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -37,12 +57,30 @@ pub struct RegisterDef {
     pub name: String,
     #[serde(default)]
     pub label: String,
+    /// `accumulation` (default) — movements that are summed (stock).
+    /// `information` — current values / history (prices, exchange rates).
+    #[serde(rename = "type", default)]
+    pub register_type: RegisterType,
+    /// Information registers only: keep every dated record (price
+    /// history) instead of one current row per dimension set.
+    #[serde(default)]
+    pub periodic: bool,
     /// Dimensions = what the movement is grouped by (product, warehouse...).
     #[serde(default)]
     pub dimensions: Vec<FieldDef>,
     /// Resources = what changes (quantity, amount...).
     #[serde(default)]
     pub resources: Vec<FieldDef>,
+}
+
+/// Register kind (v0.2.0). Defaults to `accumulation`, so schemas
+/// written for v0.1.0 keep their meaning.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RegisterType {
+    #[default]
+    Accumulation,
+    Information,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -53,6 +91,10 @@ pub struct FieldDef {
     /// For `reference` fields: the catalog this field points to.
     #[serde(rename = "ref", default)]
     pub reference: Option<String>,
+    /// For `enum` fields: the enum (from top-level `enums:`) whose
+    /// values this field accepts.
+    #[serde(rename = "enum", default)]
+    pub enum_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -65,15 +107,16 @@ pub enum FieldType {
     Date,
     Reference,
     Uuid,
+    /// Closed value set — stored as TEXT, validated against the enum.
+    Enum,
 }
 
 impl FieldType {
     /// SQLite column type for a metadata field.
     pub fn sql_type(&self) -> &'static str {
         match self {
-            FieldType::String | FieldType::Date | FieldType::Reference | FieldType::Uuid => {
-                "TEXT"
-            }
+            FieldType::String | FieldType::Date | FieldType::Reference | FieldType::Uuid
+            | FieldType::Enum => "TEXT",
             FieldType::Number => "REAL",
             FieldType::Integer | FieldType::Boolean => "INTEGER",
         }
@@ -81,10 +124,56 @@ impl FieldType {
 }
 
 /// Load and parse `schema.yaml` (or any YAML file with the same shape).
+/// Also validates the schema: every `enum` field must name a defined
+/// enum (with at least one value), and enum names must be unique.
+/// A bad schema fails fast at startup, not on the first bad write.
 pub fn load_schema(path: &str) -> anyhow::Result<Schema> {
     let text = std::fs::read_to_string(path)?;
     let schema: Schema = serde_yaml::from_str(&text)?;
+    validate_schema(&schema)?;
     Ok(schema)
+}
+
+fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    for e in &schema.enums {
+        if e.values.is_empty() {
+            anyhow::bail!("enum '{}' has no values", e.name);
+        }
+        if !seen.insert(e.name.to_lowercase()) {
+            anyhow::bail!("duplicate enum '{}'", e.name);
+        }
+    }
+    let check_fields = |fields: &[FieldDef]| -> anyhow::Result<()> {
+        for f in fields {
+            if f.field_type == FieldType::Enum {
+                let Some(name) = &f.enum_name else {
+                    anyhow::bail!("field '{}' has type enum but no `enum:` name", f.name);
+                };
+                if schema.find_enum(name).is_none() {
+                    anyhow::bail!(
+                        "field '{}' refers to unknown enum '{}'",
+                        f.name,
+                        name
+                    );
+                }
+            }
+        }
+        Ok(())
+    };
+    for c in &schema.catalogs {
+        check_fields(&c.fields)?;
+    }
+    for d in &schema.documents {
+        check_fields(&d.fields)?;
+        check_fields(&d.lines)?;
+    }
+    for r in &schema.registers {
+        check_fields(&r.dimensions)?;
+        check_fields(&r.resources)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +207,10 @@ pub struct EntityDef {
     pub fields: Vec<FieldDef>,
     /// Document lines (only for documents).
     pub lines: Vec<FieldDef>,
+    /// Registers only: accumulation (default) or information.
+    pub register_type: RegisterType,
+    /// Registers only: periodic information register (dated history).
+    pub periodic: bool,
 }
 
 impl EntityDef {
@@ -158,11 +251,15 @@ impl StockRegister {
     }
 }
 
-/// Find the stock register: the first register with a `warehouse`
-/// dimension (plus one other dimension), else the first register with
-/// exactly two dimensions and one resource.
+/// Find the stock register: the first ACCUMULATION register with a
+/// `warehouse` dimension (plus one other dimension), else the first
+/// accumulation register with exactly two dimensions and one resource.
+/// Information registers are never a stock register.
 pub fn stock_register(schema: &Schema) -> Option<StockRegister> {
     for r in &schema.registers {
+        if r.register_type != RegisterType::Accumulation {
+            continue;
+        }
         if r.dimensions.len() == 2 && r.resources.len() == 1 {
             if let Some(wh) = r.dimensions.iter().find(|f| f.name == "warehouse") {
                 let item = r.dimensions.iter().find(|f| f.name != "warehouse")?;
@@ -178,6 +275,9 @@ pub fn stock_register(schema: &Schema) -> Option<StockRegister> {
         }
     }
     for r in &schema.registers {
+        if r.register_type != RegisterType::Accumulation {
+            continue;
+        }
         if r.dimensions.len() == 2 && r.resources.len() == 1 {
             let (a, b) = (&r.dimensions[0], &r.dimensions[1]);
             return Some(StockRegister {
@@ -193,6 +293,14 @@ pub fn stock_register(schema: &Schema) -> Option<StockRegister> {
     None
 }
 
+/// Find a register definition by name (case-insensitive).
+pub fn resolve_register<'s>(schema: &'s Schema, name: &str) -> Option<&'s RegisterDef> {
+    schema
+        .registers
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(name))
+}
+
 /// Find an entity by name (case-insensitive: `/api/Products` == `/api/products`).
 pub fn resolve_entity(schema: &Schema, name: &str) -> Option<EntityDef> {
     for c in &schema.catalogs {
@@ -203,6 +311,8 @@ pub fn resolve_entity(schema: &Schema, name: &str) -> Option<EntityDef> {
                 label: display_label(&c.label, &c.name),
                 fields: c.fields.clone(),
                 lines: vec![],
+                register_type: RegisterType::Accumulation,
+                periodic: false,
             });
         }
     }
@@ -214,6 +324,8 @@ pub fn resolve_entity(schema: &Schema, name: &str) -> Option<EntityDef> {
                 label: display_label(&d.label, &d.name),
                 fields: d.fields.clone(),
                 lines: d.lines.clone(),
+                register_type: RegisterType::Accumulation,
+                periodic: false,
             });
         }
     }
@@ -227,6 +339,8 @@ pub fn resolve_entity(schema: &Schema, name: &str) -> Option<EntityDef> {
                 label: display_label(&r.label, &r.name),
                 fields,
                 lines: vec![],
+                register_type: r.register_type,
+                periodic: r.periodic,
             });
         }
     }

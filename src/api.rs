@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -10,8 +11,8 @@ use sqlx::SqlitePool;
 
 use crate::db;
 use crate::error::ApiError;
-use crate::metadata::{EntityKind, Schema};
-use crate::values::{coerce_fields, DynValue};
+use crate::metadata::{EntityKind, RegisterType, Schema};
+use crate::values::{coerce_fields, validate_enum_fields, DynValue};
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -57,6 +58,9 @@ pub async fn get_entity(
 /// POST /api/{entity} — create a row from a JSON object.
 /// Body: { field: value, ... } plus optional "id" and, for documents,
 /// optional "date" and "lines": [ { line-field: value, ... } ].
+/// Information registers also accept direct writes (optional "date"
+/// is the record's period; default now). Accumulation registers are
+/// still written only by document posting.
 pub async fn create_entity(
     State(state): State<ApiState>,
     Path(entity_name): Path<String>,
@@ -64,17 +68,48 @@ pub async fn create_entity(
 ) -> Result<(StatusCode, Json<JsonValue>), ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
-    if entity.kind == EntityKind::Register {
-        return Err(ApiError::bad_request(
-            "registers are written by document posting, not by hand",
-        ));
-    }
     let obj = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
 
+    if entity.kind == EntityKind::Register {
+        if entity.register_type != RegisterType::Information {
+            return Err(ApiError::bad_request(
+                "registers are written by document posting, not by hand",
+            ));
+        }
+        let fields = coerce_fields(&entity.fields, obj, &["id", "date"])
+            .map_err(ApiError::bad_request)?;
+        validate_enum_fields(&state.schema, &entity.fields, &fields)
+            .map_err(ApiError::bad_request)?;
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let date = obj
+            .get("date")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        db::insert_register_row(
+            &state.pool,
+            &entity,
+            &id,
+            &fields,
+            None,
+            date.as_deref(),
+        )
+        .await?;
+        let created = db::get_row(&state.pool, &entity, &id)
+            .await?
+            .ok_or_else(|| ApiError::internal("created row vanished"))?;
+        return Ok((StatusCode::CREATED, Json(created)));
+    }
+
     // Coerce header fields by schema type; reject unknown keys.
     let fields = coerce_fields(&entity.fields, obj, &["id", "lines", "date"])
+        .map_err(ApiError::bad_request)?;
+    validate_enum_fields(&state.schema, &entity.fields, &fields)
         .map_err(ApiError::bad_request)?;
     let mut date: Option<String> = None;
     if entity.kind == EntityKind::Document {
@@ -100,6 +135,8 @@ pub async fn create_entity(
                 .as_object()
                 .ok_or_else(|| ApiError::bad_request(format!("lines[{}] must be an object", i)))?;
             let line_fields = coerce_fields(&entity.lines, line_obj, &[])
+                .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
+            validate_enum_fields(&state.schema, &entity.lines, &line_fields)
                 .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
             lines.push(line_fields);
         }
@@ -147,4 +184,31 @@ pub async fn unpost_document(
 pub async fn stock_report(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
     let rows = db::stock_report(&state.pool, &state.schema).await?;
     Ok(Json(json!(rows)))
+}
+
+/// GET /api/registers/{name}/latest?{dimension}={value}... — the newest
+/// record of an information register for the given dimension values
+/// (step 7.2). Newest `date` wins; 404 when nothing matches.
+pub async fn latest_register_row(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let register = crate::metadata::resolve_register(&state.schema, &name)
+        .ok_or_else(|| ApiError::not_found(format!("register '{}' not found", name)))?;
+    if register.register_type != RegisterType::Information {
+        return Err(ApiError::bad_request(format!(
+            "register '{}' is not an information register",
+            name
+        )));
+    }
+    let row = db::latest_info_row(&state.pool, register, &params)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "no records in register '{}' for this filter",
+                name
+            ))
+        })?;
+    Ok(Json(row))
 }

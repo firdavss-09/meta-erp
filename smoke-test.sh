@@ -155,13 +155,14 @@ reqs = [
   {\"jsonrpc\": \"2.0\", \"id\": 8, \"method\": \"tools/call\", \"params\": {\"name\": \"no_such_tool\", \"arguments\": {}}},
   {\"jsonrpc\": \"2.0\", \"id\": 9, \"method\": \"no_such_method\"},
   {\"jsonrpc\": \"2.0\", \"id\": 10, \"method\": \"ping\"},
+  {\"jsonrpc\": \"2.0\", \"id\": 11, \"method\": \"tools/call\", \"params\": {\"name\": \"get_latest_record\", \"arguments\": {\"register\": \"price_history\", \"filter\": {\"product\": __import__('os').environ['MOUSE']}}}},
 ]
 inp = \"\\n\".join(json.dumps(r) for r in reqs) + \"\\n\"
 out = subprocess.run([\"./target/debug/meta-erp\", \"--mcp\"], input=inp, capture_output=True, text=True, timeout=30)
 lines = [json.loads(l) for l in out.stdout.strip().split(\"\\n\")]
 by_id = {r[\"id\"]: r for r in lines}
 assert by_id[1][\"result\"][\"serverInfo\"][\"name\"] == \"meta-erp\", by_id[1]
-assert [t[\"name\"] for t in by_id[2][\"result\"][\"tools\"]] == [\"get_schema\", \"list_records\", \"create_and_post_document\", \"get_stock_balance\"], by_id[2]
+assert [t[\"name\"] for t in by_id[2][\"result\"][\"tools\"]] == [\"get_schema\", \"list_records\", \"create_and_post_document\", \"get_stock_balance\", \"get_latest_record\"], by_id[2]
 assert \"products\" in by_id[3][\"result\"][\"content\"][0][\"text\"]
 assert \"Laptop\" in by_id[4][\"result\"][\"content\"][0][\"text\"]
 bal5 = json.loads(by_id[5][\"result\"][\"content\"][0][\"text\"])
@@ -173,6 +174,9 @@ assert {r[\"product_name\"]: r[\"balance\"] for r in bal7} == {\"Laptop\": 2.0, 
 assert by_id[8][\"result\"].get(\"isError\") is True, by_id[8]
 assert by_id[9][\"error\"][\"code\"] == -32601, by_id[9]
 assert by_id[10][\"result\"] == {}, by_id[10]
+assert \"payment_method\" in by_id[3][\"result\"][\"content\"][0][\"text\"] and \"transfer\" in by_id[3][\"result\"][\"content\"][0][\"text\"]
+latest = json.loads(by_id[11][\"result\"][\"content\"][0][\"text\"])
+assert latest[\"price\"] == 25 and latest[\"product\"] == __import__('os').environ['MOUSE'], latest
 # No stray logs on stdout: every line must be a JSON-RPC message.
 assert all(\"jsonrpc\" in r for r in lines), lines
 print(\"mcp ok:\", len(lines), \"replies\")
@@ -238,6 +242,49 @@ sleep 2
 check "repeat --seed does not duplicate (still 6 products)" \
   bash -c "curl -sf $SEEDBASE/api/products | python3 -c \"import sys,json; assert len(json.load(sys.stdin))==6\" && grep -q 'not empty' /tmp/seed-test2.log"
 kill $SEED_PID 2>/dev/null || true
+
+echo "== step 7.1: enums =="
+check "POST sales_invoice with payment_method card is accepted" \
+  bash -c "curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"payment_method\":\"card\",\"lines\":[]}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['payment_method']=='card', d\""
+check "POST sales_invoice with payment_method bitcoin is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"payment_method\":\"bitcoin\"}')\" = 400"
+check "GET /api/schema lists the payment_method enum" \
+  bash -c "curl -sf $BASE/api/schema | python3 -c \"import sys,json; s=json.load(sys.stdin); e=[x for x in s['enums'] if x['name']=='payment_method']; assert len(e)==1 and e[0]['values']==['cash','card','transfer'], s['enums']\""
+check "UI sales_invoice form has a payment_method dropdown" \
+  bash -c "curl -sf $BASE/ui/sales_invoice | grep -q 'name=\"payment_method\"' && curl -sf $BASE/ui/sales_invoice | grep -q '<option value=\"transfer\">transfer</option>'"
+
+echo "== step 7.2: information registers =="
+check "latest Laptop price is 1200 (written by receipt posting)" \
+  bash -c "curl -sf '$BASE/api/registers/price_history/latest?product=$PROD' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['price']==1200, d\""
+check "latest Mouse price is 25" \
+  bash -c "curl -sf '$BASE/api/registers/price_history/latest?product=$MOUSE' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['price']==25, d\""
+KEYBOARD=$(curl -sf -X POST $BASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-003","name":"Keyboard","price":45}' | jget "['id']")
+check "latest price for a product with no price history is 404" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/api/registers/price_history/latest?product=$KEYBOARD')\" = 404"
+check "direct POST to price_history is allowed (201)" \
+  bash -c "curl -sf -X POST $BASE/api/price_history -H 'Content-Type: application/json' -d '{\"product\":\"$PROD\",\"price\":1300}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['price']==1300, d\""
+check "latest Laptop price is now 1300" \
+  bash -c "curl -sf '$BASE/api/registers/price_history/latest?product=$PROD' | python3 -c \"import sys,json; assert json.load(sys.stdin)['price']==1300\""
+check "latest on the stock (accumulation) register is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/api/registers/stock/latest?product=$PROD')\" = 400"
+# get_latest dedup: a receipt at the same price writes no new row.
+DOC7=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1300}]}" | jget "['id']")
+check "receipt at the same price posts with 0 info records (get_latest dedup)" \
+  bash -c "curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC7/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['movements']==1 and d['info_records']==0, d\""
+check "Laptop still has 2 price rows after the dedup receipt" \
+  bash -c "curl -sf $BASE/api/price_history | python3 -c \"import sys,json; rows=[r for r in json.load(sys.stdin) if r['product']=='$PROD']; assert len(rows)==2, rows\""
+# A receipt at a new price writes one new row.
+DOC8=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1400}]}" | jget "['id']")
+check "receipt at a new price posts with 1 info record" \
+  bash -c "curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC8/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['info_records']==1, d\""
+check "latest Laptop price is now 1400" \
+  bash -c "curl -sf '$BASE/api/registers/price_history/latest?product=$PROD' | python3 -c \"import sys,json; assert json.load(sys.stdin)['price']==1400\""
+check "unposting the 1400 receipt removes its price row (removed_info=1)" \
+  bash -c "curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC8/unpost | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['removed_info']==1, d\" && curl -sf '$BASE/api/registers/price_history/latest?product=$PROD' | python3 -c \"import sys,json; assert json.load(sys.stdin)['price']==1300\""
+check "unposting the dedup receipt removes 0 info rows" \
+  bash -c "curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC7/unpost | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['removed_info']==0, d\""
+check "stock is back to Laptop 2, Mouse 2 after unposting both test receipts" \
+  bash -c "curl -sf $BASE/api/reports/stock | python3 -c \"import sys,json; rows={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert rows=={'Laptop': 2.0, 'Mouse': 2.0}, rows\""
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

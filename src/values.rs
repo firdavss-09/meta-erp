@@ -1,6 +1,6 @@
 use serde_json::Value as JsonValue;
 
-use crate::metadata::{FieldDef, FieldType};
+use crate::metadata::{FieldDef, FieldType, Schema};
 
 /// A single field value, typed by the schema. Used to bind parameters
 /// safely (never string-interpolate values into SQL).
@@ -14,15 +14,19 @@ pub enum DynValue {
 }
 
 /// Convert a JSON body value to a typed value, following the schema field type.
+/// Enum values coerce like strings; membership is checked separately
+/// by `validate_enum_fields` (it needs the schema's enum definitions).
 pub fn coerce_json(field_type: FieldType, value: &JsonValue) -> Result<DynValue, String> {
     match field_type {
-        FieldType::String | FieldType::Date | FieldType::Reference | FieldType::Uuid => {
-            match value {
-                JsonValue::String(s) => Ok(DynValue::Text(s.clone())),
-                JsonValue::Null => Ok(DynValue::Null),
-                other => Err(format!("expected a string, got {}", other)),
-            }
-        }
+        FieldType::String
+        | FieldType::Date
+        | FieldType::Reference
+        | FieldType::Uuid
+        | FieldType::Enum => match value {
+            JsonValue::String(s) => Ok(DynValue::Text(s.clone())),
+            JsonValue::Null => Ok(DynValue::Null),
+            other => Err(format!("expected a string, got {}", other)),
+        },
         FieldType::Number => match value {
             JsonValue::Number(n) => n
                 .as_f64()
@@ -79,9 +83,8 @@ pub fn coerce_str(field_type: FieldType, value: &str) -> Result<DynValue, String
         return Ok(DynValue::Null);
     }
     match field_type {
-        FieldType::String | FieldType::Date | FieldType::Reference | FieldType::Uuid => {
-            Ok(DynValue::Text(value.to_string()))
-        }
+        FieldType::String | FieldType::Date | FieldType::Reference | FieldType::Uuid
+        | FieldType::Enum => Ok(DynValue::Text(value.to_string())),
         FieldType::Number => value
             .parse::<f64>()
             .map(DynValue::Real)
@@ -95,4 +98,42 @@ pub fn coerce_str(field_type: FieldType, value: &str) -> Result<DynValue, String
             "on" | "true" | "1" | "yes"
         ))),
     }
+}
+
+/// Check enum-typed values against their enum definitions.
+/// NULL (missing field) is always allowed — only a present value must
+/// be one of the enum's values. `load_schema` already guarantees the
+/// enum exists, so a missing definition here is treated as "no check".
+pub fn validate_enum_fields(
+    schema: &Schema,
+    fields: &[FieldDef],
+    values: &[(String, DynValue)],
+) -> Result<(), String> {
+    for field in fields {
+        if field.field_type != FieldType::Enum {
+            continue;
+        }
+        let Some((_, DynValue::Text(value))) =
+            values.iter().find(|(name, _)| name == &field.name)
+        else {
+            continue;
+        };
+        let Some(enum_def) = field
+            .enum_name
+            .as_deref()
+            .and_then(|name| schema.find_enum(name))
+        else {
+            continue;
+        };
+        if !enum_def.values.iter().any(|v| v == value) {
+            return Err(format!(
+                "field '{}': value '{}' is not in enum {} ({})",
+                field.name,
+                value,
+                enum_def.name,
+                enum_def.values.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }

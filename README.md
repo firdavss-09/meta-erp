@@ -115,6 +115,52 @@ movements
 (with forms, tables, and a Dashboard), and the MCP tools all come from the
 schema — no per-entity code anywhere.
 
+## Enums & information registers (v0.2.0)
+
+**Enums** — a closed set of allowed values, declared once and enforced
+everywhere:
+
+```yaml
+enums:
+  - name: payment_method
+    values: [cash, card, transfer]
+
+documents:
+  - name: sales_invoice
+    fields:
+      - { name: payment_method, type: enum, enum: payment_method }
+```
+
+A value outside the list is a `400 Bad Request` (REST, UI form, MCP).
+The UI renders the field as a dropdown; `get_schema` shows the values
+to AI clients.
+
+**Information registers** — registers are not only summed movements.
+`type: information` holds current values and history (prices, exchange
+rates); `periodic: true` keeps every dated record:
+
+```yaml
+registers:
+  - name: price_history
+    type: information
+    periodic: true
+    dimensions:
+      - { name: product, type: reference, ref: products }
+    resources:
+      - { name: price, type: number }
+```
+
+- A posting script writes with `write_info("price_history", #{ product: ...,
+  price: ... })` — in the same transaction as the stock movements, so
+  unposting removes the price row too. `get_latest("price_history",
+  #{ product: ... })` reads the newest row (or `()` when there is none)
+  from a pre-posting snapshot.
+- Or write directly: `POST /api/price_history {"product": "...",
+  "price": 1300}` (optional `"date"` is the record's period).
+- Read the current value: `GET
+  /api/registers/price_history/latest?product=<id>` — or ask the AI,
+  which has a `get_latest_record` MCP tool for the same thing.
+
 ## Features
 
 - **Schema-driven** — catalogs, documents, registers and lines are defined
@@ -129,12 +175,21 @@ schema — no per-entity code anywhere.
   products), with a **+ Add Row** button in the UI.
 - **Dynamic CRUD API** — `GET/POST /api/{entity}` for every object in the
   schema, case-insensitive, no handlers to write.
-- **Auto-generated HTMX UI** — menu, tables, add-forms (references become
-  `<select>`), document detail with lines, Post/Unpost buttons, Dashboard
+- **Enums** — closed value sets in `schema.yaml`
+  (`type: enum, enum: payment_method`); validated on every write path,
+  rendered as `<select>` dropdowns in the UI, visible to AI via
+  `get_schema`.
+- **Information registers** — alongside accumulation registers (stock),
+  `type: information` registers hold current values and history (prices,
+  exchange rates). Written by posting scripts (`write_info`) or directly
+  via the API; read with `GET /api/registers/{name}/latest` or the
+  `get_latest_record` MCP tool.
+- **Auto-generated HTMX UI** — menu, tables, add-forms (references and
+  enums become `<select>`), document detail with lines, Post/Unpost buttons, Dashboard
   with stock cards, toast notifications.
 - **Built-in MCP server** — AI agents (Cursor, Claude Desktop, Windsurf)
-  can read the schema, list records, check stock, and create + post
-  documents from natural language.
+  can read the schema, list records, check stock, read the latest price,
+  and create + post documents from natural language.
 - **Real-world templates** — `examples/retail-shop` (with customer
   returns) and `examples/service-center` (spare parts; its register's item
   dimension is `part`, proving the engine is generic).
@@ -182,10 +237,11 @@ pure Rust, JSON-RPC 2.0, no extra dependencies:
 
 | Tool | Description |
 |---|---|
-| `get_schema` | Learn the business model (catalogs, documents, registers) |
+| `get_schema` | Learn the business model (catalogs, documents, registers, enums) |
 | `list_records` | Read any catalog/document (resolves names to IDs) |
 | `create_and_post_document` | Create + post a document in one call |
 | `get_stock_balance` | Current balances per product × warehouse |
+| `get_latest_record` | Newest record of an information register (e.g. current price) |
 
 Example session:
 
@@ -212,10 +268,11 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 |---|---|
 | `GET /api/{entity}` | All rows as JSON (case-insensitive) |
 | `GET /api/{entity}/{id}` | One row; documents include `lines` |
-| `POST /api/{entity}` | Insert a row (documents accept `"lines": [...]`) |
+| `POST /api/{entity}` | Insert a row (documents accept `"lines": [...]`; information registers accept direct writes) |
 | `POST /api/documents/{doc}/{id}/post` | Post: run the Rhai script, write movements, mark posted |
 | `POST /api/documents/{doc}/{id}/unpost` | Unpost: delete the document's movements, mark draft |
 | `GET /api/reports/stock` | Current balances (`SUM(quantity)` by item × warehouse) |
+| `GET /api/registers/{name}/latest?{dimension}={value}` | Newest record of an information register for the filter |
 | `GET /api/schema` | The loaded metadata as JSON |
 | `GET /ui/dashboard` | Dashboard (counts + stock cards) |
 
@@ -225,7 +282,7 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (50 checks) — must pass
+./smoke-test.sh              # full end-to-end suite (67 checks) — must pass
 cargo build --release        # 4.5 MB binary
 ```
 

@@ -59,9 +59,22 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
     }
 
     for register in &schema.registers {
+        // Accumulation registers are only ever written by document
+        // posting, so document_id/document_type are NOT NULL there.
+        // Information registers can also be written directly via the
+        // API (no document), so those two columns are nullable for
+        // them. `date` doubles as the period for periodic registers.
+        let (doc_id_col, doc_type_col) = match register.register_type {
+            crate::metadata::RegisterType::Accumulation => {
+                ("document_id TEXT NOT NULL", "document_type TEXT NOT NULL")
+            }
+            crate::metadata::RegisterType::Information => {
+                ("document_id TEXT", "document_type TEXT")
+            }
+        };
         let mut sql = format!(
-            "CREATE TABLE IF NOT EXISTS register_{} (\n  id TEXT PRIMARY KEY,\n  document_id TEXT NOT NULL,\n  document_type TEXT NOT NULL,\n  date TEXT NOT NULL",
-            register.name
+            "CREATE TABLE IF NOT EXISTS register_{} (\n  id TEXT PRIMARY KEY,\n  {},\n  {},\n  date TEXT NOT NULL",
+            register.name, doc_id_col, doc_type_col
         );
         push_columns(&mut sql, &register.dimensions);
         push_columns(&mut sql, &register.resources);
@@ -362,6 +375,110 @@ pub async fn stock_report(pool: &SqlitePool, schema: &Schema) -> Result<Vec<Json
         table = reg.table(),
     );
     let rows = sqlx::query(&sql).fetch_all(pool).await?;
+    Ok(rows.iter().map(row_to_json).collect())
+}
+
+/// Insert one row into a register table.
+/// `document` is Some((document_type, document_id)) when the row comes
+/// from a document posting (Rhai `write_info`), None for a direct API
+/// write. `date` is the record's date/period (None = now).
+/// Works with a pool or inside a transaction (generic executor).
+pub async fn insert_register_row<'e, E>(
+    executor: E,
+    entity: &EntityDef,
+    id: &str,
+    fields: &[(String, DynValue)],
+    document: Option<(&str, &str)>,
+    date: Option<&str>,
+) -> Result<String, ApiError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let mut columns = vec![
+        "id".to_string(),
+        "document_id".to_string(),
+        "document_type".to_string(),
+        "date".to_string(),
+    ];
+    let mut values: Vec<DynValue> = vec![
+        DynValue::Text(id.to_string()),
+        document
+            .map(|(_, doc_id)| DynValue::Text(doc_id.to_string()))
+            .unwrap_or(DynValue::Null),
+        document
+            .map(|(doc_type, _)| DynValue::Text(doc_type.to_string()))
+            .unwrap_or(DynValue::Null),
+        DynValue::Text(
+            date.map(|d| d.to_string())
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        ),
+    ];
+    for (name, value) in fields {
+        columns.push(name.clone());
+        values.push(value.clone());
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(columns.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "INSERT INTO {} ({}) VALUES ({})",
+        entity.table(),
+        columns.join(", "),
+        placeholders
+    );
+    let mut query = sqlx::query(&sql);
+    for value in &values {
+        query = bind_value(query, value);
+    }
+    query.execute(executor).await?;
+    Ok(id.to_string())
+}
+
+/// Latest record of an information register for the given dimension
+/// filter: newest `date` first (ties broken by insertion order).
+/// Only dimension columns are filterable; other query params are ignored.
+pub async fn latest_info_row(
+    pool: &SqlitePool,
+    register: &crate::metadata::RegisterDef,
+    filters: &std::collections::HashMap<String, String>,
+) -> Result<Option<JsonValue>, ApiError> {
+    let table = format!("register_{}", register.name);
+    let mut sql = format!("SELECT * FROM {}", table);
+    let mut clauses: Vec<String> = vec![];
+    let mut values: Vec<String> = vec![];
+    for dim in &register.dimensions {
+        if let Some(v) = filters.get(&dim.name) {
+            clauses.push(format!("{} = ?", dim.name));
+            values.push(v.clone());
+        }
+    }
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY date DESC, rowid DESC LIMIT 1");
+    let mut query = sqlx::query(&sql);
+    for v in &values {
+        query = query.bind(v);
+    }
+    let row = query.fetch_optional(pool).await?;
+    Ok(row.map(|r| row_to_json(&r)))
+}
+
+/// All rows of an information register, newest first — the snapshot
+/// Rhai `get_latest` reads from during a posting (inside the same
+/// transaction, so the script sees the pre-posting state).
+pub async fn load_info_rows(
+    tx: &mut Tx<'_>,
+    register: &crate::metadata::RegisterDef,
+) -> Result<Vec<JsonValue>, ApiError> {
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM register_{} ORDER BY date DESC, rowid DESC",
+        register.name
+    ))
+    .fetch_all(&mut **tx)
+    .await?;
     Ok(rows.iter().map(row_to_json).collect())
 }
 

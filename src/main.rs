@@ -97,6 +97,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/schema", get(schema_handler))
         // Step 3: posting + stock report. Step 4.1: unposting.
         .route("/api/reports/stock", get(api::stock_report))
+        // Step 7.2: latest record of an information register.
+        .route("/api/registers/{name}/latest", get(api::latest_register_row))
         .route(
             "/api/documents/{doc}/{id}/post",
             post(api::post_document),
@@ -140,6 +142,7 @@ async fn schema_handler(State(state): State<api::ApiState>) -> Json<serde_json::
         "catalogs": state.schema.catalogs,
         "documents": state.schema.documents,
         "registers": state.schema.registers,
+        "enums": state.schema.enums,
     }))
 }
 

@@ -28,8 +28,8 @@ cargo build --release              # release binary (target ~20 MB, currently ~4
 | `src/api.rs` | REST handlers (`ApiState` carries schema + pool + scripts dir) |
 | `src/ui.rs` | HTMX fragments (menu, tables, forms, dashboard) |
 | `src/posting.rs` | Post/unpost: Rhai script + movements + transaction + safety nets |
-| `src/mcp.rs` | MCP server over stdio (4 tools) |
-| `src/values.rs` | `DynValue`, `coerce_json`/`coerce_str`/`coerce_fields` |
+| `src/mcp.rs` | MCP server over stdio (5 tools) |
+| `src/values.rs` | `DynValue`, `coerce_json`/`coerce_str`/`coerce_fields`, `validate_enum_fields` |
 | `scripts/*.rhai` | Posting logic, one file per document |
 | `static/index.html` | App shell (Tailwind + HTMX via CDN) |
 
@@ -40,7 +40,10 @@ cargo build --release              # release binary (target ~20 MB, currently ~4
 No per-entity handlers. A new catalog/document/register is added **only**
 in `schema.yaml` (+ a Rhai script for documents). The API, UI and MCP pick
 it up automatically. Field types: `string, number, integer, boolean, date,
-reference` (`ref: <catalog>`), `uuid` → SQLite TEXT/REAL/INTEGER.
+reference` (`ref: <catalog>`), `uuid`, `enum` (`enum: <name>`, see §6) →
+SQLite TEXT/REAL/INTEGER. `load_schema` validates the schema at startup
+(every enum field must name a defined, non-empty enum) — a bad schema
+fails fast, not on the first bad write.
 
 ### 2. The stock register contract
 
@@ -63,10 +66,12 @@ resource** (`quantity`). The item dimension can be named `product`, `part`,
 ### 3. Posting is one transaction; unposting is its mirror
 
 `post_document`: load header+lines → run script → safety-net check →
-insert movements (with `document_type` + `document_id`) → `posted = 1`.
+insert movements (with `document_type` + `document_id`) → write the
+script's `write_info` rows (step 7.2) → `posted = 1`.
 `unpost_document`: refuse if draft (400) → refuse if removing the
 movements would drive any balance below zero (400) → DELETE the
-document's movements → `posted = 0`. Both commit or roll back as one.
+document's movements **and its information-register rows** → `posted = 0`.
+Both commit or roll back as one.
 
 ### 4. Lines tables
 
@@ -80,6 +85,11 @@ fields. Never name the parent link `document_id` again (renamed in step
   startup ("Path segments must not start with `:`").
 - **Rhai `Engine`/`Scope` are `!Send`** — evaluate the script inside a
   block that ends before any `.await`, or the handler future is not `Send`.
+  The same applies to `rhai::Map`/`Dynamic`: the `write_info` queue
+  (which holds `rhai::Map`s) is created *inside* the eval block and only
+  plain JSON leaves it — an `Arc<Mutex<Vec<(String, rhai::Map)>>>` held
+  in the async function itself makes the handler future `!Send`, even
+  with an explicit `drop()` before the awaits.
 - **`sqlx::Row::try_get` takes 2 generic args** — use type-annotated
   `let v: Option<f64> = row.try_get(i).ok().flatten();`, never a turbofish.
 - **`row_to_json` must handle computed columns** (`SUM(...)` has no
@@ -105,6 +115,45 @@ fields. Never name the parent link `document_id` again (renamed in step
 ## MCP tools (for AI clients)
 
 `get_schema` (learn the model) → `list_records` (resolve names to IDs) →
-`create_and_post_document` (create + post in one call) → `get_stock_balance`.
+`create_and_post_document` (create + post in one call) → `get_stock_balance`
+→ `get_latest_record` (newest row of an information register).
 Reference fields always take **IDs**, never names. See `src/mcp.rs` and
 the smoke test's MCP section for the exact wire format.
+
+## Enums + information registers (v0.2.0, step 7.1–7.2)
+
+### 6. Enums
+
+Top-level `enums:` in `schema.yaml`, e.g. `payment_method: [cash, card,
+transfer]`. A field declares `type: enum, enum: payment_method`. The
+value is stored as TEXT and validated on every write path (REST, HTMX
+form, MCP `create_and_post_document`, Rhai `write_info`): a value outside
+the list is a 400. A missing value is NULL (allowed). The UI renders enum
+fields as `<select>` dropdowns; `get_schema` returns the enums so AI
+clients see the allowed values.
+
+### 7. Information registers
+
+Registers have a `type`: `accumulation` (default — movements that are
+summed, e.g. stock) or `information` (current values / history, e.g.
+prices, exchange rates). An information register may set `periodic: true`
+to keep every dated record instead of one current row per dimension set.
+
+- **Writes:** a posting script calls `write_info("<register>", #{...})`
+  (queued, written in the same transaction, tagged with the document so
+  unposting removes them); or a direct `POST /api/<register>` (optional
+  `date` = the record's period, default now). Accumulation registers
+  still reject direct writes (400).
+- **Reads:** `GET /api/registers/<name>/latest?{dimension}={value}...`
+  returns the newest record by `date` (ties: insertion order), 404 when
+  nothing matches; MCP has a `get_latest_record` tool for the same.
+- **In scripts:** `get_latest("<register>", #{...})` returns the newest
+  matching row as a Map, or `()` when there is none. It reads a
+  **pre-posting snapshot** — it does not see the script's own
+  `write_info` calls. `goods_receipt.rhai` uses it to write a price row
+  only when the price actually changed.
+- **Storage:** `register_<name>` has the same columns as accumulation
+  registers, but `document_id`/`document_type` are NULLABLE (direct
+  writes have no document) and `date` doubles as the period.
+- **`stock_register` only ever picks an accumulation register** — an
+  information register with two dimensions and one resource is ignored.

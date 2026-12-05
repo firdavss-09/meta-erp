@@ -9,7 +9,7 @@
 //!   server -> { protocolVersion, capabilities: { tools: {} },
 //!               serverInfo: { name: "meta-erp", version } }
 //!   client -> notifications/initialized (no reply)
-//!   client -> tools/list   -> the 4 tools below
+//!   client -> tools/list   -> the 5 tools below
 //!   client -> tools/call { name, arguments } -> { content: [{type: "text", text}], isError? }
 //!   client -> ping -> {}
 //!
@@ -126,12 +126,12 @@ fn error_response(id: JsonValue, code: i64, message: &str) -> String {
     .unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_string())
 }
 
-/// The four tools exposed to AI clients.
+/// The five tools exposed to AI clients.
 fn tool_defs() -> JsonValue {
     json!([
         {
             "name": "get_schema",
-            "description": "Return the current schema.yaml: all catalogs, documents (with lines) and registers with their fields and types. Call this first to learn what exists.",
+            "description": "Return the current schema.yaml: all catalogs, documents (with lines), registers with their fields and types, and enums with their allowed values. Call this first to learn what exists.",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -164,6 +164,18 @@ fn tool_defs() -> JsonValue {
             "description": "Current warehouse balances: [{product, product_name, warehouse, warehouse_name, balance}]. Use it to check stock before a sale, or to answer 'how much do we have'.",
             "inputSchema": { "type": "object", "properties": {} },
         },
+        {
+            "name": "get_latest_record",
+            "description": "Latest (most recent) record of an information register for the given dimension values — e.g. the current price of a product: {\"register\": \"price_history\", \"filter\": {\"product\": \"<id>\"}}. Returns the record, or null when there is none.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "register": { "type": "string", "description": "Information register name, e.g. price_history" },
+                    "filter": { "type": "object", "description": "Dimension values to match, e.g. {\"product\": \"<id>\"}" },
+                },
+                "required": ["register"],
+            },
+        },
     ])
 }
 
@@ -188,9 +200,14 @@ async fn call_tool(
                 "catalogs": schema.catalogs,
                 "documents": schema.documents,
                 "registers": schema.registers,
+                "enums": schema.enums,
             }))
             .unwrap_or_else(|_| "{}".to_string()),
         ),
+        "get_latest_record" => match get_latest_record(schema, pool, args).await {
+            Ok(text) => text_result(text),
+            Err(e) => error_result(e.message),
+        },
         "list_records" => match list_records(schema, pool, args).await {
             Ok(text) => text_result(text),
             Err(e) => error_result(e.message),
@@ -245,6 +262,39 @@ async fn list_records(
     Ok(serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string()))
 }
 
+/// Latest record of an information register (step 7.2).
+async fn get_latest_record(
+    schema: &Arc<Schema>,
+    pool: &SqlitePool,
+    args: &JsonValue,
+) -> Result<String, ApiError> {
+    use crate::metadata::RegisterType;
+    let register_name = args
+        .get("register")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::bad_request("get_latest_record needs a 'register' argument"))?;
+    let register = crate::metadata::resolve_register(schema, register_name)
+        .ok_or_else(|| ApiError::not_found(format!("register '{}' not found", register_name)))?;
+    if register.register_type != RegisterType::Information {
+        return Err(ApiError::bad_request(format!(
+            "register '{}' is not an information register",
+            register_name
+        )));
+    }
+    let mut filters = std::collections::HashMap::new();
+    if let Some(JsonValue::Object(obj)) = args.get("filter") {
+        for (k, v) in obj {
+            let s = match v {
+                JsonValue::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            filters.insert(k.clone(), s);
+        }
+    }
+    let row = db::latest_info_row(pool, register, &filters).await?;
+    Ok(serde_json::to_string_pretty(&row).unwrap_or_else(|_| "null".to_string()))
+}
+
 /// Create a document from structured arguments, then post it right away.
 async fn create_and_post(
     schema: &Arc<Schema>,
@@ -266,6 +316,8 @@ async fn create_and_post(
 
     let fields = coerce_fields(&entity.fields, fields_obj, &["id", "date"])
         .map_err(ApiError::bad_request)?;
+    crate::values::validate_enum_fields(schema, &entity.fields, &fields)
+        .map_err(ApiError::bad_request)?;
     let mut lines: Vec<Vec<(String, DynValue)>> = vec![];
     if let Some(JsonValue::Array(arr)) = args.get("lines") {
         for (i, item) in arr.iter().enumerate() {
@@ -273,6 +325,8 @@ async fn create_and_post(
                 .as_object()
                 .ok_or_else(|| ApiError::bad_request(format!("lines[{}] must be an object", i)))?;
             let line_fields = coerce_fields(&entity.lines, line_obj, &[])
+                .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
+            crate::values::validate_enum_fields(schema, &entity.lines, &line_fields)
                 .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
             lines.push(line_fields);
         }

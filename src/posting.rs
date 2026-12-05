@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
@@ -6,7 +7,7 @@ use sqlx::SqlitePool;
 
 use crate::db;
 use crate::error::ApiError;
-use crate::metadata::{EntityDef, EntityKind, Schema, StockRegister};
+use crate::metadata::{EntityDef, EntityKind, RegisterType, Schema, StockRegister};
 
 /// One register movement returned by a Rhai posting script.
 #[derive(Debug, Deserialize, Clone)]
@@ -86,6 +87,18 @@ async fn post_inner(
         .ok_or_else(|| ApiError::internal("no stock register in schema"))?;
     let balances = load_balances(tx, &register).await?;
 
+    // 3b. Information registers (step 7.2): pre-load every row, newest
+    //    first, so scripts can call get_latest(register, filter). This
+    //    is a pre-posting snapshot — a script does NOT see its own
+    //    write_info calls through get_latest.
+    let mut info_data: HashMap<String, Vec<JsonValue>> = HashMap::new();
+    for reg in &schema.registers {
+        if reg.register_type == RegisterType::Information {
+            info_data.insert(reg.name.clone(), db::load_info_rows(tx, reg).await?);
+        }
+    }
+    let info_data = Arc::new(info_data);
+
     // 4. Prepare script inputs. `stock` holds balances only for the
     //    (item, warehouse) pairs used by this document (0.0 default),
     //    so the script can read stock[key] without nil checks.
@@ -116,11 +129,53 @@ async fn post_inner(
 
     // 5. Run the Rhai script. It returns movements:
     //    [ #{ product, warehouse, quantity }, ... ]
-    // NOTE: rhai::Engine and rhai::Scope are !Send (Rc inside), so the
-    // whole evaluation lives in its own block and is dropped before the
-    // awaits below — otherwise the handler future would not be Send.
-    let movements: Vec<Movement> = {
-        let engine = rhai::Engine::new();
+    //    Two extra functions are available (step 7.2):
+    //      get_latest("price_history", #{ product: "..." })
+    //        -> the newest matching row as a Map, or () when there is none.
+    //      write_info("price_history", #{ product: ..., price: ... })
+    //        -> queues an information-register row, written in step 7b.
+    // NOTE: rhai::Engine, rhai::Scope and rhai::Map are !Send (Rc
+    // inside), so the whole evaluation — including the write_info
+    // queue, which holds rhai::Maps — lives in its own block and is
+    // dropped before the awaits below. Only Send data leaves the
+    // block: the movements and the queued rows as plain JSON.
+    let (movements, pending_info_json): (
+        Vec<Movement>,
+        Vec<(String, serde_json::Map<String, JsonValue>)>,
+    ) = {
+        // write_info() calls from the script land here.
+        let pending_info: Arc<Mutex<Vec<(String, rhai::Map)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mut engine = rhai::Engine::new();
+        {
+            let info_data = info_data.clone();
+            engine.register_fn(
+                "get_latest",
+                move |register: String, filter: rhai::Map| -> rhai::Dynamic {
+                    let Some(rows) = info_data.get(&register) else {
+                        return rhai::Dynamic::UNIT;
+                    };
+                    for row in rows {
+                        if row_matches_filter(row, &filter) {
+                            return rhai::serde::to_dynamic(row)
+                                .unwrap_or(rhai::Dynamic::UNIT);
+                        }
+                    }
+                    rhai::Dynamic::UNIT
+                },
+            );
+        }
+        {
+            let pending_info = pending_info.clone();
+            engine.register_fn(
+                "write_info",
+                move |register: String, record: rhai::Map| {
+                    if let Ok(mut guard) = pending_info.lock() {
+                        guard.push((register, record));
+                    }
+                },
+            );
+        }
         let mut scope = rhai::Scope::new();
         scope.push(
             "doc",
@@ -135,14 +190,38 @@ async fn post_inner(
         let result: rhai::Array = engine
             .eval_with_scope(&mut scope, &script)
             .map_err(|e| ApiError::bad_request(format!("Rhai script error: {}", e)))?;
-        result
+        let movements: Vec<Movement> = result
             .iter()
             .map(|item| {
                 rhai::serde::from_dynamic::<Movement>(item).map_err(|e| {
                     ApiError::bad_request(format!("bad movement from script: {}", e))
                 })
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>()?;
+        // Convert the queued write_info records to plain JSON here,
+        // inside the block — rhai::Map must not cross an await.
+        let pending_info_json: Vec<(String, serde_json::Map<String, JsonValue>)> = {
+            let guard = pending_info
+                .lock()
+                .map_err(|_| ApiError::internal("write_info queue is poisoned"))?;
+            let mut out = Vec::with_capacity(guard.len());
+            for (name, record) in guard.iter() {
+                let mut obj = serde_json::Map::new();
+                for (key, value) in record.iter() {
+                    let json_value =
+                        rhai::serde::from_dynamic::<JsonValue>(value).map_err(|e| {
+                            ApiError::bad_request(format!(
+                                "write_info: value for '{}' cannot be stored: {}",
+                                key, e
+                            ))
+                        })?;
+                    obj.insert(key.to_string(), json_value);
+                }
+                out.push((name.clone(), obj));
+            }
+            out
+        };
+        (movements, pending_info_json)
     };
     for m in &movements {
         if !m.quantity.is_finite() {
@@ -194,6 +273,45 @@ async fn post_inner(
             .await?;
     }
 
+    // 7b. Information-register rows queued by write_info() (step 7.2).
+    //    Same transaction: a bad register name or field rolls the whole
+    //    posting back. Rows carry this document as their source, so an
+    //    unpost removes them again.
+    let mut info_count = 0usize;
+    for (reg_name, record) in &pending_info_json {
+        let Some(reg) = schema.registers.iter().find(|r| &r.name == reg_name) else {
+            return Err(ApiError::bad_request(format!(
+                "write_info: unknown register '{}'",
+                reg_name
+            )));
+        };
+        if reg.register_type != RegisterType::Information {
+            return Err(ApiError::bad_request(format!(
+                "write_info: register '{}' is not an information register",
+                reg_name
+            )));
+        }
+        let mut fields_def = reg.dimensions.clone();
+        fields_def.extend(reg.resources.clone());
+        let fields = crate::values::coerce_fields(&fields_def, record, &["id", "date"])
+            .map_err(ApiError::bad_request)?;
+        crate::values::validate_enum_fields(schema, &fields_def, &fields)
+            .map_err(ApiError::bad_request)?;
+        let info_entity = crate::metadata::resolve_entity(schema, reg_name)
+            .ok_or_else(|| ApiError::internal(format!("register '{}' vanished", reg_name)))?;
+        let info_id = uuid::Uuid::new_v4().to_string();
+        db::insert_register_row(
+            &mut **tx,
+            &info_entity,
+            &info_id,
+            &fields,
+            Some((&entity.name, id)),
+            Some(&date),
+        )
+        .await?;
+        info_count += 1;
+    }
+
     // 8. Mark the document posted (guarded: only if still a draft).
     let sql = format!(
         "UPDATE {} SET posted = 1 WHERE id = ? AND posted = 0",
@@ -215,6 +333,7 @@ async fn post_inner(
         "id": id,
         "posted": true,
         "movements": movements.len(),
+        "info_records": info_count,
     }))
 }
 
@@ -322,6 +441,28 @@ async fn unpost_inner(
     .await?
     .rows_affected();
 
+    // Delete this document's rows from every other register too —
+    // including information-register rows its posting wrote with
+    // write_info (step 7.2). The stock register was handled above.
+    let mut removed_info = 0u64;
+    for reg in &schema.registers {
+        if reg.name == register.name {
+            continue;
+        }
+        let n = sqlx::query(&format!(
+            "DELETE FROM register_{} WHERE document_type = ? AND document_id = ?",
+            reg.name
+        ))
+        .bind(&entity.name)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if reg.register_type == RegisterType::Information {
+            removed_info += n;
+        }
+    }
+
     // Mark the document a draft again (guarded: only if still posted).
     let affected = sqlx::query(&format!(
         "UPDATE {} SET posted = 0 WHERE id = ? AND posted = 1",
@@ -342,6 +483,7 @@ async fn unpost_inner(
         "id": id,
         "posted": false,
         "removed_movements": removed,
+        "removed_info": removed_info,
     }))
 }
 
@@ -405,4 +547,35 @@ async fn load_balances(
         map.insert((product, warehouse), balance);
     }
     Ok(map)
+}
+
+/// Does one information-register row match every entry of a Rhai
+/// `get_latest` filter map? A missing column never matches.
+fn row_matches_filter(row: &JsonValue, filter: &rhai::Map) -> bool {
+    for (key, want) in filter.iter() {
+        let Some(have) = row.get(key.as_str()) else {
+            return false;
+        };
+        if !dynamic_matches(have, want) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compare a JSON row value with a Rhai filter value. Numbers compare
+/// numerically (an integer filter matches a REAL column); everything
+/// else compares exactly.
+fn dynamic_matches(have: &JsonValue, want: &rhai::Dynamic) -> bool {
+    let Ok(want_json) = rhai::serde::from_dynamic::<JsonValue>(want) else {
+        return false;
+    };
+    match (have, &want_json) {
+        (JsonValue::Number(a), JsonValue::Number(b)) => a
+            .as_f64()
+            .zip(b.as_f64())
+            .map(|(x, y)| (x - y).abs() < 1e-9)
+            .unwrap_or(false),
+        (a, b) => a == b,
+    }
 }

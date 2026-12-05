@@ -109,9 +109,20 @@ async fn entity_fragment_inner(state: &ApiState, entity_name: &str) -> Result<St
     out.push_str(&table_html(state, &entity, &rows, true));
 
     if entity.kind == EntityKind::Register {
-        out.push_str(
-            "<p class=\"mt-3 text-xs text-slate-500\">Registers are written by document posting — no manual entry.</p>",
-        );
+        if entity.register_type == crate::metadata::RegisterType::Information {
+            // Step 7.2: information registers accept direct writes.
+            // Periodic ones keep every dated record (price history).
+            if entity.periodic {
+                out.push_str(
+                    "<p class=\"mt-3 text-xs text-slate-500\">Periodic information register — every dated record is kept; the latest value is the newest date.</p>",
+                );
+            }
+            out.push_str(&add_form_html(state, &entity).await?);
+        } else {
+            out.push_str(
+                "<p class=\"mt-3 text-xs text-slate-500\">Registers are written by document posting — no manual entry.</p>",
+            );
+        }
     } else {
         out.push_str(&add_form_html(state, &entity).await?);
     }
@@ -228,6 +239,28 @@ async fn input_html(state: &ApiState, field: &FieldDef, input_name: &str) -> Res
                     "<option value=\"{}\">{}</option>",
                     esc(&id),
                     esc(&label)
+                ));
+            }
+            format!(
+                "<select name=\"{}\" class=\"mt-1 block w-full border rounded px-2 py-1\">{}</select>",
+                name, opts
+            )
+        }
+        FieldType::Enum => {
+            // Step 7.1: enum fields render as a dropdown of the enum's
+            // values (unknown enum falls back to a plain text input).
+            let values = field
+                .enum_name
+                .as_deref()
+                .and_then(|n| state.schema.find_enum(n))
+                .map(|e| e.values.clone())
+                .unwrap_or_default();
+            let mut opts = String::from("<option value=\"\">—</option>");
+            for v in values {
+                opts.push_str(&format!(
+                    "<option value=\"{}\">{}</option>",
+                    esc(&v),
+                    esc(&v)
                 ));
             }
             format!(
@@ -390,9 +423,24 @@ async fn create_entity_form_inner(
     let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     if entity.kind == EntityKind::Register {
-        return Err(ApiError::bad_request(
-            "registers are written by document posting, not by hand",
-        ));
+        if entity.register_type != crate::metadata::RegisterType::Information {
+            return Err(ApiError::bad_request(
+                "registers are written by document posting, not by hand",
+            ));
+        }
+        // Step 7.2: direct write into an information register.
+        let mut fields: Vec<(String, DynValue)> = vec![];
+        for field in &entity.fields {
+            let raw = form.get(&field.name).map(|s| s.as_str()).unwrap_or("");
+            let value = coerce_str(field.field_type, raw)
+                .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
+            fields.push((field.name.clone(), value));
+        }
+        crate::values::validate_enum_fields(&state.schema, &entity.fields, &fields)
+            .map_err(ApiError::bad_request)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        db::insert_register_row(&state.pool, &entity, &id, &fields, None, None).await?;
+        return entity_fragment_inner(state, &entity_name).await;
     }
     let mut fields: Vec<(String, DynValue)> = vec![];
     for field in &entity.fields {
@@ -401,6 +449,8 @@ async fn create_entity_form_inner(
             .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
         fields.push((field.name.clone(), value));
     }
+    crate::values::validate_enum_fields(&state.schema, &entity.fields, &fields)
+        .map_err(ApiError::bad_request)?;
     let id = uuid::Uuid::new_v4().to_string();
     let date = form.get("date").map(|s| s.as_str());
     db::insert_row(&state.pool, &entity, &id, &fields, date).await?;
@@ -408,6 +458,10 @@ async fn create_entity_form_inner(
     // Lines entered in the creation form itself (step 4.2).
     if entity.kind == EntityKind::Document {
         let lines = parse_form_lines(&form, &entity)?;
+        for line_fields in &lines {
+            crate::values::validate_enum_fields(&state.schema, &entity.lines, line_fields)
+                .map_err(ApiError::bad_request)?;
+        }
         for (i, line_fields) in lines.iter().enumerate() {
             db::insert_line(&state.pool, &entity, &id, i as i64, line_fields).await?;
         }
@@ -547,6 +601,8 @@ async fn add_line_form_inner(
             .map_err(|e| ApiError::bad_request(format!("line field '{}': {}", field.name, e)))?;
         fields.push((field.name.clone(), value));
     }
+    crate::values::validate_enum_fields(&state.schema, &entity.lines, &fields)
+        .map_err(ApiError::bad_request)?;
     let line_no = db::next_line_no(&state.pool, &entity, id).await?;
     db::insert_line(&state.pool, &entity, id, line_no, &fields).await?;
     entity_detail_inner(state, &entity_name, id).await
