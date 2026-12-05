@@ -118,6 +118,11 @@ fields. Never name the parent link `document_id` again (renamed in step
   enabled) — salts are 16 random bytes from a v4 UUID.
 - **`pkill -f` can match your own shell** — kill test servers by port
   (`fuser -k <port>/tcp`).
+- **`PPID` is a readonly bash variable** (the parent process ID) — never
+  use it as a PID variable in a script; `PPID=$!` fails silently and a
+  later `kill $PPID` SIGTERMs the script's parent (on CI: the runner
+  step, exit 143). Use `PLUGIN_PID` / `SERVER_PID` instead. (Paid for
+  on v0.4.0: CI went red after all 170 checks had passed.)
 - **Decimal's serde is a JSON string** — a `Decimal` serialized with
   serde becomes `"0.1"`, not `0.1`. Every Decimal that leaves the
   engine goes through `db::decimal_json` (a JSON number built from
