@@ -12,7 +12,7 @@ first try and one that compiles but corrupts stock.
 cargo run                          # web UI on http://localhost:3000 (schema.yaml + sqlite:data.db)
 cargo run examples/retail-shop/schema.yaml   # run a different config (scripts live next to the schema)
 ./meta-erp --mcp                   # MCP server over stdio (JSON-RPC 2.0) for AI clients
-./smoke-test.sh                    # full end-to-end suite (170 checks) — MUST pass after every change
+./smoke-test.sh                    # full end-to-end suite (185 checks) — MUST pass after every change
 cargo build --release              # release binary (~8.4 MB)
 ```
 
@@ -37,7 +37,10 @@ cargo build --release              # release binary (~8.4 MB)
 | `src/outbox.rs` | Webhook outbox (8.4): `emit_event` queue, delivery worker, retries |
 | `src/values.rs` | `DynValue` (`Dec` since 9.1), `coerce_json`/`coerce_str`/`coerce_fields`, `validate_enum_fields`, `dec_from_f64` |
 | `scripts/*.rhai` | Posting logic, one file per document |
-| `static/index.html` | App shell (Tailwind + HTMX via CDN) |
+| `static/index.html` | App shell (v0.5.0): sidebar layout, theme toggle, Ctrl+K palette — NO CDN, local assets only |
+| `static/app.css` | The design system (v0.5.0): light/dark tokens, tables, sidebar, palette, print |
+| `static/vendor/` | Vendored offline JS/CSS: `htmx.min.js` 1.9.12, `uplot.min.js` + `uplot.min.css` 1.6.32 |
+| `docs/dashboard-light.png`, `docs/dashboard-dark.png` | Real screenshots (`./meta-erp --seed` + headless Chrome) for the README hero |
 | `plugins-src/` | Example WASM plugin sources (Rust cdylib); compiled files in `examples/wasm-plugin/` |
 
 ## The rules that matter
@@ -488,3 +491,57 @@ so it declares no imports — no host, network or filesystem access.
   rebuild guide in `examples/wasm-plugin/`. **The main repo's
   `plugins/` directory is intentionally empty in git** — the smoke
   test copies the example plugins into a temp schema instead.
+
+## Modern UI (v0.5.0, step 10)
+
+Strict design rules — no gradients, no heavy shadows, no emoji:
+light is white `#FFFFFF` + `#F8FAFC` sidebar + 1px `#E2E8F0` borders
++ one blue accent `#2563EB`; dark is zinc `#09090B`/`#111113` +
+`#27272A` borders. Numbers/prices/balances/hashes render monospace
+with `font-variant-numeric: tabular-nums` (`.num`, `.hash` in
+`static/app.css`). Icons are inline Lucide-style SVGs,
+`stroke-width="1.5"`, via `ui::icon(name)` — never an emoji.
+
+- **Offline by construction:** no CDN anywhere (`grep -r unpkg
+  src/ static/` must be empty). htmx 1.9.12 + uPlot 1.6.32 are
+  vendored in `static/vendor/` and served embedded by rust-embed
+  (`GET /static/{*path}` in `main.rs`, public in the auth
+  middleware so the login page can load `app.css`).
+- **10.1 Sidebar + palette:** `ui::menu` renders the grouped sidebar
+  and a `<script>window.META_COMMANDS = [...]</script>` (built from
+  the schema + RBAC visibility). The shell's palette JS filters it
+  on input, arrows + Enter, `kind: "verify"` runs the integrity
+  check and toasts the result. Theme: `?theme=dark|light` overrides
+  once (screenshots, shared links), else `localStorage`
+  `meta-erp-theme`; the toggle calls `window.__metaInitDashboard`
+  to rebuild the charts in the new colors.
+- **10.2 Dashboard charts:** uPlot, data fetched from
+  `/api/reports/stock` and `/api/reports/cogs`. Stock = one bar
+  series (x = product index, axis values map index → label).
+  Revenue/COGS/Profit = three nested bar series (widths 0.6 / 0.38 /
+  0.18 — uPlot has no grouped bars, so the narrower series overlay
+  the wider ones). Both axes need an explicit `stroke` color or the
+  x labels stay black in dark mode. The integrity card's button
+  fetches `/api/system/verify-integrity` and shows
+  "SHA-256 Chain Verified (N rows)". `GET /ui/system/verify` renders
+  the same verdict server-side; `GET /ui/outbox` lists `_outbox`.
+- **10.3 Print + CSV:** `GET /ui/documents/{doc}/{id}/print`
+  (standalone page, `@media print` in `app.css`, exact Decimal total
+  via `db::json_to_decimal`); CSV exports in `api.rs`
+  (`csv_escape`, `csv_response`) — entities
+  (`/api/{entity}/export.csv`, documents flatten to one row per
+  line), stock, trial-balance, COGS, custom reports. Every table
+  gets `toolbar_html` (live search input + Export CSV); the search
+  is a delegated `input` listener in the shell that hides non-matching
+  rows inside the closest `.search-scope`.
+- **10.4 Screenshots:** `/opt/meta-chromium/chrome` refuses to start
+  ("Hatch WebGL domain policy"); use
+  `~/workspace/chrome-for-testing/chrome --headless=new
+  --screenshot --window-size=1440,900 --virtual-time-budget=9000`
+  against a `--seed` server. Light = `/`, dark = `/?theme=dark`.
+  Files: `docs/dashboard-light.png`, `docs/dashboard-dark.png`.
+
+### Gotcha (v0.5.0)
+- The smoke test extracts a created document's id from the detail
+  page with the regex `Sales Invoice — ([0-9a-f-]{36})` — the id
+  must follow the em-dash directly in the HTML, no wrapping `<span>`.

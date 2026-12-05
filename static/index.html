@@ -4,62 +4,78 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Meta-ERP — Dashboard</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
-  <style>
-    /* Polish on top of Tailwind: tables, badges, toasts (step 5.2). */
-    #content table { width: 100%; font-size: 0.875rem; border-collapse: collapse; }
-    #content thead th {
-      text-align: left; padding: 0.5rem 0.75rem;
-      font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em;
-      color: #64748b; background: #f8fafc; border-bottom: 1px solid #e2e8f0;
-      position: sticky; top: 0;
-    }
-    #content tbody td { padding: 0.55rem 0.75rem; border-bottom: 1px solid #f1f5f9; }
-    #content tbody tr:hover { background: #f8fafc; }
-    #content input, #content select {
-      border: 1px solid #cbd5e1; border-radius: 0.375rem;
-      padding: 0.4rem 0.6rem; width: 100%; background: #fff;
-    }
-    #content input:focus, #content select:focus {
-      outline: 2px solid #2563eb; outline-offset: 0; border-color: #2563eb;
-    }
-    .toast {
-      background: #1e293b; color: #fff; padding: 0.75rem 1rem; border-radius: 0.5rem;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.25); font-size: 0.875rem;
-      animation: toast-in 0.2s ease-out; max-width: 22rem;
-    }
-    .toast.error { background: #b91c1c; }
-    .toast.success { background: #15803d; }
-    @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-  </style>
-</head>
-<body class="bg-slate-100 text-slate-900">
-  <header class="bg-slate-900 text-white px-6 py-3 flex items-center justify-between sticky top-0 z-10">
-    <div>
-      <h1 class="text-xl font-bold tracking-tight">Meta-ERP</h1>
-      <p class="text-xs text-slate-400">Metadata-driven ERP — single binary, SQLite, Rust + Axum</p>
-    </div>
-    <div class="flex items-center gap-3 text-xs">
-      <span class="flex items-center gap-1.5 bg-slate-800 px-3 py-1.5 rounded-full">
-        <span class="w-2 h-2 rounded-full bg-emerald-400"></span> Server running
-      </span>
-      <a href="/api/schema" class="bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-full">Schema JSON</a>
-    </div>
-  </header>
-  <div class="flex">
-    <aside id="menu" class="w-64 bg-white min-h-screen border-r p-4" hx-get="/ui/menu" hx-trigger="load">
-      Loading menu…
-    </aside>
-    <main id="content" class="flex-1 p-6" hx-get="/ui/dashboard" hx-trigger="load">
-      <h2 class="text-lg font-semibold">Loading dashboard…</h2>
-    </main>
-  </div>
-  <div id="toasts" class="fixed bottom-4 right-4 z-50 space-y-2"></div>
   <script>
-    // Toast notifications (step 5.2): after every HTMX swap, turn any
-    // inline .error-box / .success-box into a floating toast, then remove
-    // the inline box so the message shows exactly once.
+    // Theme boot (v0.5.0): localStorage wins; ?theme=dark|light overrides
+    // once (so screenshots and shared links can force a theme).
+    (function () {
+      var q = new URLSearchParams(window.location.search).get('theme');
+      var t = (q === 'dark' || q === 'light') ? q : (localStorage.getItem('meta-erp-theme') || 'light');
+      document.documentElement.setAttribute('data-theme', t);
+      if (q === 'dark' || q === 'light') localStorage.setItem('meta-erp-theme', t);
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/vendor/uplot.min.css">
+  <script src="/static/vendor/htmx.min.js"></script>
+  <script src="/static/vendor/uplot.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside id="menu" class="sidebar" hx-get="/ui/menu" hx-trigger="load">
+      <div class="nav-group"><div class="nav-group-label">Loading</div></div>
+    </aside>
+    <div class="main">
+      <header class="topbar">
+        <div class="brand">Meta-ERP<small>Metadata-driven ERP — single binary, SQLite, Rust + Axum</small></div>
+        <div class="spacer"></div>
+        <button class="btn btn-sm" id="palette-open" type="button" title="Search commands (Ctrl+K)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          Search <span class="kbd">Ctrl K</span>
+        </button>
+        <button class="icon-btn" id="theme-toggle" type="button" title="Toggle dark / light mode"></button>
+        <span class="status-text"><span class="status-dot"></span> Server running</span>
+        <a href="/api/schema" class="btn btn-sm">Schema JSON</a>
+      </header>
+      <main id="content" class="content" hx-get="/ui/dashboard" hx-trigger="load">
+        <h1 class="page-title">Loading dashboard…</h1>
+      </main>
+    </div>
+  </div>
+
+  <div id="toasts"></div>
+
+  <!-- Command palette (v0.5.0): Ctrl+K / Cmd+K. Commands come from
+       window.META_COMMANDS, rendered by /ui/menu from the schema. -->
+  <div class="palette-overlay" id="palette-overlay">
+    <div class="palette" role="dialog" aria-label="Command palette">
+      <div class="palette-input-row">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="palette-input" class="palette-input" type="text" placeholder="Type a command or search…" autocomplete="off" spellcheck="false">
+        <span class="kbd">esc</span>
+      </div>
+      <div class="palette-list" id="palette-list"></div>
+      <div class="palette-foot"><span><span class="kbd">↑↓</span> navigate</span><span><span class="kbd">↵</span> open</span><span><span class="kbd">esc</span> close</span></div>
+    </div>
+  </div>
+
+  <script>
+    // ---------- Theme toggle ----------
+    var ICON_SUN = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
+    var ICON_MOON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+    function currentTheme() { return document.documentElement.getAttribute('data-theme') || 'light'; }
+    function renderThemeBtn() {
+      document.getElementById('theme-toggle').innerHTML = currentTheme() === 'dark' ? ICON_SUN : ICON_MOON;
+    }
+    document.getElementById('theme-toggle').addEventListener('click', function () {
+      var next = currentTheme() === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('meta-erp-theme', next);
+      renderThemeBtn();
+      if (window.__metaInitDashboard) window.__metaInitDashboard();
+    });
+    renderThemeBtn();
+
+    // ---------- Toasts (step 5.2) ----------
     function showToast(text, kind) {
       var box = document.getElementById('toasts');
       var el = document.createElement('div');
@@ -78,6 +94,88 @@
     });
     document.body.addEventListener('htmx:responseError', function (e) {
       showToast('Request failed: ' + (e.detail.xhr.status || 'network error'), 'error');
+    });
+
+    // ---------- Live search (v0.5.0) ----------
+    // Any input.live-search filters the rows of the table in the same
+    // .table-wrap: rows whose text does not contain the query are hidden.
+    document.body.addEventListener('input', function (e) {
+      var input = e.target.closest ? e.target.closest('input.live-search') : null;
+      if (!input) return;
+      var wrap = input.closest('.table-wrap') || input.closest('.search-scope');
+      if (!wrap) return;
+      var q = input.value.trim().toLowerCase();
+      wrap.querySelectorAll('tbody tr').forEach(function (tr) {
+        tr.style.display = (!q || tr.textContent.toLowerCase().indexOf(q) !== -1) ? '' : 'none';
+      });
+    });
+
+    // ---------- Command palette (v0.5.0) ----------
+    var overlay = document.getElementById('palette-overlay');
+    var pInput = document.getElementById('palette-input');
+    var pList = document.getElementById('palette-list');
+    var selIdx = 0, flat = [];
+    function commands() { return window.META_COMMANDS || []; }
+    function openPalette() {
+      overlay.classList.add('open');
+      pInput.value = '';
+      renderPalette('');
+      pInput.focus();
+    }
+    function closePalette() { overlay.classList.remove('open'); }
+    function renderPalette(q) {
+      q = (q || '').trim().toLowerCase();
+      var groups = {};
+      commands().forEach(function (c) {
+        if (q && (c.title + ' ' + (c.hint || '')).toLowerCase().indexOf(q) === -1) return;
+        (groups[c.group] = groups[c.group] || []).push(c);
+      });
+      flat = [];
+      var html = '';
+      Object.keys(groups).forEach(function (g) {
+        html += '<div class="palette-group">' + g + '</div>';
+        groups[g].forEach(function (c) {
+          flat.push(c);
+          html += '<div class="palette-item" data-i="' + (flat.length - 1) + '">' + (c.icon || '') +
+            '<span>' + c.title + '</span>' + (c.hint ? '<span class="hint">' + c.hint + '</span>' : '') + '</div>';
+        });
+      });
+      pList.innerHTML = html || '<div class="palette-empty">No matching commands</div>';
+      selIdx = 0;
+      markSelected();
+      pList.querySelectorAll('.palette-item').forEach(function (el) {
+        el.addEventListener('click', function () { runCommand(flat[parseInt(el.dataset.i, 10)]); });
+      });
+    }
+    function markSelected() {
+      pList.querySelectorAll('.palette-item').forEach(function (el, i) {
+        el.classList.toggle('selected', i === selIdx);
+      });
+    }
+    function runCommand(c) {
+      if (!c) return;
+      closePalette();
+      if (c.kind === 'verify') {
+        fetch('/api/system/verify-integrity').then(function (r) { return r.json(); }).then(function (d) {
+          if (d.ok) showToast('SHA-256 Chain Verified (' + d.checked + ' rows)', 'success');
+          else showToast('Integrity FAILED: ' + (d.broken && d.broken.length ? d.broken[0].table + ' #' + d.broken[0].id : 'chain broken'), 'error');
+        }).catch(function () { showToast('Integrity check failed (network error)', 'error'); });
+        return;
+      }
+      if (c.url) htmx.ajax('GET', c.url, { target: '#content', swap: 'innerHTML' });
+    }
+    document.getElementById('palette-open').addEventListener('click', openPalette);
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) closePalette(); });
+    pInput.addEventListener('input', function () { renderPalette(pInput.value); });
+    pInput.addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); selIdx = Math.min(selIdx + 1, flat.length - 1); markSelected(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); selIdx = Math.max(selIdx - 1, 0); markSelected(); }
+      else if (e.key === 'Enter') { e.preventDefault(); runCommand(flat[selIdx]); }
+      else if (e.key === 'Escape') { closePalette(); }
+    });
+    document.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.classList.contains('open') ? closePalette() : openPalette(); }
+      else if (e.key === 'Escape' && overlay.classList.contains('open')) { closePalette(); }
     });
   </script>
 </body>

@@ -2,7 +2,7 @@
 
 # meta-erp
 
-### A ~8.4 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
+### A ~8.6 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -19,6 +19,14 @@ for free.**
 [AI & MCP](#ai--mcp-integration) · [Examples](#examples)
 
 </div>
+
+<p align="center">
+  <img src="docs/dashboard-light.png" alt="meta-erp dashboard — light mode" width="720">
+</p>
+<p align="center">
+  <img src="docs/dashboard-dark.png" alt="meta-erp dashboard — dark mode" width="720">
+</p>
+<p align="center"><em>Dashboard — light and dark. Sidebar, offline uPlot charts (stock + revenue/COGS/profit), SHA-256 integrity badge. Real screenshots from <code>./meta-erp --seed</code>.</em></p>
 
 ---
 
@@ -47,7 +55,7 @@ cargo run -- --seed
 |  | 1C:Enterprise | Odoo | Heavy ERPs | **meta-erp** |
 |---|---|---|---|---|
 | Setup | Server + DB + licenses | Server + PostgreSQL + Docker | Weeks of consultants | **One binary, `./meta-erp --seed`** |
-| Size | Hundreds of MB | Hundreds of MB | GBs | **~8.4 MB** |
+| Size | Hundreds of MB | Hundreds of MB | GBs | **~8.6 MB** |
 | License | Proprietary, expensive | Open Core (paid modules) | Proprietary | **MIT** |
 | Business logic | Built-in language | Python modules | Custom code | **YAML metadata + Rhai scripts** |
 | Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file** |
@@ -228,6 +236,38 @@ network or filesystem), 10M fuel per call. The plugin exports
 and the transaction rolls back. Two example plugins written in Rust
 live in `plugins-src/` (compiled files in `examples/wasm-plugin/`).
 
+## Modern UI (v0.5.0)
+
+A strict, data-dense interface — no gradients, no heavy shadows, no
+emoji. Light mode is white (`#FFFFFF`) with a `#F8FAFC` sidebar, 1px
+`#E2E8F0` borders and one blue accent (`#2563EB`); dark mode is deep
+zinc (`#09090B` / `#111113`, `#27272A` borders). All numbers, prices,
+balances and hashes render in monospace with tabular figures, so
+columns align to the millimetre. The design lives in `static/app.css`;
+the shell (`static/index.html`) loads no CDN at all — htmx and uPlot
+are vendored into `static/vendor/` and embedded into the binary with
+rust-embed, so the UI works 100% offline.
+
+**Sidebar, themes, command palette** — a grouped sidebar (Dashboard,
+Catalogs, Documents, Registers, Reports, System & Integrity, Jobs)
+with single-stroke Lucide-style SVG icons; a dark/light toggle saved
+in `localStorage` (also forceable with `?theme=dark`); **Ctrl+K** (or
+Cmd+K) opens a command palette over every catalog, document, report
+and system action — filter as you type, Enter opens it, including
+Verify Integrity.
+
+**Dashboard** — offline uPlot charts (stock by product; revenue vs
+COGS vs profit from the FIFO report) and a **Verify Ledger Integrity**
+button that calls `/api/system/verify-integrity` and shows
+"SHA-256 Chain Verified (N rows)" — or names the broken row.
+
+**Print & CSV** — every document page has a **Print invoice** button
+(`GET /ui/documents/{doc}/{id}/print`, `@media print` CSS, exact
+Decimal total); every table and report has live search plus **Export
+CSV** (`GET /api/{entity}/export.csv` — documents flatten to one row
+per line — and `/api/reports/{stock,trial-balance,cogs}/export.csv`,
+`/api/reports/custom/{name}/export.csv`).
+
 ## Production hardening (v0.3.0)
 
 **SQLite tuning & auto-migration** — on connect the engine sets
@@ -377,7 +417,7 @@ increments `attempts`, records `last_error` and retries with backoff
   cashier/cashier) and `examples/webhook-shop` (sales and receipts
   posted to two webhook URLs).
 - **Demo data** — `--seed` fills an empty database with a small shop.
-- **Tiny** — ~8.4 MB single release binary, no system dependencies.
+- **Tiny** — ~8.6 MB single release binary, no system dependencies.
 
 ## AI & MCP Integration
 
@@ -479,8 +519,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (170 checks) — must pass
-cargo build --release        # ~8.4 MB binary
+./smoke-test.sh              # full end-to-end suite (185 checks) — must pass
+cargo build --release        # ~8.6 MB binary
 ```
 
 The rules for adding a new business module (Cash, Payroll, CRM) live in

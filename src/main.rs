@@ -17,7 +17,37 @@ mod values;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::{extract::State, response::Html, routing::{get, post}, Json, Router};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{Html, IntoResponse},
+    routing::{get, post},
+    Json, Router,
+};
+use rust_embed::RustEmbed;
+
+/// Static UI assets embedded into the binary (v0.5.0): app.css, the
+/// vendored htmx + uPlot builds — the whole UI works 100% offline.
+#[derive(RustEmbed)]
+#[folder = "static/"]
+struct StaticAssets;
+
+async fn static_handler(Path(path): Path<String>) -> impl IntoResponse {
+    match StaticAssets::get(&path) {
+        Some(file) => {
+            let mime = match path.rsplit('.').next() {
+                Some("css") => "text/css",
+                Some("js") => "application/javascript",
+                Some("png") => "image/png",
+                Some("html") => "text/html",
+                Some("svg") => "image/svg+xml",
+                _ => "application/octet-stream",
+            };
+            ([(axum::http::header::CONTENT_TYPE, mime)], file.data).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "static file not found").into_response(),
+    }
+}
 use serde_json::json;
 
 #[tokio::main]
@@ -137,6 +167,8 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        // Step 10.0: static UI assets embedded in the binary (offline).
+        .route("/static/{*path}", get(static_handler))
         // Step 7.3: login / logout.
         .route("/login", get(auth::login_page).post(auth::login_form))
         .route("/api/login", post(auth::login_api))
@@ -145,6 +177,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/schema", get(schema_handler))
         // Step 3: posting + stock report. Step 4.1: unposting.
         .route("/api/reports/stock", get(api::stock_report))
+        // Step 10.3: CSV exports.
+        .route("/api/reports/stock/export.csv", get(api::export_stock_csv))
+        .route(
+            "/api/reports/trial-balance/export.csv",
+            get(api::export_trial_balance_csv),
+        )
+        .route("/api/reports/cogs/export.csv", get(api::export_cogs_csv))
+        .route(
+            "/api/reports/custom/{name}/export.csv",
+            get(api::export_custom_report_csv),
+        )
+        .route("/api/{entity}/export.csv", get(api::export_entity_csv))
         // Step 8.2: trial balance (double-entry ledger).
         .route("/api/reports/trial-balance", get(api::trial_balance))
         // Step 9.1: FIFO costing report.
@@ -182,11 +226,20 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/audit/{entity}/{id}", get(api::get_audit))
         // Step 2: auto-generated HTMX UI fragments. Step 4.2: line rows.
         // Step 5.2: dashboard. Step 7.4: jobs page.
+        // Step 10.2: COGS report, integrity page, outbox.
+        // Step 10.3: print invoice.
         .route("/ui/menu", get(ui::menu))
         .route("/ui/dashboard", get(ui::dashboard_fragment))
         .route("/ui/reports/stock", get(ui::stock_report_fragment))
         .route("/ui/reports/trial-balance", get(ui::trial_balance_fragment))
+        .route("/ui/reports/cogs", get(ui::cogs_fragment))
         .route("/ui/reports/custom/{name}", get(ui::custom_report_fragment))
+        .route("/ui/system/verify", get(ui::verify_fragment))
+        .route("/ui/outbox", get(ui::outbox_fragment))
+        .route(
+            "/ui/documents/{doc}/{id}/print",
+            get(ui::print_invoice),
+        )
         .route("/ui/jobs", get(ui::jobs_fragment))
         .route("/ui/jobs/{name}/run", post(ui::run_job_form))
         .route("/ui/{entity}/line-row", get(ui::line_row))

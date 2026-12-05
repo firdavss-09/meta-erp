@@ -732,6 +732,43 @@ check "main server Jobs page lists backup + low_stock_check (open mode)" \
 kill $RBAC_PID 2>/dev/null || true
 rm -rf backups
 
+
+echo "== step 10: modern UI (sidebar, charts, print, CSV) =="
+check "shell loads local CSS + vendored htmx, no CDN" \
+  bash -c "curl -sf $BASE/ | grep -q '/static/app.css' && curl -sf $BASE/ | grep -q '/static/vendor/htmx.min.js' && ! curl -sf $BASE/ | grep -q 'cdn.tailwindcss.com' && ! curl -sf $BASE/ | grep -q 'unpkg.com'"
+check "app.css serves the strict palette (white + #2563EB accent)" \
+  bash -c "curl -sf $BASE/static/app.css | grep -q -- '--accent: #2563eb' && curl -sf $BASE/static/app.css | grep -q -- '--bg: #ffffff'"
+check "vendored uPlot JS + CSS serve offline" \
+  bash -c "curl -sf $BASE/static/vendor/uplot.min.js | grep -q 'uPlot' && curl -sf $BASE/static/vendor/uplot.min.css | grep -q '.uplot'"
+check "sidebar groups + SVG icons, zero emoji" \
+  bash -c "curl -sf $BASE/ui/menu | grep -q 'System &amp; Integrity' && curl -sf $BASE/ui/menu | grep -q 'stroke-width=\"1.5\"' && ! curl -sf $BASE/ui/menu | grep -q '📊' && ! curl -sf $BASE/ui/menu | grep -q '🚀'"
+check "command palette: overlay + Ctrl+K + command list" \
+  bash -c "curl -sf $BASE/ | grep -q 'palette-overlay' && curl -sf $BASE/ | grep -q 'Ctrl K' && curl -sf $BASE/ui/menu | grep -q 'META_COMMANDS' && curl -sf $BASE/ui/menu | grep -q 'Verify Integrity'"
+check "dashboard has charts + integrity badge" \
+  bash -c "curl -sf $BASE/ui/dashboard | grep -q 'chart-stock' && curl -sf $BASE/ui/dashboard | grep -q 'chart-cogs' && curl -sf $BASE/ui/dashboard | grep -q 'Verify Ledger Integrity' && curl -sf $BASE/ui/dashboard | grep -q '__metaInitDashboard'"
+check "integrity page shows the SHA-256 verdict" \
+  bash -c "curl -sf $BASE/ui/system/verify | grep -q 'SHA-256 Chain Verified'"
+check "COGS report page renders FIFO rows" \
+  bash -c "curl -sf $BASE/ui/reports/cogs | grep -q 'COGS &amp; profit' && curl -sf $BASE/ui/reports/cogs | grep -q 'Total'"
+check "entity tables have live search + Export CSV" \
+  bash -c "curl -sf $BASE/ui/products | grep -q 'live-search' && curl -sf $BASE/ui/products | grep -q 'Export CSV' && curl -sf $BASE/ui/products | grep -q '/api/products/export.csv'"
+# A posted invoice for the print + document CSV checks.
+PRINT_DOC=$(curl -sf -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":2,\"price\":1500}]}" $BASE/api/sales_invoice | jget "['id']")
+curl -sf -X POST $BASE/api/documents/sales_invoice/$PRINT_DOC/post > /dev/null
+check "print invoice page: INVOICE, lines, exact total" \
+  bash -c "curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q INVOICE && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q Laptop && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q 'Total' && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q '3000'"
+check "document detail page has a Print button" \
+  bash -c "curl -sf $BASE/ui/sales_invoice/$PRINT_DOC | grep -q 'Print invoice' && curl -sf $BASE/ui/sales_invoice/$PRINT_DOC | grep -q '/print'"
+check "CSV export: products" \
+  bash -c "curl -sf -D - $BASE/api/products/export.csv -o /tmp/products.csv | grep -qi 'content-type: text/csv' && head -1 /tmp/products.csv | grep -q 'id,code,name,price' && grep -q Laptop /tmp/products.csv"
+check "CSV export: stock report" \
+  bash -c "curl -sf $BASE/api/reports/stock/export.csv | head -1 | grep -q 'product,warehouse,balance' && curl -sf $BASE/api/reports/stock/export.csv | grep -q Mouse"
+check "CSV export: sales_invoice flattened to lines" \
+  bash -c "curl -sf $BASE/api/sales_invoice/export.csv | head -1 | grep -q 'line_no' && curl -sf $BASE/api/sales_invoice/export.csv | grep -q $PRINT_DOC"
+check "CSV export: trial balance + COGS" \
+  bash -c "curl -sf $BASE/api/reports/trial-balance/export.csv | head -1 | grep -q 'account,name,debit,credit,balance' && curl -sf $BASE/api/reports/cogs/export.csv | head -1 | grep -q 'revenue,cogs,profit'"
+
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 test "$FAIL" = 0

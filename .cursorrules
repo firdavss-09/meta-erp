@@ -26,7 +26,7 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
 - **SQL values are always bound parameters**, never interpolated.
 - **Lines tables use `parent_id`** (FK to the document), never `document_id`.
 - **In `--mcp` mode stdout is pure JSON-RPC** — log only to stderr.
-- **After every change run `./smoke-test.sh`** — it must pass (170 checks).
+- **After every change run `./smoke-test.sh`** — it must pass (185 checks).
 - **Writes are audited** — every create/update/delete (API, UI, MCP) writes
   `_audit_log` in the same transaction. PUT needs the `_version` just read
   (stale = 409); posted documents cannot be edited or deleted.

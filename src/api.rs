@@ -4,6 +4,7 @@ use std::sync::Arc;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
+    response::IntoResponse,
     Json,
 };
 use serde_json::{json, Value as JsonValue};
@@ -642,4 +643,275 @@ pub async fn run_job_now(
         "output": output,
         "run": last,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Step 10.3 — CSV exports. Every table and report has an Export CSV
+// button in the UI; these endpoints serve the files. Values are
+// CSV-escaped (quote when the field holds , " or a newline).
+// ---------------------------------------------------------------------------
+
+fn csv_escape(value: &str) -> String {
+    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn csv_cell(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Null => String::new(),
+        JsonValue::String(s) => csv_escape(s),
+        other => other.to_string(),
+    }
+}
+
+fn csv_response(
+    filename: String,
+    header: &[String],
+    rows: &[Vec<String>],
+) -> axum::response::Response {
+    let mut body = String::new();
+    body.push_str(
+        &header
+            .iter()
+            .map(|h| csv_escape(h))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    body.push('\n');
+    for row in rows {
+        body.push_str(
+            &row.iter()
+                .map(|c| csv_escape(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        body.push('\n');
+    }
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                &*format!("attachment; filename=\"{}\"", filename),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// GET /api/{entity}/export.csv — all rows of one entity. Documents are
+/// flattened: one CSV row per line, header fields repeated.
+pub async fn export_entity_csv(
+    State(state): State<ApiState>,
+    Path(entity_name): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    let rows = db::list_rows(&state.pool, &entity).await?;
+    let mut header: Vec<String> = vec!["id".to_string()];
+    if entity.kind == EntityKind::Document {
+        header.push("date".to_string());
+        header.push("posted".to_string());
+    }
+    if entity.kind == EntityKind::Register {
+        header.push("document_id".to_string());
+        header.push("date".to_string());
+    }
+    for f in &entity.fields {
+        header.push(f.name.clone());
+    }
+    let mut line_header: Vec<String> = vec![];
+    if entity.kind == EntityKind::Document {
+        line_header.push("line_no".to_string());
+        for f in &entity.lines {
+            line_header.push(f.name.clone());
+        }
+    }
+    let full_header: Vec<String> = header
+        .iter()
+        .chain(line_header.iter())
+        .cloned()
+        .collect();
+    let mut out: Vec<Vec<String>> = vec![];
+    for row in &rows {
+        let base: Vec<String> = header
+            .iter()
+            .map(|c| csv_cell(row.get(c).unwrap_or(&JsonValue::Null)))
+            .collect();
+        if entity.kind == EntityKind::Document {
+            let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let lines = db::get_lines(&state.pool, &entity, id).await?;
+            if lines.is_empty() {
+                let mut r = base.clone();
+                r.extend(std::iter::repeat_n(String::new(), line_header.len()));
+                out.push(r);
+            } else {
+                for line in &lines {
+                    let mut r = base.clone();
+                    for c in &line_header {
+                        r.push(csv_cell(line.get(c).unwrap_or(&JsonValue::Null)));
+                    }
+                    out.push(r);
+                }
+            }
+        } else {
+            out.push(base);
+        }
+    }
+    Ok(csv_response(
+        format!("{}.csv", entity.name),
+        &full_header,
+        &out,
+    )
+    .into_response())
+}
+
+/// GET /api/reports/stock/export.csv
+pub async fn export_stock_csv(
+    State(state): State<ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let rows = db::stock_report(&state.pool, &state.schema, params.get("as_of").map(|s| s.as_str())).await?;
+    let header = vec![
+        "product".to_string(),
+        "warehouse".to_string(),
+        "balance".to_string(),
+    ];
+    let out: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            vec![
+                r.get("product_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                r.get("warehouse_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                r.get("balance").map(|v| v.to_string()).unwrap_or_default(),
+            ]
+        })
+        .collect();
+    Ok(csv_response("stock.csv".to_string(), &header, &out).into_response())
+}
+
+/// GET /api/reports/trial-balance/export.csv
+pub async fn export_trial_balance_csv(
+    State(state): State<ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let report = db::trial_balance(&state.pool, &state.schema, params.get("as_of").map(|s| s.as_str())).await?;
+    let accounts = report
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let header = vec![
+        "account".to_string(),
+        "name".to_string(),
+        "debit".to_string(),
+        "credit".to_string(),
+        "balance".to_string(),
+    ];
+    let mut out: Vec<Vec<String>> = accounts
+        .iter()
+        .map(|r| {
+            vec![
+                r.get("account").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                r.get("debit").map(|v| v.to_string()).unwrap_or_default(),
+                r.get("credit").map(|v| v.to_string()).unwrap_or_default(),
+                r.get("balance").map(|v| v.to_string()).unwrap_or_default(),
+            ]
+        })
+        .collect();
+    out.push(vec![
+        "Total".to_string(),
+        String::new(),
+        report.get("total_debit").map(|v| v.to_string()).unwrap_or_default(),
+        report.get("total_credit").map(|v| v.to_string()).unwrap_or_default(),
+        report.get("total_balance").map(|v| v.to_string()).unwrap_or_default(),
+    ]);
+    Ok(csv_response("trial-balance.csv".to_string(), &header, &out).into_response())
+}
+
+/// GET /api/reports/cogs/export.csv
+pub async fn export_cogs_csv(
+    State(state): State<ApiState>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let report = crate::fifo::cogs_report(&state.pool).await?;
+    let rows = report
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let header = vec![
+        "document_type".to_string(),
+        "document_id".to_string(),
+        "item".to_string(),
+        "warehouse".to_string(),
+        "quantity".to_string(),
+        "revenue".to_string(),
+        "cogs".to_string(),
+        "profit".to_string(),
+    ];
+    let mut out: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            header
+                .iter()
+                .map(|c| r.get(c).map(|v| v.to_string()).unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    out.push(vec![
+        "Total".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        report.get("total_revenue").map(|v| v.to_string()).unwrap_or_default(),
+        report.get("total_cogs").map(|v| v.to_string()).unwrap_or_default(),
+        report.get("total_profit").map(|v| v.to_string()).unwrap_or_default(),
+    ]);
+    Ok(csv_response("cogs.csv".to_string(), &header, &out).into_response())
+}
+
+/// GET /api/reports/custom/{name}/export.csv
+pub async fn export_custom_report_csv(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let report_def = crate::metadata::find_report(&state.schema, &name)
+        .ok_or_else(|| ApiError::not_found(format!("report '{}' not found", name)))?;
+    let report = db::custom_report(&state.pool, &state.schema, report_def).await?;
+    let columns = report
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let rows = report
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let header: Vec<String> = columns
+        .iter()
+        .map(|c| c.as_str().unwrap_or("").to_string())
+        .collect();
+    let out: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            header
+                .iter()
+                .map(|c| csv_cell(r.get(c).unwrap_or(&JsonValue::Null)))
+                .collect()
+        })
+        .collect();
+    Ok(csv_response(format!("{}.csv", name), &header, &out).into_response())
 }

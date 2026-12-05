@@ -202,25 +202,25 @@ fn session_cookie(token: &str) -> String {
 fn login_html(error: Option<&str>) -> String {
     let err = error.map(|e| {
         format!(
-            "<p class=\"bg-red-100 border border-red-400 text-red-800 px-4 py-2 rounded mb-4 text-sm\">{}</p>",
+            "<p class=\"alert alert-error\">{}</p>",
             crate::ui::esc(e)
         )
     }).unwrap_or_default();
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>Login — meta-erp</title>\
-         <script src=\"https://cdn.tailwindcss.com\"></script></head>\
-         <body class=\"bg-slate-100 min-h-screen flex items-center justify-center\">\
-         <div class=\"bg-white rounded shadow p-8 w-full max-w-sm\">\
-         <h1 class=\"text-xl font-bold mb-1\">meta-erp</h1>\
-         <p class=\"text-sm text-slate-500 mb-6\">Sign in to continue</p>\
+         <link rel=\"stylesheet\" href=\"/static/app.css\"></head>\
+         <body style=\"display: flex; align-items: center; justify-content: center; min-height: 100vh;\">\
+         <div class=\"card\" style=\"width: 100%; max-width: 360px;\">\
+         <h1 style=\"font-size: 20px; font-weight: 700; margin: 0 0 4px;\">meta-erp</h1>\
+         <p class=\"small muted\" style=\"margin: 0 0 20px;\">Sign in to continue</p>\
          {err}\
-         <form method=\"post\" action=\"/login\" class=\"space-y-4\">\
-         <label class=\"block text-sm\"><span class=\"text-slate-600\">Username</span>\
-         <input type=\"text\" name=\"username\" autofocus required class=\"mt-1 block w-full border rounded px-2 py-1\"></label>\
-         <label class=\"block text-sm\"><span class=\"text-slate-600\">Password</span>\
-         <input type=\"password\" name=\"password\" required class=\"mt-1 block w-full border rounded px-2 py-1\"></label>\
-         <button class=\"w-full bg-blue-600 text-white px-4 py-2 rounded text-sm\">Log in</button>\
+         <form method=\"post\" action=\"/login\">\
+         <label class=\"field\"><span>Username</span>\
+         <input type=\"text\" name=\"username\" autofocus required></label>\
+         <label class=\"field\" style=\"margin-top: 12px;\"><span>Password</span>\
+         <input type=\"password\" name=\"password\" required></label>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">Log in</button></div>\
          </form></div></body></html>"
     )
 }
@@ -340,6 +340,22 @@ fn required_permission(
         ["api", "reports", "cogs"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
         }
+        // Step 10.3: CSV exports — same permission as reading the
+        // report or entity they export.
+        ["api", "reports", "stock", "export.csv"] => {
+            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+        }
+        ["api", "reports", "trial-balance", "export.csv"] => {
+            crate::metadata::accounting_register(schema)
+                .map(|r| (r.name.clone(), "read".to_string()))
+        }
+        ["api", "reports", "cogs", "export.csv"] => {
+            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+        }
+        ["api", "reports", "custom", _, "export.csv"] => None,
+        ["api", entity, "export.csv"] if *method == Method::GET => {
+            Some((entity.to_string(), "read".to_string()))
+        }
         ["api", "reports", "custom", _] => None,
         ["ui", "reports", "custom", _] => None,
         // Step 9.2 + 9.3: system endpoints — any logged-in user may
@@ -387,6 +403,15 @@ fn required_permission(
         ["ui", "menu"] | ["ui", "dashboard"] => None,
         ["ui", "reports", "stock"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+        }
+        ["ui", "reports", "cogs"] => {
+            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+        }
+        // Step 10.2 + 10.3: integrity page, outbox, print invoice.
+        ["ui", "system", "verify"] => None,
+        ["ui", "outbox"] => None,
+        ["ui", "documents", doc, _, "print"] if *method == Method::GET => {
+            Some((doc.to_string(), "read".to_string()))
         }
         ["ui", "reports", "trial-balance"] => {
             crate::metadata::accounting_register(schema)
@@ -472,8 +497,14 @@ pub async fn auth_middleware(
     let method = req.method().clone();
 
     // Public paths: health, the login form + its submit, the API login,
-    // and logout. They need no session.
-    if path == "/health" || path == "/login" || path == "/api/login" || path == "/logout" {
+    // and logout. They need no session. /static/* is public too: the
+    // login page itself loads app.css from there (step 10.0).
+    if path == "/health"
+        || path == "/login"
+        || path == "/api/login"
+        || path == "/logout"
+        || path.starts_with("/static/")
+    {
         return next.run(req).await;
     }
 
