@@ -53,7 +53,7 @@ jobs:
           cp schema.yaml "$DIR/"
           cp -r scripts "$DIR/"
           cp -r examples "$DIR/"
-          cp README.md AGENTS.md LICENSE "$DIR/"
+          cp README.md AGENTS.md LICENSE-MIT LICENSE-APACHE "$DIR/"
           tar czf "${{ matrix.archive }}" "$DIR"
 
       - name: Package (Windows)
@@ -66,7 +66,7 @@ jobs:
           Copy-Item schema.yaml "$dir/"
           Copy-Item -Recurse scripts "$dir/"
           Copy-Item -Recurse examples "$dir/"
-          Copy-Item README.md, AGENTS.md, LICENSE "$dir/"
+          Copy-Item README.md, AGENTS.md, LICENSE-MIT, LICENSE-APACHE "$dir/"
           Compress-Archive -Path $dir -DestinationPath "${{ matrix.archive }}"
 
       - name: Upload artifact

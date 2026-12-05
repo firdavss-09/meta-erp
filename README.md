@@ -4,11 +4,11 @@
 
 ### A 4.5 MB, zero-dependency, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 [![Binary](https://img.shields.io/badge/binary-4.5%20MB-blue.svg)](#quickstart)
-[![CI](https://github.com/OWNER/meta-erp/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/meta-erp/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/OWNER/meta-erp)](https://github.com/OWNER/meta-erp/releases)
+[![CI](https://github.com/firdavss-09/meta-erp/actions/workflows/ci.yml/badge.svg)](https://github.com/firdavss-09/meta-erp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/firdavss-09/meta-erp)](https://github.com/firdavss-09/meta-erp/releases)
 
 **The 1C:Enterprise business architecture (Catalog → Document → Register) —
 rebuilt as a single binary. No PostgreSQL, no Docker, no setup. Define your
@@ -19,9 +19,6 @@ for free.**
 [AI & MCP](#ai--mcp-integration) · [Examples](#examples)
 
 </div>
-
-> **Note:** replace `OWNER` in the badge links above with your GitHub
-> username after forking — see [Publishing](#publishing-your-own-release).
 
 ---
 
@@ -40,7 +37,7 @@ That's it. `--seed` creates demo data (6 products, 2 warehouses, 3 clients,
 Or build from source (Rust required):
 
 ```bash
-git clone https://github.com/OWNER/meta-erp.git
+git clone https://github.com/firdavss-09/meta-erp.git
 cd meta-erp
 cargo run -- --seed
 ```
@@ -249,9 +246,8 @@ which builds Linux (x86_64), Windows (x86_64) and macOS (aarch64 + x86_64)
 binaries and attaches them to the GitHub Release — each packaged with
 `schema.yaml`, `scripts/`, `examples/` and docs. Every push also runs
 [CI](.github/workflows/ci.yml) (`cargo test` + `./smoke-test.sh`).
-Replace `OWNER` in the badge links at the top of this README with your
-GitHub username.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Dual-licensed under MIT ([LICENSE-MIT](LICENSE-MIT)) and Apache 2.0
+([LICENSE-APACHE](LICENSE-APACHE)).
