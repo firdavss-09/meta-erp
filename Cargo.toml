@@ -1,6 +1,6 @@
 [package]
 name = "meta-erp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Metadata-driven ERP and business-logic engine — single binary, zero external dependencies"
 license = "MIT OR Apache-2.0"
@@ -48,6 +48,18 @@ argon2 = "0.5"
 # — no OpenSSL needed at runtime, the binary stays self-contained.
 # default-features off: only rustls-tls + json (for .json(&payload)).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+# Exact decimal arithmetic (step 9.1). All money and quantity math in
+# the engine uses rust_decimal — f64 never touches a balance again.
+# Feature "serde": Decimal serializes as a JSON number.
+rust_decimal = { version = "1", features = ["serde"] }
+
+# SHA-256 for the hash-chained ledger (step 9.3). Pure Rust.
+sha2 = "0.10"
+
+# WASM plugin runtime (step 9.5). wasmi is a pure-Rust WebAssembly
+# interpreter — plugins run sandboxed, with a fuel limit per call.
+wasmi = "2"
 
 [profile.release]
 # Small single binary (~20 MB target)

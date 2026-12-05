@@ -2,7 +2,7 @@
 
 Meta-ERP is a metadata-driven ERP engine (the 1C:Enterprise business
 architecture — Catalog → Document → Register) rebuilt in Rust as a **single
-binary with zero external dependencies**. Read this file before changing
+binary with no system dependencies**. Read this file before changing
 anything; the rules below are the difference between a change that works
 first try and one that compiles but corrupts stock.
 
@@ -12,8 +12,8 @@ first try and one that compiles but corrupts stock.
 cargo run                          # web UI on http://localhost:3000 (schema.yaml + sqlite:data.db)
 cargo run examples/retail-shop/schema.yaml   # run a different config (scripts live next to the schema)
 ./meta-erp --mcp                   # MCP server over stdio (JSON-RPC 2.0) for AI clients
-./smoke-test.sh                    # full end-to-end suite — MUST pass after every change
-cargo build --release              # release binary (~6.5 MB)
+./smoke-test.sh                    # full end-to-end suite (170 checks) — MUST pass after every change
+cargo build --release              # release binary (~8.4 MB)
 ```
 
 `DATABASE_URL=sqlite:other.db` overrides the database file.
@@ -23,18 +23,22 @@ cargo build --release              # release binary (~6.5 MB)
 | File | Owns |
 |---|---|
 | `schema.yaml` | The whole business model: catalogs, documents, registers. Tables are created from it. |
-| `src/metadata.rs` | Schema structs, `resolve_entity` (case-insensitive), `stock_register` |
-| `src/db.rs` | Pool (+ PRAGMAs, step 8.1), `init_from_schema` (+ migrations), generic CRUD, `row_to_json`, `stock_report`, `trial_balance`, `audit_log` |
-| `src/api.rs` | REST handlers (`ApiState` carries schema + pool + scripts dir) |
+| `src/metadata.rs` | Schema structs, `resolve_entity` (case-insensitive), `stock_register`, costing + reports |
+| `src/db.rs` | Pool (+ PRAGMAs, step 8.1), `init_from_schema` (+ migrations), generic CRUD, `row_to_json`, `stock_report`, `trial_balance`, `audit_log`, `decimal_json`, `chain_hash`, `custom_report` |
+| `src/api.rs` | REST handlers (`ApiState` carries schema + pool + scripts dir + plugins) |
 | `src/ui.rs` | HTMX fragments (menu, tables, forms, dashboard) |
-| `src/posting.rs` | Post/unpost: Rhai script + movements + transaction + safety nets |
+| `src/posting.rs` | Post/unpost: Rhai script + movements + transaction + safety nets + FIFO + plugins |
+| `src/fifo.rs` | FIFO costing (step 9.1): batches, consumption, COGS/profit |
+| `src/system.rs` | System endpoints (step 9.2–9.3): `parse_as_of`, `repost_from`, `verify_integrity` |
+| `src/plugins.rs` | WASM plugin runtime (step 9.5): wasmi, fuel-limited, `PluginSet::run_all` |
 | `src/mcp.rs` | MCP server over stdio (5 tools) |
 | `src/auth.rs` | RBAC (7.3): roles, users, Argon2, `/login`, Bearer tokens, middleware |
 | `src/jobs.rs` | Scheduled jobs (7.4): backup + Rhai script jobs, `_job_runs` |
 | `src/outbox.rs` | Webhook outbox (8.4): `emit_event` queue, delivery worker, retries |
-| `src/values.rs` | `DynValue`, `coerce_json`/`coerce_str`/`coerce_fields`, `validate_enum_fields` |
+| `src/values.rs` | `DynValue` (`Dec` since 9.1), `coerce_json`/`coerce_str`/`coerce_fields`, `validate_enum_fields`, `dec_from_f64` |
 | `scripts/*.rhai` | Posting logic, one file per document |
 | `static/index.html` | App shell (Tailwind + HTMX via CDN) |
+| `plugins-src/` | Example WASM plugin sources (Rust cdylib); compiled files in `examples/wasm-plugin/` |
 
 ## The rules that matter
 
@@ -114,6 +118,28 @@ fields. Never name the parent link `document_id` again (renamed in step
   enabled) — salts are 16 random bytes from a v4 UUID.
 - **`pkill -f` can match your own shell** — kill test servers by port
   (`fuser -k <port>/tcp`).
+- **Decimal's serde is a JSON string** — a `Decimal` serialized with
+  serde becomes `"0.1"`, not `0.1`. Every Decimal that leaves the
+  engine goes through `db::decimal_json` (a JSON number built from
+  the shortest string form). Values enter through
+  `dec_from_f64` / `dec_from_json_number` (string form, never binary
+  f64). Never let a raw Decimal reach `json!()` or a response.
+- **Hash inputs must be scale-free** — `Decimal::to_string()` keeps
+  the scale (`1.0` vs `1`), and SQLite REAL columns read back as
+  `1`. Hash a decimal only via `.normalize()` on BOTH sides (insert
+  and verify), or the chain breaks on its own rows.
+- **`consume_fifo` / `batches_consumed` take `&mut Tx`** — they do
+  sequential read-then-write per batch, so a generic executor
+  (which borrows the transaction immutably for reads) does not work.
+  `create_batch` and `record_cogs` take a generic executor.
+- **`try_cast` returns `Option`, not `Result`** — a failed Rhai cast
+  is `None`, not an `Err`; `let x: Decimal = v.try_cast()?` does not
+  compile the way `try_cast::<Decimal>()?` looks like it should.
+- **Rhai queues convert via `dynamic_to_json`** — `write_info`,
+  `post_entry` and `emit_event` payloads are `rhai::Map`/`Dynamic`;
+  convert them with the posting module's `dynamic_to_json`
+  (Decimal → `decimal_json` number), not `rhai::serde::from_dynamic`
+  (which turns Decimals into strings).
 
 ## Adding a new business module (e.g. Cash, Payroll, CRM)
 
@@ -275,10 +301,11 @@ carries a `memo` column.
 - **Reads:** `GET /api/reports/trial-balance`, UI page
   `GET /ui/reports/trial-balance` (menu link only when the schema has
   a ledger). Both need the accounting register's `read` permission.
-- **Rhai totals are `0.0`, not `0`:** a script total must start as a
-  float (`let total = 0.0;`) — `total += item.quantity * item.price`
-  with integer prices stays an integer, and `post_entry` reads the
-  amount as JSON `as_f64` (which handles both).
+- **Rhai totals are `dec(0)`, not `0`:** since step 9.1, money
+  totals in scripts start as `let total = dec(0);` and are computed
+  with `dec(item.quantity) * dec(item.price)` — exact Decimal math.
+  `post_entry` reads the amount as a Decimal and rounds it to 2
+  places. (Before 9.1 totals were f64 and started as `0.0`.)
 
 ## Optimistic concurrency & audit trail (v0.3.0, step 8.3)
 
@@ -328,3 +355,131 @@ rejected at startup).
   replace them). The smoke test copies it to /tmp, points the URLs at
   a local Python receiver (good) and a closed port (bad), and checks
   delivery, retry and the manual trigger.
+
+## Exact decimals & FIFO costing (v0.4.0, step 9.1)
+
+Every money and quantity value in the engine is `rust_decimal::Decimal`
+(`DynValue::Dec`); there is no f64 left in any calculation. A JSON
+number becomes a Decimal from its literal text
+(`dec_from_json_number`), an f64 from `dec_from_f64` (shortest string
+form, so 0.30000000000000004 → 0.3), a Rhai number via
+`dynamic_to_decimal` (Decimal / i64 / f64 / decimal string). Decimals
+are stored in SQLite as exact TEXT and returned to clients as JSON
+numbers via `db::decimal_json` (Decimal serde would emit a string).
+
+- **Scripts:** `dec()` builds a Decimal from i64/f64/String/Decimal
+  and supports `+`, `*`, `==`, `>`, `<` with Decimal/i64/f64.
+  `post_entry` amounts are `round_dp(2)` — money has two places.
+- **FIFO:** a register with `costing: fifo` (only on accumulation
+  registers; `metadata::fifo_register` finds it) opens one row in
+  `_batches` per positive movement (unit cost = the matched line's
+  price, matched by item + quantity, first unused line wins; 0 when
+  no line matches). A negative movement consumes the oldest batches
+  first (`ORDER BY date, rowid`), recording each consumption in
+  `_batch_consumptions` and one `_cogs` row per document (revenue,
+  cogs, profit — all exact TEXT). The post summary reports
+  `cogs`/`profit`; `GET /api/reports/cogs` lists every sale's numbers
+  plus totals. The stock safety net is exact Decimal now — the old
+  `-1e-9` epsilon is gone.
+- **Unpost:** a FIFO guard refuses to unpost a receipt whose batches
+  a later sale consumed (400 — unpost the sale first). Otherwise
+  `fifo::undo_fifo` restores the consumed quantities into their exact
+  batches, deletes the document's consumption rows, `_cogs` rows and
+  the batches it created. The unpost summary reports
+  `restored_batches`, `removed_batches`, `removed_cogs`.
+
+## Time travel & chronological re-posting (v0.4.0, step 9.2)
+
+`stock_report` and `trial_balance` take an optional `as_of`:
+`GET /api/reports/stock?as_of=<ISO8601>` / `.../trial-balance?as_of=...`.
+The filter is `datetime(date) <= datetime(?)` — `datetime()` in SQLite
+canonicalizes mixed ISO8601 spellings (Z, +00:00, plain date), so the
+comparison is chronological, not lexicographic. Register rows carry the
+document's `date`. `parse_as_of` accepts RFC3339 or a plain
+`%Y-%m-%d` date, anything else is a 400 with a helpful message.
+
+`POST /api/system/repost-from?date=<ISO8601>` (`system::repost_from`):
+collects every posted document (all types) with
+`datetime(date) >= datetime(?)`, sorts by (date, doc, id), **unposts
+newest-first** (a sale is unposted before the receipt whose batches it
+consumed, so the 9.1 FIFO guard passes) and **posts oldest-first**.
+On a failure it stops with a 400 naming the document, how many were
+already unposted/reposted, and that the unposted ones stay drafts —
+run it again after fixing the cause. The endpoint is open to any
+logged-in user (RBAC maps `/api/system/*` to no entity).
+
+## Hash-chained ledger (v0.4.0, step 9.3)
+
+`_audit_log` and every accounting register table carry `prev_hash` /
+`row_hash` (added to old tables by the 8.1 migration). `chain_hash`
+is SHA-256 hex over `prev_hash` + "\n"-joined parts; the chain starts
+at `"GENESIS"`.
+
+- **Audit:** hash parts = [entity, entity_id, action, username|"",
+  created_at, old_text|"", new_text|""]. `audit_log` takes `&mut Tx`
+  so the read of the last hash and the insert are one transaction.
+- **Ledger:** hash parts = [document_id, document_type, date, memo,
+  account, **debit.normalize()**, **credit.normalize()**].
+  `insert_ledger_row` takes `&mut Tx` for the same reason. Hash the
+  `.normalize()`d decimal text — `1.0` and `1` are the same number but
+  different strings, and SQLite REAL columns read back scale-less.
+- **Verify:** `GET /api/system/verify-integrity` walks both tables in
+  rowid order; rows with NULL `row_hash` count as `legacy` (written
+  before v0.4.0) and are skipped; every other row is checked for
+  `prev_hash == previous row_hash` (chain link) and
+  `row_hash == recomputed` (content). Returns `{ok, checked, legacy,
+  broken: [{table, id, reason, expected/expected_prev,
+  stored/stored_prev}]}`.
+- **Honest limit:** a hash chain detects tampering, it does not prevent
+  it — someone who recomputes the whole chain from the tampered row on
+  produces a chain that verifies. It is tamper-evidence, not a signature.
+
+## Declarative reports (v0.4.0, step 9.4)
+
+Top-level `reports:` in `schema.yaml`: `{name, label, source, group_by,
+metrics: [{field, agg}]}` — agg is `sum` (default) / `avg` / `count` /
+`min` / `max`. The source is a catalog, document, register, or a
+document's `.lines`. Startup validation: unique non-empty names, the
+source must resolve, group_by and metrics not both empty, every
+group_by column and metric field must exist in the source, non-count
+metrics need a number/integer field, `count` accepts `field: "*"`.
+
+`db::custom_report` builds the SQL **only from schema-validated
+identifiers** (quoted `"col"`, aggregates from the fixed enum, aliases
+`m_<i>`) — no user input ever reaches the SQL. `GET
+/api/reports/custom/{name}` → `{report, columns, rows}` (404 for an
+unknown report); `GET /ui/reports/custom/{name}` renders the same as
+an HTML table; the UI menu lists one link per report. The schema
+endpoint (`GET /api/schema`) also returns `reports`.
+
+## WASM plugins (v0.4.0, step 9.5)
+
+`plugins/` next to `schema.yaml`. At startup `PluginSet::load` compiles
+every `*.wasm` in filename order (a bad file fails startup loudly —
+"failed to compile"); a missing `plugins/` directory means no plugins
+and zero overhead. The engine is wasmi with `consume_fuel(true)` and
+10M fuel per call; the module is instantiated with an **empty linker**,
+so it declares no imports — no host, network or filesystem access.
+
+- **ABI:** the module exports `memory`, `alloc(size: i32) -> i32`
+  (bump allocator from offset 1024) and `run(ptr: i32, len: i32) -> i32`.
+  The input JSON is at `[ptr, ptr+len)`; the plugin writes the output
+  JSON at the same ptr and returns its length (negative = host-level
+  failure). The output must fit the input buffer — it always does, the
+  input is a whole document and the output is one short verdict.
+- **Input:** `{"document": {...}, "movements": [...], "total": N}` —
+  `total` is the exact Decimal sum of line quantity × price.
+  **Output:** `{"ok": true}` (optional `"note"`) or
+  `{"ok": false, "error": "..."}`.
+- **When:** after the Rhai script and the stock safety net, before any
+  row is written. `run_all` runs the plugins in filename order and
+  collects `"name: note"`; the first rejecting plugin fails the posting
+  (400) and the transaction rolls back. The post summary reports
+  `"plugins": N` and `"plugin_notes": [...]`. Re-posting runs the
+  plugins again (they see the recomputed document).
+- **Examples:** `plugins-src/allow-all/` (always approves) and
+  `plugins-src/reject-expensive/` (rejects totals over 1000) — Rust
+  cdylib crates for `wasm32-unknown-unknown`; compiled files and a
+  rebuild guide in `examples/wasm-plugin/`. **The main repo's
+  `plugins/` directory is intentionally empty in git** — the smoke
+  test copies the example plugins into a temp schema instead.

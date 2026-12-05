@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use crate::db;
 use crate::metadata::{EntityDef, Schema};
+use rust_decimal::Decimal;
+
 use crate::values::DynValue;
 
 /// Seed the database if it is empty. Returns true when demo data was created.
@@ -19,6 +21,7 @@ pub async fn seed_if_empty(
     pool: &sqlx::SqlitePool,
     schema: &Arc<Schema>,
     scripts_dir: &std::path::Path,
+    plugins: &Arc<crate::plugins::PluginSet>,
 ) -> anyhow::Result<bool> {
     let has = |name: &str| crate::metadata::resolve_entity(schema, name).is_some();
     if !(has("products")
@@ -68,7 +71,7 @@ pub async fn seed_if_empty(
             &[
                 ("code".to_string(), DynValue::Text(code.to_string())),
                 ("name".to_string(), DynValue::Text(name.to_string())),
-                ("price".to_string(), DynValue::Real(price)),
+                ("price".to_string(), DynValue::Dec(Decimal::from(price as i64))),
             ],
             None,
         )
@@ -154,13 +157,13 @@ pub async fn seed_if_empty(
             i as i64,
             &[
                 ("product".to_string(), DynValue::Text(product)),
-                ("quantity".to_string(), DynValue::Real(qty)),
-                ("price".to_string(), DynValue::Real(price)),
+                ("quantity".to_string(), DynValue::Dec(Decimal::from(qty as i64))),
+                ("price".to_string(), DynValue::Dec(Decimal::from(price as i64))),
             ],
         )
         .await?;
     }
-    crate::posting::post_document(pool, schema, scripts_dir, "goods_receipt", &receipt_id)
+    crate::posting::post_document(pool, schema, scripts_dir, plugins, "goods_receipt", &receipt_id)
         .await?;
 
     // Sales invoice (posted): 2 laptops, 3 monitors, 5 keyboards to Globex.
@@ -194,13 +197,13 @@ pub async fn seed_if_empty(
             i as i64,
             &[
                 ("product".to_string(), DynValue::Text(product)),
-                ("quantity".to_string(), DynValue::Real(qty)),
-                ("price".to_string(), DynValue::Real(price)),
+                ("quantity".to_string(), DynValue::Dec(Decimal::from(qty as i64))),
+                ("price".to_string(), DynValue::Dec(Decimal::from(price as i64))),
             ],
         )
         .await?;
     }
-    crate::posting::post_document(pool, schema, scripts_dir, "sales_invoice", &invoice_id)
+    crate::posting::post_document(pool, schema, scripts_dir, plugins, "sales_invoice", &invoice_id)
         .await?;
 
     // Resulting balances: Laptop 8, Monitor 12, Keyboard 15, Mouse 25,

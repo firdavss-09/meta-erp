@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 /// (v0.3.0: `chart_of_accounts` + register `type: accounting` are
 /// optional too — a schema without them has no ledger, exactly like
 /// v0.2.0. `webhooks:` is optional as well.)
+/// (v0.4.0: `reports:` (declarative reports) and register `costing:
+/// fifo` are optional too.)
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Schema {
     #[serde(default)]
@@ -28,6 +30,64 @@ pub struct Schema {
     /// Outgoing webhooks (step 8.4): which event goes to which URL.
     #[serde(default)]
     pub webhooks: Vec<WebhookDef>,
+    /// Declarative reports (step 9.4): the engine generates safe SQL
+    /// from these — no hand-written queries, no user SQL.
+    #[serde(default)]
+    pub reports: Vec<ReportDef>,
+}
+
+/// One declarative report (step 9.4, the 1C SKD analog): a source
+/// table (a catalog, document, register, or a document's `.lines`),
+/// the columns to group by, and the metrics to compute per group.
+/// Example: source `sales_invoice.lines`, group_by `[product]`,
+/// metrics `[{field: quantity, agg: sum}]` — units sold per product.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ReportDef {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    /// `products`, `sales_invoice`, `stock`, or `sales_invoice.lines`.
+    pub source: String,
+    #[serde(default)]
+    pub group_by: Vec<String>,
+    #[serde(default)]
+    pub metrics: Vec<MetricDef>,
+}
+
+/// One metric of a declarative report: an aggregation over a field.
+/// `agg` is sum | avg | count | min | max. `count` accepts
+/// `field: "*"` (count the rows); the others need a number field.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct MetricDef {
+    pub field: String,
+    #[serde(default = "default_metric_agg")]
+    pub agg: MetricAgg,
+}
+
+fn default_metric_agg() -> MetricAgg {
+    MetricAgg::Sum
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MetricAgg {
+    Sum,
+    Avg,
+    Count,
+    Min,
+    Max,
+}
+
+impl MetricAgg {
+    pub fn sql_fn(&self) -> &'static str {
+        match self {
+            MetricAgg::Sum => "SUM",
+            MetricAgg::Avg => "AVG",
+            MetricAgg::Count => "COUNT",
+            MetricAgg::Min => "MIN",
+            MetricAgg::Max => "MAX",
+        }
+    }
 }
 
 /// One account in the chart of accounts (step 8.2): a code (1010) and
@@ -187,6 +247,18 @@ pub struct RegisterDef {
     /// Resources = what changes (quantity, amount...).
     #[serde(default)]
     pub resources: Vec<FieldDef>,
+    /// Costing mode (step 9.1): `fifo` on an accumulation register
+    /// tracks every receipt as a priced batch and computes COGS FIFO
+    /// on every sale. Absent = no costing (v0.3.0 behavior).
+    #[serde(default)]
+    pub costing: Option<Costing>,
+}
+
+/// Costing mode of an accumulation register (step 9.1).
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Costing {
+    Fifo,
 }
 
 /// Register kind (v0.2.0). Defaults to `accumulation`, so schemas
@@ -366,7 +438,95 @@ fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
             );
         }
     }
+    // Costing (step 9.1): only accumulation registers can be FIFO.
+    for r in &schema.registers {
+        if r.costing.is_some() && r.register_type != RegisterType::Accumulation {
+            anyhow::bail!(
+                "register '{}': costing is only for accumulation registers",
+                r.name
+            );
+        }
+    }
+    // Declarative reports (step 9.4): unique names; the source must
+    // resolve to a catalog, document, register or a document's lines;
+    // every group_by column and metric field must exist there.
+    let mut seen_reports: HashSet<String> = HashSet::new();
+    for report in &schema.reports {
+        if report.name.trim().is_empty() {
+            anyhow::bail!("a report has an empty name");
+        }
+        if !seen_reports.insert(report.name.to_lowercase()) {
+            anyhow::bail!("duplicate report '{}'", report.name);
+        }
+        let Some((_, fields)) = report_source_fields(schema, &report.source) else {
+            anyhow::bail!(
+                "report '{}': unknown source '{}'",
+                report.name,
+                report.source
+            );
+        };
+        if report.group_by.is_empty() && report.metrics.is_empty() {
+            anyhow::bail!(
+                "report '{}': needs at least one group_by column or metric",
+                report.name
+            );
+        }
+        for col in &report.group_by {
+            if !fields.iter().any(|f| f.name == *col) {
+                anyhow::bail!(
+                    "report '{}': unknown group_by column '{}' in source '{}'",
+                    report.name,
+                    col,
+                    report.source
+                );
+            }
+        }
+        for metric in &report.metrics {
+            if metric.agg == MetricAgg::Count && metric.field == "*" {
+                continue;
+            }
+            let Some(field) = fields.iter().find(|f| f.name == metric.field) else {
+                anyhow::bail!(
+                    "report '{}': unknown metric field '{}' in source '{}'",
+                    report.name,
+                    metric.field,
+                    report.source
+                );
+            };
+            if metric.agg != MetricAgg::Count && field.field_type != FieldType::Number
+                && field.field_type != FieldType::Integer
+            {
+                anyhow::bail!(
+                    "report '{}': metric '{}' needs a number field, '{}' is {:?}",
+                    report.name,
+                    metric.field,
+                    metric.field,
+                    field.field_type
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+/// Resolve a report source to (table name, its fields). The source is
+/// a catalog, document or register name, or `<document>.lines` for a
+/// document's tabular section. None when it resolves to nothing.
+pub fn report_source_fields(schema: &Schema, source: &str) -> Option<(String, Vec<FieldDef>)> {
+    if let Some(lines_source) = source.strip_suffix(".lines") {
+        let doc = schema
+            .documents
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(lines_source))?;
+        return Some((
+            format!("document_{}_lines", doc.name),
+            doc.lines.clone(),
+        ));
+    }
+    if let Some(entity) = resolve_entity(schema, source) {
+        return Some((entity.table(), entity.fields));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +652,23 @@ pub fn resolve_register<'s>(schema: &'s Schema, name: &str) -> Option<&'s Regist
         .registers
         .iter()
         .find(|r| r.name.eq_ignore_ascii_case(name))
+}
+
+/// Find a declarative report by name (case-insensitive, step 9.4).
+pub fn find_report<'s>(schema: &'s Schema, name: &str) -> Option<&'s ReportDef> {
+    schema
+        .reports
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(name))
+}
+
+/// The FIFO stock register (step 9.1): the first accumulation
+/// register with `costing: fifo`. None when the schema has no costing.
+pub fn fifo_register(schema: &Schema) -> Option<&RegisterDef> {
+    schema
+        .registers
+        .iter()
+        .find(|r| r.register_type == RegisterType::Accumulation && r.costing == Some(Costing::Fifo))
 }
 
 /// The double-entry ledger: the first register of type `accounting`,

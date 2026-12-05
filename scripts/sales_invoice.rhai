@@ -13,8 +13,12 @@
 //   post_entry("1010", "4010", amount, "memo") -> queues a double entry.
 //
 // Returns: Array of movements #{ product, warehouse, quantity }.
+//
+// Step 9.1: money totals are computed with dec() — exact decimal
+// arithmetic (0.1 * 3 = 0.3). Plain f64 arithmetic would give
+// 0.30000000000000004 for the same numbers.
 let movements = [];
-let total = 0.0;
+let total = dec(0);
 for item in doc.items {
     let key = item.product + "|" + doc.warehouse;
     let have = stock[key];
@@ -27,7 +31,7 @@ for item in doc.items {
         quantity: -item.quantity,
     });
     if item.price != () {
-        total += item.quantity * item.price;
+        total = total + dec(item.quantity) * dec(item.price);
     }
 }
 if total > 0 {

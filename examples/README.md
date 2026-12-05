@@ -1,6 +1,6 @@
 # examples/ — ready business configurations
 
-Four complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
+Five complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
 — copy one as the starting point for a new business, or run it as-is:
 
 | Config | What it is | Interesting bit |
@@ -9,6 +9,7 @@ Four complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
 | [service-center/](service-center/) | Service/repair center + spare parts | The stock register's item dimension is **`part`**, not `product` — the engine is generic |
 | [rbac-shop/](rbac-shop/) | Same shop, with **roles + jobs** | RBAC (`admin` / `cashier`) and scheduled jobs (hourly backup, low-stock check every 5 s for the demo) |
 | [webhook-shop/](webhook-shop/) | Same shop, with **webhooks** | `emit_event` in the posting scripts + a `webhooks:` block: sales go to one URL, receipts to another; the outbox worker POSTs each event with retry + backoff |
+| [wasm-plugin/](wasm-plugin/) | Two **WASM plugins** (compiled) | `allow-all.wasm` approves every posting; `reject-expensive.wasm` rejects totals over 1000. Copy one into `plugins/` next to a `schema.yaml`; sources in `plugins-src/`, rebuild guide in its README |
 
 ## Run one
 

@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use rust_decimal::Decimal;
 use serde_json::{json, Value as JsonValue};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, TypeInfo};
@@ -7,6 +9,57 @@ use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, TypeInfo};
 use crate::error::ApiError;
 use crate::metadata::{EntityDef, EntityKind, FieldDef, Schema};
 use crate::values::DynValue;
+
+/// A Decimal as a JSON number. rust_decimal serializes as a JSON
+/// *string* by default ("0.1") — the API contract is a number, so
+/// every Decimal leaving the engine goes through this helper.
+pub fn decimal_json(value: Decimal) -> JsonValue {
+    match serde_json::Number::from_str(&value.to_string()) {
+        Ok(n) => JsonValue::Number(n),
+        Err(_) => JsonValue::Null,
+    }
+}
+
+/// A JSON value holding a number -> Decimal (exact, via its text).
+pub fn json_to_decimal(value: &JsonValue) -> Option<Decimal> {
+    match value {
+        JsonValue::Number(n) => Decimal::from_str(&n.to_string()).ok(),
+        JsonValue::String(s) => Decimal::from_str(s).ok(),
+        _ => None,
+    }
+}
+
+/// Hash-chain (step 9.3): SHA-256 over the previous row's hash and
+/// this row's canonical field values, in a fixed order. The chain
+/// starts at "GENESIS". Anyone changing a field (or reordering the
+/// chain) breaks every hash from that row on — see
+/// GET /api/system/verify-integrity.
+pub fn chain_hash(prev_hash: &str, parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    for part in parts {
+        hasher.update(b"\n");
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// The last hash of a chain table (the newest row that has one), or
+/// "GENESIS" when the chain is empty or all rows predate hashing.
+/// Works with a pool or inside a transaction (generic executor).
+pub async fn last_chain_hash<'e, E>(executor: E, table: &str) -> Result<String, ApiError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let hash: Option<Option<String>> = sqlx::query_scalar(&format!(
+        "SELECT row_hash FROM {} WHERE row_hash IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        table
+    ))
+    .fetch_optional(executor)
+    .await?;
+    Ok(hash.flatten().unwrap_or_else(|| "GENESIS".to_string()))
+}
 
 pub async fn create_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
     // create_if_missing(true): the data.db file is created on first run.
@@ -158,6 +211,9 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
         ];
         if register.register_type == crate::metadata::RegisterType::Accounting {
             reg_cols.push(("memo".to_string(), "memo TEXT".to_string()));
+            // Step 9.3: the ledger is hash-chained like the audit log.
+            reg_cols.push(("prev_hash".to_string(), "prev_hash TEXT".to_string()));
+            reg_cols.push(("row_hash".to_string(), "row_hash TEXT".to_string()));
         }
         reg_cols.extend(field_columns(&register.dimensions));
         reg_cols.extend(field_columns(&register.resources));
@@ -194,6 +250,7 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
     .await?;
     // Step 8.3: the audit trail — one row per create/update/delete,
     // with the user, the time and the JSON diff (old vs new value).
+    // Step 9.3: prev_hash / row_hash chain the rows (SHA-256).
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _audit_log (
            id TEXT PRIMARY KEY,
@@ -203,10 +260,21 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
            username TEXT,
            created_at TEXT NOT NULL,
            old_value TEXT,
-           new_value TEXT
+           new_value TEXT,
+           prev_hash TEXT,
+           row_hash TEXT
          )",
     )
     .execute(pool)
+    .await?;
+    ensure_columns(
+        pool,
+        "_audit_log",
+        &[
+            ("prev_hash", "prev_hash TEXT".to_string()),
+            ("row_hash", "row_hash TEXT".to_string()),
+        ],
+    )
     .await?;
     // Step 8.4: the transactional outbox — events a posting script
     // emitted (emit_event), waiting for the webhook worker to deliver.
@@ -221,6 +289,57 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
            created_at TEXT NOT NULL,
            next_attempt_at TEXT,
            last_error TEXT
+         )",
+    )
+    .execute(pool)
+    .await?;
+    // Step 9.1: FIFO costing — one row per received batch (a receipt
+    // line: item + warehouse + quantity + the unit cost it came in
+    // at). Quantities and costs are stored as exact decimal TEXT, so
+    // no float ever touches a cost. A sale consumes the oldest
+    // batches first; the consumption is recorded in
+    // _batch_consumptions so an unpost can put the goods back.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _batches (
+           id TEXT PRIMARY KEY,
+           register TEXT NOT NULL,
+           item TEXT NOT NULL,
+           warehouse TEXT NOT NULL,
+           quantity TEXT NOT NULL,
+           unit_cost TEXT NOT NULL,
+           document_type TEXT NOT NULL,
+           document_id TEXT NOT NULL,
+           date TEXT NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _batch_consumptions (
+           id TEXT PRIMARY KEY,
+           batch_id TEXT NOT NULL,
+           document_type TEXT NOT NULL,
+           document_id TEXT NOT NULL,
+           quantity TEXT NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await?;
+    // Step 9.1: the COGS ledger — one row per (document, item,
+    // warehouse) sale: what it sold for, what it cost (FIFO) and the
+    // profit. Written by the posting engine, removed by unposting.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _cogs (
+           id TEXT PRIMARY KEY,
+           document_type TEXT NOT NULL,
+           document_id TEXT NOT NULL,
+           item TEXT NOT NULL,
+           warehouse TEXT NOT NULL,
+           quantity TEXT NOT NULL,
+           revenue TEXT NOT NULL,
+           cogs TEXT NOT NULL,
+           profit TEXT NOT NULL,
+           date TEXT NOT NULL
          )",
     )
     .execute(pool)
@@ -313,9 +432,15 @@ pub fn row_to_json(row: &SqliteRow) -> JsonValue {
                 }
             }
             "REAL" => {
+                // Step 9.1: a REAL column is a decimal stored as a
+                // float. The value crosses back to Decimal through
+                // its shortest string form, so 0.1 reads as 0.1 and
+                // 1200 reads as 1200 — never 0.10000000149011612.
                 let v: Option<f64> = row.try_get(i).ok().flatten();
                 match v {
-                    Some(n) => json!(n),
+                    Some(n) => crate::values::dec_from_f64(n)
+                        .map(decimal_json)
+                        .unwrap_or(JsonValue::Null),
                     None => JsonValue::Null,
                 }
             }
@@ -324,7 +449,9 @@ pub fn row_to_json(row: &SqliteRow) -> JsonValue {
                 // try REAL, then INTEGER, then TEXT.
                 let as_real: Option<f64> = row.try_get(i).ok().flatten();
                 if let Some(n) = as_real {
-                    json!(n)
+                    crate::values::dec_from_f64(n)
+                        .map(decimal_json)
+                        .unwrap_or(JsonValue::Null)
                 } else {
                     let as_int: Option<i64> = row.try_get(i).ok().flatten();
                     if let Some(n) = as_int {
@@ -425,33 +552,51 @@ where
 /// update / delete; `username` is None in open mode (or for MCP).
 /// old/new are stored as JSON text (or NULL). Runs inside the
 /// caller's transaction, so a failed write never leaves a stray entry.
-pub async fn audit_log<'e, E>(
-    executor: E,
+///
+/// Step 9.3: the row is chained — prev_hash is the previous row's
+/// row_hash ("GENESIS" for the first) and row_hash is SHA-256 over
+/// prev_hash + the row's fields, so any later edit to this row (or
+/// any row before it) is detectable.
+pub async fn audit_log(
+    tx: &mut Tx<'_>,
     entity: &str,
     entity_id: &str,
     action: &str,
     username: Option<&str>,
     old_value: Option<&JsonValue>,
     new_value: Option<&JsonValue>,
-) -> Result<(), ApiError>
-where
-    E: sqlx::Executor<'e, Database = Sqlite>,
-{
+) -> Result<(), ApiError> {
     let old_text = old_value.map(|v| v.to_string());
     let new_text = new_value.map(|v| v.to_string());
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let prev_hash = last_chain_hash(&mut **tx, "_audit_log").await?;
+    let row_hash = chain_hash(
+        &prev_hash,
+        &[
+            entity,
+            entity_id,
+            action,
+            username.unwrap_or(""),
+            &created_at,
+            old_text.as_deref().unwrap_or(""),
+            new_text.as_deref().unwrap_or(""),
+        ],
+    );
     sqlx::query(
-        "INSERT INTO _audit_log (id, entity, entity_id, action, username, created_at, old_value, new_value) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO _audit_log (id, entity, entity_id, action, username, created_at, old_value, new_value, prev_hash, row_hash) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(entity)
     .bind(entity_id)
     .bind(action)
     .bind(username)
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(&created_at)
     .bind(old_text)
     .bind(new_text)
-    .execute(executor)
+    .bind(prev_hash)
+    .bind(row_hash)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -496,7 +641,11 @@ fn bind_value<'q>(
 ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
     match value {
         DynValue::Text(s) => query.bind(s),
-        DynValue::Real(n) => query.bind(n),
+        // Step 9.1: a Decimal is bound as its exact decimal text.
+        // A REAL column's affinity converts "1200.5" back to the
+        // float 1200.5 on storage; the exact value lives in the
+        // Decimal the caller computed with — never in a float sum.
+        DynValue::Dec(n) => query.bind(n.to_string()),
         DynValue::Int(n) => query.bind(n),
         DynValue::Bool(b) => query.bind(b),
         DynValue::Null => query.bind(Option::<String>::None),
@@ -622,7 +771,17 @@ where
 /// (`product` is the register's item-dimension value — a product, a part,
 /// ... — and `product_name` is its catalog name when the dimension has a
 /// `ref`.) Rows with a zero balance are omitted.
-pub async fn stock_report(pool: &SqlitePool, schema: &Schema) -> Result<Vec<JsonValue>, ApiError> {
+///
+/// Step 9.1: the summing happens in Rust with Decimal, not with SQL
+/// SUM — a float sum of 0.1 + 0.2 is 0.30000000000000004, a Decimal
+/// sum is 0.3. Step 9.2: `as_of` (an RFC3339 timestamp) limits the
+/// rows to movements dated at or before it — the balance as of that
+/// moment in history. None = the current balance.
+pub async fn stock_report(
+    pool: &SqlitePool,
+    schema: &Schema,
+    as_of: Option<&str>,
+) -> Result<Vec<JsonValue>, ApiError> {
     let reg = crate::metadata::stock_register(schema)
         .ok_or_else(|| ApiError::internal("no stock register in schema"))?;
     let (item_join, item_name) = match &reg.item_ref {
@@ -639,21 +798,78 @@ pub async fn stock_report(pool: &SqlitePool, schema: &Schema) -> Result<Vec<Json
         ),
         None => (String::new(), "NULL".to_string()),
     };
-    let sql = format!(
+    let mut sql = format!(
         "SELECT r.{item} AS product, {item_name} AS product_name, \
          r.{wh} AS warehouse, {wh_name} AS warehouse_name, \
-         SUM(r.{res}) AS balance \
-         FROM {table} r {item_join}{wh_join}\
-         GROUP BY r.{item}, r.{wh} \
-         HAVING SUM(r.{res}) != 0 \
-         ORDER BY {wh_name}, {item_name}",
+         r.{res} AS qty \
+         FROM {table} r {item_join}{wh_join}",
         item = reg.item_dim,
         wh = reg.warehouse_dim,
         res = reg.resource,
         table = reg.table(),
     );
-    let rows = sqlx::query(&sql).fetch_all(pool).await?;
-    Ok(rows.iter().map(row_to_json).collect())
+    if as_of.is_some() {
+        // datetime() parses every ISO8601 spelling (Z, +00:00, a
+        // plain date) into one canonical form, so the comparison is
+        // chronological, not lexicographic — stored dates mix forms.
+        sql.push_str(" WHERE datetime(r.date) <= datetime(?)");
+    }
+    let mut query = sqlx::query(&sql);
+    if let Some(as_of) = as_of {
+        query = query.bind(as_of);
+    }
+    let rows = query.fetch_all(pool).await?;
+    // Sum per (product, warehouse) in Decimal.
+    let mut totals: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    let mut names: BTreeMap<(String, String), (Option<String>, Option<String>)> =
+        BTreeMap::new();
+    for row in rows {
+        let j = row_to_json(&row);
+        let product = j
+            .get("product")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let warehouse = j
+            .get("warehouse")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let qty = j.get("qty").and_then(json_to_decimal).unwrap_or(Decimal::ZERO);
+        let key = (product, warehouse);
+        *totals.entry(key.clone()).or_default() += qty;
+        names.entry(key).or_insert_with(|| {
+            (
+                j.get("product_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                j.get("warehouse_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+            )
+        });
+    }
+    let mut out: Vec<(String, String, JsonValue)> = vec![];
+    for ((product, warehouse), balance) in totals {
+        if balance.is_zero() {
+            continue;
+        }
+        let (product_name, warehouse_name) = names
+            .get(&(product.clone(), warehouse.clone()))
+            .cloned()
+            .unwrap_or((None, None));
+        out.push((
+            warehouse_name.clone().unwrap_or_default(),
+            product_name.clone().unwrap_or_default(),
+            json!({
+                "product": product,
+                "product_name": product_name,
+                "warehouse": warehouse,
+                "warehouse_name": warehouse_name,
+                "balance": decimal_json(balance),
+            }),
+        ));
+    }
+    out.sort_by(|a, b| (a.0.clone(), a.1.clone()).cmp(&(b.0.clone(), b.1.clone())));
+    Ok(out.into_iter().map(|(_, _, v)| v).collect())
 }
 
 /// Insert one row into the accounting (general ledger) register
@@ -662,23 +878,40 @@ pub async fn stock_report(pool: &SqlitePool, schema: &Schema) -> Result<Vec<Json
 /// inside the same posting transaction. The register's shape (an
 /// `account` dimension, `debit`/`credit` resources, a `memo` column)
 /// is guaranteed by schema validation.
-pub async fn insert_ledger_row<'e, E>(
-    executor: E,
+///
+/// Step 9.3: the row is hash-chained (prev_hash / row_hash), like the
+/// audit log — a tampered ledger row is detectable.
+pub async fn insert_ledger_row(
+    tx: &mut Tx<'_>,
     register: &crate::metadata::RegisterDef,
     account: &str,
-    debit: f64,
-    credit: f64,
+    debit: Decimal,
+    credit: Decimal,
     memo: &str,
     document: (&str, &str),
     date: &str,
-) -> Result<(), ApiError>
-where
-    E: sqlx::Executor<'e, Database = Sqlite>,
-{
+) -> Result<(), ApiError> {
+    let table = format!("register_{}", register.name);
+    let prev_hash = last_chain_hash(&mut **tx, &table).await?;
+    // The hash uses the NORMALIZED decimal text ("1.0" -> "1"): the
+    // value is stored as a REAL and reads back scale-free, so the
+    // insert-time string and the verify-time string must agree.
+    let row_hash = chain_hash(
+        &prev_hash,
+        &[
+            document.1,
+            document.0,
+            date,
+            memo,
+            account,
+            &debit.normalize().to_string(),
+            &credit.normalize().to_string(),
+        ],
+    );
     sqlx::query(&format!(
         "INSERT INTO register_{} \
-         (id, document_id, document_type, date, memo, account, debit, credit) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, document_id, document_type, date, memo, account, debit, credit, prev_hash, row_hash) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         register.name
     ))
     .bind(uuid::Uuid::new_v4().to_string())
@@ -687,9 +920,11 @@ where
     .bind(date)
     .bind(memo)
     .bind(account)
-    .bind(debit)
-    .bind(credit)
-    .execute(executor)
+    .bind(debit.to_string())
+    .bind(credit.to_string())
+    .bind(prev_hash)
+    .bind(row_hash)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -698,18 +933,32 @@ where
 /// and balance (debit - credit), plus totals. Accounts with no
 /// entries appear with zeros. The balances always sum to zero —
 /// every `post_entry` writes equal debit and credit.
-pub async fn trial_balance(pool: &SqlitePool, schema: &Schema) -> Result<JsonValue, ApiError> {
+///
+/// Step 9.1: the sums are computed in Rust with Decimal (SQL SUM is
+/// float arithmetic). Step 9.2: `as_of` limits the rows to entries
+/// dated at or before the timestamp — the trial balance as of then.
+pub async fn trial_balance(
+    pool: &SqlitePool,
+    schema: &Schema,
+    as_of: Option<&str>,
+) -> Result<JsonValue, ApiError> {
     let reg = crate::metadata::accounting_register(schema)
         .ok_or_else(|| ApiError::internal("no accounting register in schema"))?;
-    let rows = sqlx::query(&format!(
-        "SELECT account, COALESCE(SUM(debit), 0) AS debit, \
-         COALESCE(SUM(credit), 0) AS credit \
-         FROM register_{} GROUP BY account",
+    let mut sql = format!(
+        "SELECT account, debit, credit FROM register_{}",
         reg.name
-    ))
-    .fetch_all(pool)
-    .await?;
-    let mut by_account: std::collections::HashMap<String, (f64, f64)> =
+    );
+    if as_of.is_some() {
+        // datetime() parses every ISO8601 spelling (Z, +00:00, a
+        // plain date) into one canonical form — see stock_report.
+        sql.push_str(" WHERE datetime(date) <= datetime(?)");
+    }
+    let mut query = sqlx::query(&sql);
+    if let Some(as_of) = as_of {
+        query = query.bind(as_of);
+    }
+    let rows = query.fetch_all(pool).await?;
+    let mut by_account: std::collections::HashMap<String, (Decimal, Decimal)> =
         std::collections::HashMap::new();
     for row in rows {
         let j = row_to_json(&row);
@@ -718,33 +967,38 @@ pub async fn trial_balance(pool: &SqlitePool, schema: &Schema) -> Result<JsonVal
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let debit = j.get("debit").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let credit = j.get("credit").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        by_account.insert(account, (debit, credit));
+        let debit = j.get("debit").and_then(json_to_decimal).unwrap_or(Decimal::ZERO);
+        let credit = j
+            .get("credit")
+            .and_then(json_to_decimal)
+            .unwrap_or(Decimal::ZERO);
+        let entry = by_account.entry(account).or_default();
+        entry.0 += debit;
+        entry.1 += credit;
     }
     let mut accounts = vec![];
-    let mut total_debit = 0.0;
-    let mut total_credit = 0.0;
+    let mut total_debit = Decimal::ZERO;
+    let mut total_credit = Decimal::ZERO;
     for account in &schema.chart_of_accounts {
         let (debit, credit) = by_account
             .get(&account.code)
             .copied()
-            .unwrap_or((0.0, 0.0));
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
         total_debit += debit;
         total_credit += credit;
         accounts.push(json!({
             "account": account.code,
             "name": account.name,
-            "debit": debit,
-            "credit": credit,
-            "balance": debit - credit,
+            "debit": decimal_json(debit),
+            "credit": decimal_json(credit),
+            "balance": decimal_json(debit - credit),
         }));
     }
     Ok(json!({
         "accounts": accounts,
-        "total_debit": total_debit,
-        "total_credit": total_credit,
-        "total_balance": total_debit - total_credit,
+        "total_debit": decimal_json(total_debit),
+        "total_credit": decimal_json(total_credit),
+        "total_balance": decimal_json(total_debit - total_credit),
     }))
 }
 
@@ -854,6 +1108,60 @@ where
     .fetch_all(executor)
     .await?;
     Ok(rows.iter().map(row_to_json).collect())
+}
+
+/// A declarative report (step 9.4): generate the SQL from the
+/// report definition and run it. Every identifier in the query comes
+/// from the schema (validated at startup: the source resolves, every
+/// group_by column and metric field exists, every agg is one of
+/// sum/avg/count/min/max) — no user input ever reaches the SQL, so
+/// there is nothing to inject through. The result is
+/// { report, columns: [group_by..., m_0...], rows: [...] }.
+pub async fn custom_report(
+    pool: &SqlitePool,
+    schema: &Schema,
+    report: &crate::metadata::ReportDef,
+) -> Result<JsonValue, ApiError> {
+    let (table, _fields) = crate::metadata::report_source_fields(schema, &report.source)
+        .ok_or_else(|| {
+            ApiError::internal(format!("report '{}': unknown source", report.name))
+        })?;
+    let mut select: Vec<String> = vec![];
+    for col in &report.group_by {
+        select.push(format!("\"{}\"", col));
+    }
+    let mut columns: Vec<JsonValue> = report.group_by.iter().map(|c| json!(c)).collect();
+    for (i, metric) in report.metrics.iter().enumerate() {
+        let alias = format!("m_{}", i);
+        let expr = if metric.field == "*" {
+            format!("{}(*) AS \"{}\"", metric.agg.sql_fn(), alias)
+        } else {
+            format!(
+                "{}(\"{}\") AS \"{}\"",
+                metric.agg.sql_fn(),
+                metric.field,
+                alias
+            )
+        };
+        select.push(expr);
+        columns.push(json!(alias));
+    }
+    let mut sql = format!("SELECT {} FROM \"{}\"", select.join(", "), table);
+    if !report.group_by.is_empty() {
+        let groups = report
+            .group_by
+            .iter()
+            .map(|c| format!("\"{}\"", c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(" GROUP BY {} ORDER BY {}", groups, groups));
+    }
+    let rows = sqlx::query(&sql).fetch_all(pool).await?;
+    Ok(json!({
+        "report": report.name,
+        "columns": columns,
+        "rows": rows.iter().map(row_to_json).collect::<Vec<_>>(),
+    }))
 }
 
 pub type Tx<'c> = Transaction<'c, Sqlite>;

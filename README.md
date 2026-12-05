@@ -2,7 +2,7 @@
 
 # meta-erp
 
-### A ~6.5 MB, zero-dependency, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
+### A ~8.4 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -47,7 +47,7 @@ cargo run -- --seed
 |  | 1C:Enterprise | Odoo | Heavy ERPs | **meta-erp** |
 |---|---|---|---|---|
 | Setup | Server + DB + licenses | Server + PostgreSQL + Docker | Weeks of consultants | **One binary, `./meta-erp --seed`** |
-| Size | Hundreds of MB | Hundreds of MB | GBs | **~6.5 MB** |
+| Size | Hundreds of MB | Hundreds of MB | GBs | **~8.4 MB** |
 | License | Proprietary, expensive | Open Core (paid modules) | Proprietary | **MIT** |
 | Business logic | Built-in language | Python modules | Custom code | **YAML metadata + Rhai scripts** |
 | Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file** |
@@ -160,6 +160,73 @@ registers:
 - Read the current value: `GET
   /api/registers/price_history/latest?product=<id>` — or ask the AI,
   which has a `get_latest_record` MCP tool for the same thing.
+
+## God-tier core (v0.4.0)
+
+**Exact decimals & FIFO costing** — all money and quantity math in
+the engine is `rust_decimal`. Values cross from Rhai and JSON through
+their shortest string form, so 0.1 stays 0.1 and 0.1 × 3 is 0.3; the
+ledger rounds money to 2 places. Scripts compute totals with `dec()`:
+
+```rhai
+let total = dec(0);
+total = total + dec(item.quantity) * dec(item.price);
+```
+
+A register with `costing: fifo` opens one priced batch per receipt
+line and consumes the oldest batches first on every sale, recording
+revenue, COGS and profit per document (`GET /api/reports/cogs`, and
+`cogs`/`profit` in the post summary). Unposting a sale puts the goods
+back into the exact batches they came from; unposting a receipt whose
+batches were already sold is refused, like the negative-stock guard.
+
+**Time travel** — `GET /api/reports/stock?as_of=2026-01-15` and `GET
+/api/reports/trial-balance?as_of=...` show the state at that moment
+(the register rows carry the document's date). `POST
+/api/system/repost-from?date=<ISO8601>` unposts every posted document
+from that date on (newest first, so FIFO guards pass) and posts them
+again (oldest first) — a changed posting script or a corrected past
+document flows through to everything after it. A failure stops the
+run and reports exactly which document failed and how far it got.
+
+**Hash-chained ledger** — `_audit_log` rows and general-ledger rows
+carry `prev_hash` (the previous row's hash, `GENESIS` for the first)
+and `row_hash` (SHA-256 over prev_hash + the row's fields, computed
+inside the same transaction as the write). `GET
+/api/system/verify-integrity` recomputes both chains and returns
+`{ok, checked, legacy, broken}` — a tampered row is named by table,
+id and what mismatched. Rows written before v0.4.0 have no hashes
+and count as `legacy`. A chain detects tampering; it does not prevent
+a rewrite of the whole chain — that limit is stated, not hidden.
+
+**Declarative reports (1C SKD analog)** — in `schema.yaml`:
+
+```yaml
+reports:
+  - name: sales_by_product
+    label: Sales by Product
+    source: sales_invoice.lines
+    group_by: [product]
+    metrics:
+      - { field: quantity, agg: sum }
+      - { field: price, agg: avg }
+```
+
+The source is a catalog, document, register or a document's `.lines`;
+every identifier is validated at startup, so the generated SQL can
+never carry user input. `GET /api/reports/custom/{name}` returns
+`{report, columns, rows}`; the UI shows the same table from the menu.
+
+**WASM plugins** — drop a `.wasm` file into `plugins/` next to
+`schema.yaml` and it runs on every posting, after the Rhai script and
+before any row is written, in a wasmi sandbox: no imports (no host,
+network or filesystem), 10M fuel per call. The plugin exports
+`memory`, `alloc(size)` and `run(ptr, len)`; the input is
+`{"document", "movements", "total"}` and the output is
+`{"ok": true}` (optionally with a `"note"`) or
+`{"ok": false, "error": "..."}`. A rejecting plugin fails the posting
+and the transaction rolls back. Two example plugins written in Rust
+live in `plugins-src/` (compiled files in `examples/wasm-plugin/`).
 
 ## Production hardening (v0.3.0)
 
@@ -279,6 +346,30 @@ increments `attempts`, records `last_error` and retries with backoff
 - **SQLite production tuning** — WAL + `synchronous = NORMAL` +
   `busy_timeout = 5000` + `foreign_keys = ON`; new schema fields
   migrate onto existing databases automatically.
+- **Exact decimal arithmetic & FIFO costing** — every money and
+  quantity calculation in the engine uses `rust_decimal`, never f64
+  (0.1 × 3 is 0.3, never 0.30000000000000004); scripts get a `dec()`
+  type for exact totals. A register with `costing: fifo` tracks every
+  receipt as a priced batch and computes COGS + profit on every sale
+  (`GET /api/reports/cogs`); unposting restores the exact batches.
+- **Time travel & chronological re-posting** — `?as_of=<ISO8601>` on
+  the stock report and the trial balance shows the state at any moment
+  in history; `POST /api/system/repost-from?date=...` recomputes every
+  posted document from that date on (unpost newest-first, post
+  oldest-first), so a changed rule flows through.
+- **Hash-chained ledger** — every `_audit_log` and general-ledger row
+  carries `prev_hash` + `row_hash` (SHA-256); `GET
+  /api/system/verify-integrity` recomputes the whole chain and names
+  any tampered row.
+- **Declarative reports** — declare `reports:` in `schema.yaml`
+  (source, group_by, metrics: sum/avg/count/min/max); the engine
+  generates safe parameterized SQL — no user SQL anywhere — and serves
+  `GET /api/reports/custom/{name}` plus a UI table.
+- **WASM plugins** — pure-Rust wasmi runtime: drop a `.wasm` file
+  into `plugins/` and it runs sandboxed (no imports, fuel-limited) on
+  every posting, after Rhai and before any write; `{"ok": false}`
+  rejects the posting. See `examples/wasm-plugin/` (two plugins
+  written in Rust).
 - **Real-world templates** — `examples/retail-shop` (with customer
   returns), `examples/service-center` (spare parts; its register's item
   dimension is `part`, proving the engine is generic),
@@ -286,7 +377,7 @@ increments `attempts`, records `last_error` and retries with backoff
   cashier/cashier) and `examples/webhook-shop` (sales and receipts
   posted to two webhook URLs).
 - **Demo data** — `--seed` fills an empty database with a small shop.
-- **Tiny** — ~6.5 MB release binary, zero external dependencies.
+- **Tiny** — ~8.4 MB single release binary, no system dependencies.
 
 ## AI & MCP Integration
 
@@ -366,8 +457,12 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 | `GET /api/audit/{entity}/{id}` | The audit trail of one row (newest first: action, user, time, JSON diff) |
 | `POST /api/documents/{doc}/{id}/post` | Post: run the Rhai script, write movements, mark posted |
 | `POST /api/documents/{doc}/{id}/unpost` | Unpost: delete the document's movements, mark draft |
-| `GET /api/reports/stock` | Current balances (`SUM(quantity)` by item × warehouse) |
-| `GET /api/reports/trial-balance` | Per-account debit, credit and balance (balances sum to zero) |
+| `GET /api/reports/stock` | Current balances (`SUM(quantity)` by item × warehouse); `?as_of=<ISO8601>` for a moment in history |
+| `GET /api/reports/trial-balance` | Per-account debit, credit and balance (balances sum to zero); `?as_of=<ISO8601>` |
+| `GET /api/reports/cogs` | FIFO costing: every sale's revenue, COGS and profit, plus totals |
+| `GET /api/reports/custom/{name}` | A declarative report from schema.yaml (`{report, columns, rows}`) |
+| `POST /api/system/repost-from?date=<ISO8601>` | Recompute every posted document from that date on (unpost → post, chronological) |
+| `GET /api/system/verify-integrity` | Recompute the hash chains: `{ok, checked, legacy, broken}` |
 | `GET /api/outbox` | The outbox rows, newest first |
 | `POST /api/outbox/deliver` | Run one webhook delivery pass now (`{delivered, failed, pending}`) |
 | `GET /api/registers/{name}/latest?{dimension}={value}` | Newest record of an information register for the filter |
@@ -384,8 +479,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (135 checks) — must pass
-cargo build --release        # ~6.5 MB binary
+./smoke-test.sh              # full end-to-end suite (170 checks) — must pass
+cargo build --release        # ~8.4 MB binary
 ```
 
 The rules for adding a new business module (Cash, Payroll, CRM) live in

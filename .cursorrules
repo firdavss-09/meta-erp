@@ -13,7 +13,8 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
   Iterate `doc.items`, read `stock["item-id|warehouse-id"]`, return movements
   `#{ product, warehouse, quantity }` (`product` = item-dimension value).
   Throw `"Omborda tovar yetarli emas: ..."` on insufficient stock.
-  Totals start as a float (`let total = 0.0;`). Extra functions:
+  Totals start as an exact Decimal (`let total = dec(0);` and
+  `dec(item.quantity) * dec(item.price)` — never f64). Extra functions:
   `get_latest` / `write_info` (information registers),
   `post_entry("2910", "1010", amount, "memo")` (double entry — guard with
   `if total > 0`), `emit_event("sales_invoice.posted", #{...})` (outbox).
@@ -25,10 +26,22 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
 - **SQL values are always bound parameters**, never interpolated.
 - **Lines tables use `parent_id`** (FK to the document), never `document_id`.
 - **In `--mcp` mode stdout is pure JSON-RPC** — log only to stderr.
-- **After every change run `./smoke-test.sh`** — it must pass (135 checks).
+- **After every change run `./smoke-test.sh`** — it must pass (170 checks).
 - **Writes are audited** — every create/update/delete (API, UI, MCP) writes
   `_audit_log` in the same transaction. PUT needs the `_version` just read
   (stale = 409); posted documents cannot be edited or deleted.
+- **Decimals are exact** — money/quantity math is `rust_decimal`, never
+  f64. A Decimal leaving the engine goes through `db::decimal_json`
+  (serde would emit a string). Hash a Decimal only via `.normalize()`.
+- **FIFO functions that read-then-write take `&mut Tx`** (`consume_fifo`,
+  `batches_consumed`) — a generic executor does not work for them.
+- **Hash chains are tamper-evidence, not signatures** — a full-chain
+  rewrite still verifies; say so, never claim otherwise.
+- **Custom reports never carry user SQL** — SQL is built only from
+  schema-validated identifiers.
+- **WASM plugins are sandboxed** — empty linker, no imports, 10M fuel;
+  a rejecting plugin fails the posting (400) and the transaction rolls
+  back. The main repo's `plugins/` stays empty in git.
 - **PRAGMAs live in `create_pool`**: `journal_mode = WAL` (persistent, once)
   and `busy_timeout = 5000` + `foreign_keys = ON` + `synchronous = NORMAL`
   in the `after_connect` hook (per-connection — do not move them out).

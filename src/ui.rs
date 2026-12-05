@@ -93,6 +93,19 @@ pub async fn menu(
             );
         }
     }
+    // Step 9.4: declarative reports — one menu link each.
+    for report in &schema.reports {
+        let label = if report.label.is_empty() {
+            &report.name
+        } else {
+            &report.label
+        };
+        reports.push_str(&format!(
+            "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/reports/custom/{}\" hx-target=\"#content\">{}</a>",
+            esc(&report.name),
+            esc(label)
+        ));
+    }
     if auth.can(schema, "jobs", "read") {
         reports.push_str(
             "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/jobs\" hx-target=\"#content\">Scheduled jobs</a>",
@@ -508,7 +521,7 @@ async fn create_form_in_tx(
         let created = db::get_row(&mut **tx, entity, &id)
             .await?
             .ok_or_else(|| ApiError::internal("created row vanished"))?;
-        db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created))
+        db::audit_log(tx, &entity.name, &id, "create", username, None, Some(&created))
             .await?;
         return Ok(id);
     }
@@ -539,7 +552,7 @@ async fn create_form_in_tx(
     let created = crate::api::read_full_row(tx, entity, &id)
         .await?
         .ok_or_else(|| ApiError::internal("created row vanished"))?;
-    db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created)).await?;
+    db::audit_log(tx, &entity.name, &id, "create", username, None, Some(&created)).await?;
     Ok(id)
 }
 
@@ -683,7 +696,7 @@ async fn add_line_form_inner(
             .await?
             .ok_or_else(|| ApiError::internal("document vanished"))?;
         db::audit_log(
-            &mut *tx,
+            &mut tx,
             &entity.name,
             id,
             "update",
@@ -716,6 +729,7 @@ pub async fn post_document_form(
         &state.pool,
         &state.schema,
         &state.scripts_dir,
+        &state.plugins,
         &entity_name,
         &id,
     )
@@ -800,7 +814,7 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
     s.push_str("</div>");
 
     // Stock balance cards.
-    let balances = db::stock_report(&state.pool, &state.schema).await?;
+    let balances = db::stock_report(&state.pool, &state.schema, None).await?;
     s.push_str("<h3 class=\"font-semibold mb-2\">Stock balances</h3>");
     if balances.is_empty() {
         s.push_str("<p class=\"text-sm text-slate-500\">No stock movements yet — post a goods receipt to see balances here.</p>");
@@ -829,8 +843,12 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
 }
 
 /// GET /ui/reports/stock — stock balances as an HTML table.
-pub async fn stock_report_fragment(State(state): State<ApiState>) -> Html<String> {
-    match crate::api::stock_report(State(state.clone())).await {
+/// Step 9.2: `?as_of=<ISO8601>` shows the balances as of then.
+pub async fn stock_report_fragment(
+    State(state): State<ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    match crate::api::stock_report(State(state.clone()), Query(params)).await {
         Ok(Json(JsonValue::Array(rows))) => {
             let mut s = String::from(
                 "<h2 class=\"text-lg font-semibold mb-3\">Stock balances</h2>\
@@ -869,8 +887,12 @@ pub async fn stock_report_fragment(State(state): State<ApiState>) -> Html<String
 
 /// GET /ui/reports/trial-balance — the trial balance as an HTML table
 /// (step 8.2): account, debit, credit, balance, plus totals.
-pub async fn trial_balance_fragment(State(state): State<ApiState>) -> Html<String> {
-    match crate::api::trial_balance(State(state.clone())).await {
+/// Step 9.2: `?as_of=<ISO8601>` shows the trial balance as of then.
+pub async fn trial_balance_fragment(
+    State(state): State<ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    match crate::api::trial_balance(State(state.clone()), Query(params)).await {
         Ok(Json(report)) => {
             let accounts = report
                 .get("accounts")
@@ -911,6 +933,71 @@ pub async fn trial_balance_fragment(State(state): State<ApiState>) -> Html<Strin
                 esc(&total_credit.to_string()),
                 esc(&total_balance.to_string())
             ));
+            s.push_str("</tbody></table></div>");
+            Html(s)
+        }
+        Err(e) => err_html(&e.message),
+    }
+}
+
+/// GET /ui/reports/custom/{name} — a declarative report (step 9.4)
+/// as an HTML table: the group_by columns first, then the metrics.
+pub async fn custom_report_fragment(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Html<String> {
+    match crate::api::custom_report(State(state.clone()), Path(name.clone())).await {
+        Ok(Json(report)) => {
+            let title = crate::metadata::find_report(&state.schema, &name)
+                .map(|r| {
+                    if r.label.is_empty() {
+                        r.name.clone()
+                    } else {
+                        r.label.clone()
+                    }
+                })
+                .unwrap_or(name);
+            let columns = report
+                .get("columns")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let rows = report
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut s = format!(
+                "<h2 class=\"text-lg font-semibold mb-3\">{}</h2>\
+                 <div class=\"overflow-x-auto bg-white rounded shadow\"><table class=\"min-w-full text-sm\">\
+                 <thead><tr class=\"bg-slate-50 text-left\">",
+                esc(&title)
+            );
+            for col in &columns {
+                s.push_str(&format!(
+                    "<th class=\"px-3 py-2\">{}</th>",
+                    esc(col.as_str().unwrap_or("?"))
+                ));
+            }
+            s.push_str("</tr></thead><tbody>");
+            if rows.is_empty() {
+                s.push_str(&format!(
+                    "<tr><td colspan=\"{}\" class=\"px-3 py-4 text-center text-slate-400\">No rows yet</td></tr>",
+                    columns.len().max(1)
+                ));
+            }
+            for row in &rows {
+                s.push_str("<tr class=\"border-t\">");
+                for col in &columns {
+                    let key = col.as_str().unwrap_or("");
+                    let value = row.get(key).cloned().unwrap_or(JsonValue::Null);
+                    s.push_str(&format!(
+                        "<td class=\"px-3 py-2\">{}</td>",
+                        esc(&value.to_string())
+                    ));
+                }
+                s.push_str("</tr>");
+            }
             s.push_str("</tbody></table></div>");
             Html(s)
         }

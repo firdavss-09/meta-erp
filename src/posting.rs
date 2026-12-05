@@ -1,20 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::FromPrimitive;
 use serde_json::{json, Value as JsonValue};
 use sqlx::SqlitePool;
 
-use crate::db;
+use crate::db::{self, decimal_json, json_to_decimal};
 use crate::error::ApiError;
+use crate::fifo;
 use crate::metadata::{EntityDef, EntityKind, RegisterType, Schema, StockRegister};
+use crate::values::dec_from_f64;
 
 /// One register movement returned by a Rhai posting script.
-#[derive(Debug, Deserialize, Clone)]
+/// Step 9.1: quantities are Decimal — exact, never float.
+#[derive(Debug, Clone)]
 struct Movement {
     product: String,
     warehouse: String,
-    quantity: f64,
+    quantity: Decimal,
 }
 
 /// Post a document: run its Rhai script, write register movements and
@@ -25,6 +30,7 @@ pub async fn post_document(
     pool: &SqlitePool,
     schema: &Schema,
     scripts_dir: &std::path::Path,
+    plugins: &crate::plugins::PluginSet,
     doc_name: &str,
     id: &str,
 ) -> Result<JsonValue, ApiError> {
@@ -33,7 +39,7 @@ pub async fn post_document(
         .ok_or_else(|| ApiError::not_found(format!("document '{}' not found", doc_name)))?;
 
     let mut tx = pool.begin().await?;
-    let result = post_inner(&mut tx, schema, scripts_dir, &entity, id).await;
+    let result = post_inner(&mut tx, schema, scripts_dir, plugins, &entity, id).await;
     match result {
         Ok(summary) => {
             tx.commit().await?;
@@ -52,6 +58,7 @@ async fn post_inner(
     tx: &mut db::Tx<'_>,
     schema: &Schema,
     scripts_dir: &std::path::Path,
+    plugins: &crate::plugins::PluginSet,
     entity: &EntityDef,
     id: &str,
 ) -> Result<JsonValue, ApiError> {
@@ -100,8 +107,9 @@ async fn post_inner(
     let info_data = Arc::new(info_data);
 
     // 4. Prepare script inputs. `stock` holds balances only for the
-    //    (item, warehouse) pairs used by this document (0.0 default),
+    //    (item, warehouse) pairs used by this document (0 default),
     //    so the script can read stock[key] without nil checks.
+    //    Step 9.1: balances are Decimals, serialized as JSON numbers.
     let mut stock_obj = serde_json::Map::new();
     for line in &lines {
         let product = line
@@ -116,15 +124,15 @@ async fn post_inner(
         let balance = balances
             .get(&(product.to_string(), warehouse.to_string()))
             .copied()
-            .unwrap_or(0.0);
-        stock_obj.insert(key, json!(balance));
+            .unwrap_or(Decimal::ZERO);
+        stock_obj.insert(key, decimal_json(balance));
     }
     let mut doc_obj = header.clone();
     if let JsonValue::Object(map) = &mut doc_obj {
         // Tabular section, exposed under both names: `doc.lines` (schema
         // name) and `doc.items` (the name posting scripts use, step 4.2).
         map.insert("lines".to_string(), JsonValue::Array(lines.clone()));
-        map.insert("items".to_string(), JsonValue::Array(lines));
+        map.insert("items".to_string(), JsonValue::Array(lines.clone()));
     }
 
     // 5. Run the Rhai script. It returns movements:
@@ -165,6 +173,12 @@ async fn post_inner(
         let pending_events: Arc<Mutex<Vec<(String, rhai::Map)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let mut engine = rhai::Engine::new();
+        // Step 9.1: exact decimal arithmetic inside scripts.
+        // `dec(0.1) * dec(3)` is exactly 0.3 — Rhai's native f64
+        // would give 0.30000000000000004. Scripts use dec() for money
+        // totals; plain numbers still work (they cross into Rust
+        // through dec_from_f64, which is exact for short decimals).
+        register_decimal(&mut engine);
         {
             register_get_latest(&mut engine, info_data.clone());
         }
@@ -215,11 +229,43 @@ async fn post_inner(
         let result: rhai::Array = engine
             .eval_with_scope(&mut scope, &script)
             .map_err(|e| ApiError::bad_request(format!("Rhai script error: {}", e)))?;
+        // Movements are extracted by hand (not via serde): a quantity
+        // may be a plain Rhai number or a Decimal from dec() — both
+        // become the same exact Decimal in Rust.
         let movements: Vec<Movement> = result
             .iter()
-            .map(|item| {
-                rhai::serde::from_dynamic::<Movement>(item).map_err(|e| {
-                    ApiError::bad_request(format!("bad movement from script: {}", e))
+            .map(|item| -> Result<Movement, ApiError> {
+                let map = item.clone().try_cast::<rhai::Map>().ok_or_else(|| {
+                    ApiError::bad_request("bad movement from script: not a map".to_string())
+                })?;
+                let product = map
+                    .get("product")
+                    .and_then(|v| v.clone().try_cast::<String>())
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "bad movement from script: missing product".to_string(),
+                        )
+                    })?;
+                let warehouse = map
+                    .get("warehouse")
+                    .and_then(|v| v.clone().try_cast::<String>())
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "bad movement from script: missing warehouse".to_string(),
+                        )
+                    })?;
+                let quantity = map
+                    .get("quantity")
+                    .and_then(dynamic_to_decimal)
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "bad movement from script: missing quantity".to_string(),
+                        )
+                    })?;
+                Ok(Movement {
+                    product,
+                    warehouse,
+                    quantity,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -233,13 +279,12 @@ async fn post_inner(
             for (name, record) in guard.iter() {
                 let mut obj = serde_json::Map::new();
                 for (key, value) in record.iter() {
-                    let json_value =
-                        rhai::serde::from_dynamic::<JsonValue>(value).map_err(|e| {
-                            ApiError::bad_request(format!(
-                                "write_info: value for '{}' cannot be stored: {}",
-                                key, e
-                            ))
-                        })?;
+                    let json_value = dynamic_to_json(value).map_err(|e| {
+                        ApiError::bad_request(format!(
+                            "write_info: value for '{}' cannot be stored: {}",
+                            key, e
+                        ))
+                    })?;
                     obj.insert(key.to_string(), json_value);
                 }
                 out.push((name.clone(), obj));
@@ -247,21 +292,21 @@ async fn post_inner(
             out
         };
         // Same for the queued post_entry calls: the amount (a Rhai
-        // Dynamic — an integer total stays an integer) becomes JSON,
-        // so it can be read as f64 after the block.
+        // Dynamic — an integer total stays an integer, a dec() total
+        // is a Decimal) becomes JSON, so it can be read as Decimal
+        // after the block.
         let pending_entries_json: Vec<(String, String, JsonValue, String)> = {
             let guard = pending_entries
                 .lock()
                 .map_err(|_| ApiError::internal("post_entry queue is poisoned"))?;
             let mut out = Vec::with_capacity(guard.len());
             for (debit, credit, amount, memo) in guard.iter() {
-                let amount_json = rhai::serde::from_dynamic::<JsonValue>(amount)
-                    .map_err(|e| {
-                        ApiError::bad_request(format!(
-                            "post_entry: amount cannot be stored: {}",
-                            e
-                        ))
-                    })?;
+                let amount_json = dynamic_to_json(amount).map_err(|e| {
+                    ApiError::bad_request(format!(
+                        "post_entry: amount cannot be stored: {}",
+                        e
+                    ))
+                })?;
                 out.push((
                     debit.clone(),
                     credit.clone(),
@@ -281,13 +326,12 @@ async fn post_inner(
             for (topic, payload) in guard.iter() {
                 let mut obj = serde_json::Map::new();
                 for (key, value) in payload.iter() {
-                    let json_value =
-                        rhai::serde::from_dynamic::<JsonValue>(value).map_err(|e| {
-                            ApiError::bad_request(format!(
-                                "emit_event: value for '{}' cannot be stored: {}",
-                                key, e
-                            ))
-                        })?;
+                    let json_value = dynamic_to_json(value).map_err(|e| {
+                        ApiError::bad_request(format!(
+                            "emit_event: value for '{}' cannot be stored: {}",
+                            key, e
+                        ))
+                    })?;
                     obj.insert(key.to_string(), json_value);
                 }
                 out.push((topic.clone(), JsonValue::Object(obj)));
@@ -296,21 +340,20 @@ async fn post_inner(
         };
         (movements, pending_info_json, pending_entries_json, pending_events_json)
     };
-    for m in &movements {
-        if !m.quantity.is_finite() {
-            return Err(ApiError::bad_request("movement quantity must be finite"));
-        }
-    }
+    // (No finiteness check here: a Decimal is always finite — NaN and
+    // infinity cannot exist in the decimal world, unlike f64.)
 
     // 6. Safety net in Rust (the script already checks): a negative
-    //    movement must never drive stock below zero.
+    //    movement must never drive stock below zero. Step 9.1: the
+    //    comparison is exact Decimal arithmetic — no epsilon is needed
+    //    (the old -1e-9 fudge existed only because floats lie).
     for m in &movements {
-        if m.quantity < 0.0 {
+        if m.quantity < Decimal::ZERO {
             let have = balances
                 .get(&(m.product.clone(), m.warehouse.clone()))
                 .copied()
-                .unwrap_or(0.0);
-            if have + m.quantity < -1e-9 {
+                .unwrap_or(Decimal::ZERO);
+            if have + m.quantity < Decimal::ZERO {
                 return Err(ApiError::bad_request(format!(
                     "Omborda tovar yetarli emas: {} (mavjud: {}, kerak: {})",
                     m.product,
@@ -320,6 +363,38 @@ async fn post_inner(
             }
         }
     }
+
+    // 6b. WASM plugins (step 9.5): after the Rhai script and the
+    //    stock check, before anything is written. A rejecting plugin
+    //    fails the posting (400) and the transaction rolls back.
+    //    The input is the document + the movements + the exact
+    //    Decimal total of the lines.
+    let plugin_notes = if plugins.is_empty() {
+        vec![]
+    } else {
+        let mut total = Decimal::ZERO;
+        for line in &lines {
+            let qty = line
+                .get("quantity")
+                .and_then(json_to_decimal)
+                .unwrap_or(Decimal::ZERO);
+            let price = line
+                .get("price")
+                .and_then(json_to_decimal)
+                .unwrap_or(Decimal::ZERO);
+            total += qty * price;
+        }
+        let plugin_input = json!({
+            "document": doc_obj,
+            "movements": movements.iter().map(|m| json!({
+                "product": m.product,
+                "warehouse": m.warehouse,
+                "quantity": decimal_json(m.quantity),
+            })).collect::<Vec<_>>(),
+            "total": decimal_json(total),
+        });
+        plugins.run_all(&plugin_input)?
+    };
 
     // 7. Write the movements into the stock register (inside the transaction).
     //    document_type + document_id identify the source document, so an
@@ -341,9 +416,76 @@ async fn post_inner(
             .bind(&date)
             .bind(&m.product)
             .bind(&m.warehouse)
-            .bind(m.quantity)
+            .bind(m.quantity.to_string())
             .execute(&mut **tx)
             .await?;
+    }
+
+    // 7e. FIFO costing (step 9.1): when the stock register has
+    // `costing: fifo`, every positive movement opens a priced batch
+    // (the receipt line's price) and every negative movement
+    // consumes the oldest batches first, computing COGS and profit.
+    // Same transaction as everything else.
+    let mut total_cogs = Decimal::ZERO;
+    let mut total_profit = Decimal::ZERO;
+    if let Some(fifo_reg) = crate::metadata::fifo_register(schema) {
+        if fifo_reg.name == register.name {
+            let mut used_lines: HashSet<usize> = HashSet::new();
+            for m in &movements {
+                if m.quantity > Decimal::ZERO {
+                    let unit_cost = match_line_price(
+                        &lines,
+                        &register.item_dim,
+                        &m.product,
+                        &m.quantity,
+                        &mut used_lines,
+                    );
+                    fifo::create_batch(
+                        &mut **tx,
+                        &fifo_reg.name,
+                        &m.product,
+                        &m.warehouse,
+                        m.quantity,
+                        unit_cost,
+                        (&entity.name, id),
+                        &date,
+                    )
+                    .await?;
+                } else if m.quantity < Decimal::ZERO {
+                    let qty = -m.quantity;
+                    let cogs = fifo::consume_fifo(
+                        tx,
+                        &fifo_reg.name,
+                        &m.product,
+                        &m.warehouse,
+                        qty,
+                        (&entity.name, id),
+                    )
+                    .await?;
+                    let unit_price = match_line_price(
+                        &lines,
+                        &register.item_dim,
+                        &m.product,
+                        &qty,
+                        &mut used_lines,
+                    );
+                    let revenue = qty * unit_price;
+                    fifo::record_cogs(
+                        &mut **tx,
+                        (&entity.name, id),
+                        &m.product,
+                        &m.warehouse,
+                        qty,
+                        revenue,
+                        cogs,
+                        &date,
+                    )
+                    .await?;
+                    total_cogs += cogs;
+                    total_profit += revenue - cogs;
+                }
+            }
+        }
     }
 
     // 7b. Information-register rows queued by write_info() (step 7.2).
@@ -410,23 +552,36 @@ async fn post_inner(
                     credit_account
                 )));
             };
-            let Some(amount) = amount_json.as_f64() else {
+            // Step 9.1: the amount is a Decimal. Money is rounded to
+            // 2 places here — the standard accounting rule — so a
+            // script total of 0.30000000000000004 (f64 arithmetic)
+            // lands as exactly 0.30, and a dec() total is already exact.
+            let Some(amount) = amount_json
+                .as_number()
+                .and_then(|n| Decimal::from_str(&n.to_string()).ok())
+                .or_else(|| {
+                    amount_json
+                        .as_str()
+                        .and_then(|s| Decimal::from_str(s).ok())
+                })
+            else {
                 return Err(ApiError::bad_request(
                     "post_entry: amount must be a number",
                 ));
             };
-            if !amount.is_finite() || amount <= 0.0 {
+            let amount = amount.round_dp(2);
+            if amount <= Decimal::ZERO {
                 return Err(ApiError::bad_request(format!(
                     "post_entry: amount must be a positive number, got {}",
                     amount
                 )));
             }
             for (account, debit, credit) in [
-                (debit_account.as_str(), amount, 0.0),
-                (credit_account.as_str(), 0.0, amount),
+                (debit_account.as_str(), amount, Decimal::ZERO),
+                (credit_account.as_str(), Decimal::ZERO, amount),
             ] {
                 db::insert_ledger_row(
-                    &mut **tx,
+                    tx,
                     ledger,
                     account,
                     debit,
@@ -478,6 +633,13 @@ async fn post_inner(
         "info_records": info_count,
         "entries": entries_count,
         "events": events_count,
+        // Step 9.1: FIFO costing of this posting (0 when the schema
+        // has no FIFO register or the document sold nothing).
+        "cogs": decimal_json(total_cogs),
+        "profit": decimal_json(total_profit),
+        // Step 9.5: the plugins that ran, and their notes.
+        "plugins": plugins.count(),
+        "plugin_notes": plugin_notes,
     }))
 }
 
@@ -560,18 +722,30 @@ async fn unpost_inner(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let qty = json.get("qty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let qty = json
+            .get("qty")
+            .and_then(json_to_decimal)
+            .unwrap_or(Decimal::ZERO);
         let have = balances
             .get(&(product.clone(), warehouse.clone()))
             .copied()
-            .unwrap_or(0.0);
-        if have - qty < -1e-9 {
+            .unwrap_or(Decimal::ZERO);
+        if have - qty < Decimal::ZERO {
             return Err(ApiError::bad_request(format!(
                 "Unposting would drive stock negative: {} (would be {})",
                 product,
                 have - qty
             )));
         }
+    }
+
+    // Step 9.1 — FIFO guard: a receipt whose batches were already
+    // consumed by a later sale cannot be unposted — the sale's COGS
+    // would point at batches that no longer exist.
+    if fifo::batches_consumed(tx, (&entity.name, id)).await? {
+        return Err(ApiError::bad_request(
+            "cannot unpost: this document's batches were already consumed by a later sale",
+        ));
     }
 
     // Delete exactly this document's movements.
@@ -612,6 +786,12 @@ async fn unpost_inner(
         }
     }
 
+    // Step 9.1 — undo the FIFO traces: put consumed quantities back
+    // into their batches (a sale), delete the batches this document
+    // created (a receipt) and its COGS rows.
+    let (restored_batches, removed_batches, removed_cogs) =
+        fifo::undo_fifo(tx, (&entity.name, id)).await?;
+
     // Mark the document a draft again (guarded: only if still posted).
     let affected = sqlx::query(&format!(
         "UPDATE {} SET posted = 0 WHERE id = ? AND posted = 1",
@@ -634,6 +814,9 @@ async fn unpost_inner(
         "removed_movements": removed,
         "removed_info": removed_info,
         "removed_ledger": removed_ledger,
+        "restored_batches": restored_batches,
+        "removed_batches": removed_batches,
+        "removed_cogs": removed_cogs,
     }))
 }
 
@@ -668,19 +851,19 @@ async fn load_lines(
 }
 
 /// Current stock balances: (item, warehouse) -> SUM(resource).
+/// Step 9.1: the sum is computed in Rust with Decimal — the SQL
+/// SUM would be float arithmetic (0.1 + 0.2 = 0.30000000000000004).
 async fn load_balances(
     tx: &mut db::Tx<'_>,
     reg: &StockRegister,
-) -> Result<HashMap<(String, String), f64>, ApiError> {
+) -> Result<HashMap<(String, String), Decimal>, ApiError> {
     let rows = sqlx::query(&format!(
-        "SELECT {}, {}, COALESCE(SUM({}), 0) AS balance \
-         FROM {} GROUP BY {}, {}",
-        reg.item_dim, reg.warehouse_dim, reg.resource, reg.table(), reg.item_dim,
-        reg.warehouse_dim
+        "SELECT {}, {}, {} FROM {}",
+        reg.item_dim, reg.warehouse_dim, reg.resource, reg.table()
     ))
     .fetch_all(&mut **tx)
     .await?;
-    let mut map = HashMap::new();
+    let mut map: HashMap<(String, String), Decimal> = HashMap::new();
     for row in rows {
         let json = db::row_to_json(&row);
         let product = json
@@ -693,8 +876,11 @@ async fn load_balances(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let balance = json.get("balance").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        map.insert((product, warehouse), balance);
+        let qty = json
+            .get(&reg.resource)
+            .and_then(json_to_decimal)
+            .unwrap_or(Decimal::ZERO);
+        *map.entry((product, warehouse)).or_default() += qty;
     }
     Ok(map)
 }
@@ -741,7 +927,7 @@ pub(crate) fn row_matches_filter(row: &JsonValue, filter: &rhai::Map) -> bool {
 /// numerically (an integer filter matches a REAL column); everything
 /// else compares exactly.
 fn dynamic_matches(have: &JsonValue, want: &rhai::Dynamic) -> bool {
-    let Ok(want_json) = rhai::serde::from_dynamic::<JsonValue>(want) else {
+    let Ok(want_json) = dynamic_to_json(want) else {
         return false;
     };
     match (have, &want_json) {
@@ -752,4 +938,134 @@ fn dynamic_matches(have: &JsonValue, want: &rhai::Dynamic) -> bool {
             .unwrap_or(false),
         (a, b) => a == b,
     }
+}
+
+/// A Rhai value -> Decimal: a dec() value stays exact; a plain Rhai
+/// number (i64 / f64) converts through its shortest string form, so
+/// 0.1 stays 0.1 and 0.30000000000000004 becomes 0.3. A string holding
+/// a decimal parses directly.
+pub(crate) fn dynamic_to_decimal(value: &rhai::Dynamic) -> Option<Decimal> {
+    if let Some(dec) = value.clone().try_cast::<Decimal>() {
+        return Some(dec);
+    }
+    if let Some(n) = value.clone().try_cast::<i64>() {
+        return Some(Decimal::from(n));
+    }
+    if let Some(f) = value.clone().try_cast::<f64>() {
+        return dec_from_f64(f);
+    }
+    if let Some(s) = value.clone().try_cast::<String>() {
+        return Decimal::from_str(&s).ok();
+    }
+    None
+}
+
+/// A Rhai value -> JSON. A Decimal becomes a JSON *number* (via
+/// decimal_json — rust_decimal's own Serialize would make it a
+/// string). Everything else goes through rhai::serde.
+pub(crate) fn dynamic_to_json(value: &rhai::Dynamic) -> Result<JsonValue, String> {
+    if let Some(dec) = value.clone().try_cast::<Decimal>() {
+        return Ok(decimal_json(dec));
+    }
+    rhai::serde::from_dynamic::<JsonValue>(value).map_err(|e| e.to_string())
+}
+
+/// Register the Decimal type on a Rhai engine (step 9.1): `dec(x)`
+/// builds an exact decimal from an integer, a float or a string, and
+/// the usual arithmetic and comparison operators work on it. Scripts
+/// use it for money totals: `dec(item.quantity) * dec(item.price)`.
+fn register_decimal(engine: &mut rhai::Engine) {
+    engine.register_type_with_name::<Decimal>("Decimal");
+    engine.register_fn("dec", |x: i64| Decimal::from(x));
+    engine.register_fn("dec", |x: f64| Decimal::from_f64(x).unwrap_or_default());
+    engine.register_fn("dec", |x: String| Decimal::from_str(&x).unwrap_or_default());
+    engine.register_fn("dec", |x: Decimal| x);
+    engine.register_fn("to_string", |d: Decimal| d.to_string());
+    // Decimal op Decimal
+    engine.register_fn("+", |a: Decimal, b: Decimal| a + b);
+    engine.register_fn("-", |a: Decimal, b: Decimal| a - b);
+    engine.register_fn("*", |a: Decimal, b: Decimal| a * b);
+    engine.register_fn("/", |a: Decimal, b: Decimal| a / b);
+    engine.register_fn("==", |a: Decimal, b: Decimal| a == b);
+    engine.register_fn("!=", |a: Decimal, b: Decimal| a != b);
+    engine.register_fn(">", |a: Decimal, b: Decimal| a > b);
+    engine.register_fn("<", |a: Decimal, b: Decimal| a < b);
+    engine.register_fn(">=", |a: Decimal, b: Decimal| a >= b);
+    engine.register_fn("<=", |a: Decimal, b: Decimal| a <= b);
+    // Decimal op integer (Rhai literals like 0 are i64)
+    engine.register_fn("+", |a: Decimal, b: i64| a + Decimal::from(b));
+    engine.register_fn("+", |a: i64, b: Decimal| Decimal::from(a) + b);
+    engine.register_fn("-", |a: Decimal, b: i64| a - Decimal::from(b));
+    engine.register_fn("-", |a: i64, b: Decimal| Decimal::from(a) - b);
+    engine.register_fn("*", |a: Decimal, b: i64| a * Decimal::from(b));
+    engine.register_fn("*", |a: i64, b: Decimal| Decimal::from(a) * b);
+    engine.register_fn("/", |a: Decimal, b: i64| a / Decimal::from(b));
+    engine.register_fn("==", |a: Decimal, b: i64| a == Decimal::from(b));
+    engine.register_fn("!=", |a: Decimal, b: i64| a != Decimal::from(b));
+    engine.register_fn(">", |a: Decimal, b: i64| a > Decimal::from(b));
+    engine.register_fn("<", |a: Decimal, b: i64| a < Decimal::from(b));
+    engine.register_fn(">=", |a: Decimal, b: i64| a >= Decimal::from(b));
+    engine.register_fn("<=", |a: Decimal, b: i64| a <= Decimal::from(b));
+    // Decimal op float (a price read from a document is an f64)
+    engine.register_fn(
+        "*",
+        |a: Decimal, b: f64| a * Decimal::from_f64(b).unwrap_or_default(),
+    );
+    engine.register_fn(
+        "*",
+        |a: f64, b: Decimal| Decimal::from_f64(a).unwrap_or_default() * b,
+    );
+    engine.register_fn(
+        "+",
+        |a: Decimal, b: f64| a + Decimal::from_f64(b).unwrap_or_default(),
+    );
+    engine.register_fn(
+        "+",
+        |a: f64, b: Decimal| Decimal::from_f64(a).unwrap_or_default() + b,
+    );
+    engine.register_fn(
+        "==",
+        |a: Decimal, b: f64| a == Decimal::from_f64(b).unwrap_or_default(),
+    );
+    engine.register_fn(
+        ">",
+        |a: Decimal, b: f64| a > Decimal::from_f64(b).unwrap_or_default(),
+    );
+    engine.register_fn(
+        "<",
+        |a: Decimal, b: f64| a < Decimal::from_f64(b).unwrap_or_default(),
+    );
+}
+
+/// Find the price of the document line a movement came from (step
+/// 9.1, FIFO): the first not-yet-used line with the same item and
+/// quantity. `used` tracks the lines already matched, so two lines
+/// for the same product at different prices match one-to-one.
+/// 0 when no line matches (a script that posts without prices).
+fn match_line_price(
+    lines: &[JsonValue],
+    item_dim: &str,
+    product: &str,
+    quantity: &Decimal,
+    used: &mut HashSet<usize>,
+) -> Decimal {
+    for (i, line) in lines.iter().enumerate() {
+        if used.contains(&i) {
+            continue;
+        }
+        let item = line
+            .get(item_dim)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if item != product {
+            continue;
+        }
+        let qty = line.get("quantity").and_then(json_to_decimal);
+        if qty != Some(*quantity) {
+            continue;
+        }
+        used.insert(i);
+        return line.get("price").and_then(json_to_decimal).unwrap_or(Decimal::ZERO);
+    }
+    Decimal::ZERO
 }

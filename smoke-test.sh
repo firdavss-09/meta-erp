@@ -500,6 +500,165 @@ check "main server (no webhooks): post queues 0 events" \
 check "main server outbox is empty" \
   bash -c "curl -sf $BASE/api/outbox | python3 -c \"import sys,json; assert json.load(sys.stdin)==[]\""
 
+echo "== step 9.1: exact decimal arithmetic + FIFO costing =="
+PENNY=$(curl -sf -X POST $BASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-0.1","name":"Penny","price":0.1}' | jget "['id']")
+check "decimal: price 0.1 is stored and read back as a JSON number 0.1" \
+  bash -c "curl -sf $BASE/api/products/$PENNY | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['price']==0.1 and isinstance(d['price'], float), d\""
+PREC=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$PENNY\",\"quantity\":10,\"price\":0.1}]}" | jget "['id']")
+check "decimal: receipt 10 x 0.1 posts with cogs=0, profit=0" \
+  bash -c "curl -sf -X POST $BASE/api/documents/goods_receipt/$PREC/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['cogs']==0 and d['profit']==0, d\""
+curl -sf $BASE/api/reports/trial-balance > /tmp/tb-before.json
+PSALE=$(curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PENNY\",\"quantity\":3,\"price\":0.1}]}" | jget "['id']")
+check "decimal exactness: sale 3 x 0.1 posts a ledger total of exactly 0.30 (not 0.30000000000000004)" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/$PSALE/post > /dev/null && curl -sf $BASE/api/reports/trial-balance > /tmp/tb-after.json && python3 -c \"import json; from decimal import Decimal; b={a['account']: a for a in json.load(open('/tmp/tb-before.json'))['accounts']}; a={a['account']: a for a in json.load(open('/tmp/tb-after.json'))['accounts']}; assert Decimal(str(a['1010']['debit']))-Decimal(str(b['1010']['debit']))==Decimal('0.3'), (a['1010'], b['1010']); assert Decimal(str(a['4010']['credit']))-Decimal(str(b['4010']['credit']))==Decimal('0.3'), (a['4010'], b['4010'])\""
+check "FIFO: the 0.1 sale cost exactly 0.3 and made exactly 0 profit" \
+  bash -c "curl -sf $BASE/api/reports/cogs | python3 -c \"import sys,json; d=json.load(sys.stdin); r=[x for x in d['rows'] if x['document_id']=='$PSALE']; assert len(r)==1 and r[0]['revenue']==0.3 and r[0]['cogs']==0.3 and r[0]['profit']==0, d\""
+WIDGET=$(curl -sf -X POST $BASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-W","name":"Widget","price":300}' | jget "['id']")
+RECA=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$WIDGET\",\"quantity\":10,\"price\":100}]}" | jget "['id']")
+RECB=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$WIDGET\",\"quantity\":10,\"price\":200}]}" | jget "['id']")
+curl -sf -X POST $BASE/api/documents/goods_receipt/$RECA/post > /dev/null
+curl -sf -X POST $BASE/api/documents/goods_receipt/$RECB/post > /dev/null
+WSALE=$(curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$WIDGET\",\"quantity\":15,\"price\":300}]}" | jget "['id']")
+check "FIFO: sale of 15 (10 @ 100 + 5 @ 200) costs 2000, revenue 4500, profit 2500" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/$WSALE/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['cogs']==2000 and d['profit']==2500, d\""
+check "FIFO: COGS report shows the sale with revenue/cogs/profit" \
+  bash -c "curl -sf $BASE/api/reports/cogs | python3 -c \"import sys,json; d=json.load(sys.stdin); r=[x for x in d['rows'] if x['document_id']=='$WSALE']; assert len(r)==1 and r[0]['revenue']==4500 and r[0]['cogs']==2000 and r[0]['profit']==2500 and d['total_profit']>=2500, d\""
+check "FIFO: unposting the sale restores 2 batches and removes its COGS row" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/$WSALE/unpost | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['restored_batches']==2 and d['removed_cogs']==1, d\" && curl -sf $BASE/api/reports/cogs | python3 -c \"import sys,json; d=json.load(sys.stdin); assert all(x['document_id']!='$WSALE' for x in d['rows']), d\""
+check "FIFO: re-posting the sale computes the same COGS again (2000)" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/$WSALE/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['cogs']==2000 and d['profit']==2500, d\""
+check "FIFO: unposting a receipt whose batches were consumed is refused (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/documents/goods_receipt/$RECB/unpost)\" = 400"
+check "FIFO: after unposting the sale, the receipt unposts cleanly (1 batch removed)" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/$WSALE/unpost > /dev/null && curl -sf -X POST $BASE/api/documents/goods_receipt/$RECB/unpost | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['removed_batches']==1, d\""
+check "FIFO: Widget stock is back to 10 (only the first batch remains)" \
+  bash -c "curl -sf $BASE/api/reports/stock | python3 -c \"import sys,json; rows=json.load(sys.stdin); r=[x for x in rows if x['product_name']=='Widget']; assert len(r)==1 and r[0]['balance']==10, rows\""
+
+echo "== step 9.2: time-travel (?as_of=) + chronological re-posting =="
+rm -rf /tmp/repost-test /tmp/repost-test.db
+mkdir -p /tmp/repost-test && cp schema.yaml /tmp/repost-test/schema.yaml && cp -r scripts /tmp/repost-test/scripts
+DATABASE_URL=sqlite:/tmp/repost-test.db PORT=3010 ./target/debug/meta-erp /tmp/repost-test/schema.yaml > /tmp/repost-test.log 2>&1 &
+RPID=$!
+sleep 2
+RB=http://localhost:3010
+RPROD=$(curl -sf -X POST $RB/api/products -H 'Content-Type: application/json' -d '{"code":"P-R","name":"RepostWidget","price":300}' | jget "['id']")
+RCLIENT=$(curl -sf -X POST $RB/api/clients -H 'Content-Type: application/json' -d '{"name":"Repost Corp"}' | jget "['id']")
+RWH=$(curl -sf -X POST $RB/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Main"}' | jget "['id']")
+R1=$(curl -sf -X POST $RB/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"supplier\":\"$RCLIENT\",\"date\":\"2026-01-10T10:00:00Z\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":10,\"price\":100}]}" | jget "['id']")
+curl -sf -X POST $RB/api/documents/goods_receipt/$R1/post > /dev/null
+S1=$(curl -sf -X POST $RB/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"date\":\"2026-01-15T10:00:00Z\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":5,\"price\":300}]}" | jget "['id']")
+curl -sf -X POST $RB/api/documents/sales_invoice/$S1/post > /dev/null
+check "as_of: stock on 2026-01-12 shows only the first receipt (10)" \
+  bash -c "curl -sf '$RB/api/reports/stock?as_of=2026-01-12' | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert len(rows)==1 and rows[0]['balance']==10, rows\""
+check "as_of: stock on 2026-01-20 shows 5 (after the sale)" \
+  bash -c "curl -sf '$RB/api/reports/stock?as_of=2026-01-20' | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert len(rows)==1 and rows[0]['balance']==5, rows\""
+check "as_of: trial balance on 2026-01-12 shows Inventory 1000 and no revenue yet" \
+  bash -c "curl -sf '$RB/api/reports/trial-balance?as_of=2026-01-12' | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['2910']['debit']==1000 and a['4010']['credit']==0, d\""
+check "as_of: a bad timestamp is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$RB/api/reports/stock?as_of=not-a-date')\" = 400"
+# The business rule changes: a 10% trade discount on every sale's revenue.
+sed -i 's|post_entry("1010", "4010", total,|post_entry("1010", "4010", total * dec(0.9),|' /tmp/repost-test/scripts/sales_invoice.rhai
+check "repost-from: 2 documents recomputed with the new rule" \
+  bash -c "curl -sf -X POST '$RB/api/system/repost-from?date=2026-01-01' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['reposted']==2, d\""
+check "repost-from: revenue is now 1350 (10% discount applied on re-post)" \
+  bash -c "curl -sf $RB/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['4010']['credit']==1350 and a['1010']['debit']==1350, d\""
+check "repost-from: COGS is unchanged at 500 (FIFO unaffected by the rule change)" \
+  bash -c "curl -sf $RB/api/reports/cogs | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['total_cogs']==500 and d['total_revenue']==1500, d\""
+check "repost-from: a future date recomputes nothing" \
+  bash -c "curl -sf -X POST '$RB/api/system/repost-from?date=2027-01-01' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['reposted']==0, d\""
+check "repost-from: missing ?date= is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $RB/api/system/repost-from)\" = 400"
+kill $RPID 2>/dev/null || true
+
+echo "== step 9.3: hash-chained ledger (tamper-proof audit) =="
+cat > /tmp/tamper.py <<'PYEOF'
+import sqlite3, sys
+db = sqlite3.connect('data.db')
+mode = sys.argv[1]
+if mode == 'ledger-tamper':
+    row = db.execute("SELECT id, debit FROM register_general_ledger ORDER BY rowid ASC LIMIT 1").fetchone()
+    open('/tmp/ledger-orig.txt', 'w').write(f"{row[0]}\n{row[1]}")
+    db.execute("UPDATE register_general_ledger SET debit = 999999 WHERE id = ?", (row[0],))
+    db.commit()
+    print(row[0])
+elif mode == 'ledger-restore':
+    rid, orig = open('/tmp/ledger-orig.txt').read().split("\n", 1)
+    db.execute("UPDATE register_general_ledger SET debit = ? WHERE id = ?", (float(orig), rid))
+    db.commit()
+elif mode == 'audit-tamper':
+    row = db.execute("SELECT id, new_value FROM _audit_log WHERE new_value IS NOT NULL ORDER BY rowid ASC LIMIT 1").fetchone()
+    open('/tmp/audit-orig.txt', 'w').write(f"{row[0]}\n{row[1]}")
+    db.execute("UPDATE _audit_log SET new_value = '{\"tampered\":true}' WHERE id = ?", (row[0],))
+    db.commit()
+    print(row[0])
+elif mode == 'audit-restore':
+    rid, orig = open('/tmp/audit-orig.txt').read().split("\n", 1)
+    db.execute("UPDATE _audit_log SET new_value = ? WHERE id = ?", (orig, rid))
+    db.commit()
+PYEOF
+check "integrity: the hash chain verifies (ok, rows checked, nothing broken, no legacy rows)" \
+  bash -c "curl -sf $BASE/api/system/verify-integrity | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['ok'] is True and d['checked']>0 and d['broken']==[] and d['legacy']==0, d\""
+LEDGER_ID=$(python3 /tmp/tamper.py ledger-tamper)
+check "integrity: a tampered ledger row is detected and named (row_hash mismatch)" \
+  bash -c "curl -sf $BASE/api/system/verify-integrity | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['ok'] is False and any(b['table']=='register_general_ledger' and b['id']=='$LEDGER_ID' and b['reason']=='row_hash mismatch' for b in d['broken']), d\""
+python3 /tmp/tamper.py ledger-restore
+check "integrity: restoring the ledger row makes the chain verify again" \
+  bash -c "curl -sf $BASE/api/system/verify-integrity | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['ok'] is True and d['broken']==[], d\""
+AUDIT_ID=$(python3 /tmp/tamper.py audit-tamper)
+check "integrity: a tampered audit row is detected and named" \
+  bash -c "curl -sf $BASE/api/system/verify-integrity | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['ok'] is False and any(b['table']=='_audit_log' and b['id']=='$AUDIT_ID' for b in d['broken']), d\""
+python3 /tmp/tamper.py audit-restore
+check "integrity: restoring the audit row makes the chain verify again" \
+  bash -c "curl -sf $BASE/api/system/verify-integrity | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['ok'] is True and d['broken']==[], d\""
+
+echo "== step 9.4: declarative report engine =="
+check "reports: sales_by_product groups the Penny sale (3 units @ 0.1 avg)" \
+  bash -c "curl -sf $BASE/api/reports/custom/sales_by_product | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['columns']==['product','m_0','m_1'], d; r=[x for x in d['rows'] if x['product']=='$PENNY']; assert len(r)==1 and r[0]['m_0']==3 and r[0]['m_1']==0.1, d\""
+check "reports: stock_by_warehouse total matches the stock report for Main" \
+  bash -c "python3 - <<'PYEOF'
+import json, urllib.request
+stock = json.load(urllib.request.urlopen('$BASE/api/reports/stock'))
+rep = json.load(urllib.request.urlopen('$BASE/api/reports/custom/stock_by_warehouse'))
+total = sum(x['balance'] for x in stock if x['warehouse'] == '$WH')
+row = [x for x in rep['rows'] if x['warehouse'] == '$WH']
+assert len(row) == 1 and row[0]['m_0'] == total, (rep, total)
+PYEOF"
+check "reports: an unknown report is 404" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/reports/custom/no_such_report)\" = 404"
+check "reports: the UI page renders the report table" \
+  bash -c "curl -sf $BASE/ui/reports/custom/sales_by_product | grep -q 'Sales by Product' && curl -sf $BASE/ui/reports/custom/sales_by_product | grep -q '<table'"
+check "reports: the menu lists the custom reports" \
+  bash -c "curl -sf $BASE/ui/menu | grep -q 'Sales by Product'"
+
+echo "== step 9.5: WASM plugin runtime (wasmi) =="
+rm -rf /tmp/plugin-test /tmp/plugin-test.db
+mkdir -p /tmp/plugin-test/plugins && cp schema.yaml /tmp/plugin-test/schema.yaml && cp -r scripts /tmp/plugin-test/scripts
+cp examples/wasm-plugin/allow-all.wasm examples/wasm-plugin/reject-expensive.wasm /tmp/plugin-test/plugins/
+DATABASE_URL=sqlite:/tmp/plugin-test.db PORT=3011 ./target/debug/meta-erp /tmp/plugin-test/schema.yaml > /tmp/plugin-test.log 2>&1 &
+PPID=$!
+sleep 2
+PB=http://localhost:3011
+PPROD=$(curl -sf -X POST $PB/api/products -H 'Content-Type: application/json' -d '{"code":"P-PL","name":"PluginWidget","price":300}' | jget "['id']")
+PCLIENT=$(curl -sf -X POST $PB/api/clients -H 'Content-Type: application/json' -d '{"name":"Plugin Corp"}' | jget "['id']")
+PWH=$(curl -sf -X POST $PB/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Main"}' | jget "['id']")
+PREC=$(curl -sf -X POST $PB/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$PWH\",\"supplier\":\"$PCLIENT\",\"lines\":[{\"product\":\"$PPROD\",\"quantity\":10,\"price\":50}]}" | jget "['id']")
+check "plugins: a 500-total receipt posts (both plugins ran, note collected)" \
+  bash -c "curl -sf -X POST $PB/api/documents/goods_receipt/$PREC/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['plugins']==2 and any('reject-expensive: total within limit' in n for n in d['plugin_notes']), d\""
+PBIG=$(curl -sf -X POST $PB/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$PWH\",\"client\":\"$PCLIENT\",\"lines\":[{\"product\":\"$PPROD\",\"quantity\":5,\"price\":300}]}" | jget "['id']")
+check "plugins: a 1500-total sale is rejected by reject-expensive (400)" \
+  bash -c "curl -s -X POST $PB/api/documents/sales_invoice/$PBIG/post | grep -q 'total exceeds 1000'"
+check "plugins: the rejected sale stayed a draft and stock is untouched (10)" \
+  bash -c "curl -sf $PB/api/sales_invoice/$PBIG | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['posted']==0, d\" && curl -sf $PB/api/reports/stock | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert len(rows)==1 and rows[0]['balance']==10, rows\""
+PSMALL=$(curl -sf -X POST $PB/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$PWH\",\"client\":\"$PCLIENT\",\"lines\":[{\"product\":\"$PPROD\",\"quantity\":5,\"price\":100}]}" | jget "['id']")
+check "plugins: a 500-total sale posts fine" \
+  bash -c "curl -sf -X POST $PB/api/documents/sales_invoice/$PSMALL/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['posted'] is True and d['plugins']==2, d\""
+kill $PPID 2>/dev/null || true
+# A broken plugin must fail startup loudly, not silently not run.
+rm -rf /tmp/plugin-bad && mkdir -p /tmp/plugin-bad/plugins && cp schema.yaml /tmp/plugin-bad/schema.yaml && cp -r scripts /tmp/plugin-bad/scripts
+echo "this is not wasm" > /tmp/plugin-bad/plugins/bad.wasm
+check "plugins: a corrupt .wasm fails startup (exit 1, 'failed to compile' in the log)" \
+  bash -c "DATABASE_URL=sqlite:/tmp/plugin-bad.db PORT=3012 timeout 5 ./target/debug/meta-erp /tmp/plugin-bad/schema.yaml > /tmp/plugin-bad.log 2>&1; test \$? = 1 && grep -q 'failed to compile' /tmp/plugin-bad.log"
+
 echo "== step 7.3: auth + RBAC (rbac-shop example) =="
 rm -f /tmp/meta-erp-rbac.db
 DATABASE_URL=sqlite:/tmp/meta-erp-rbac.db PORT=3004 ./target/debug/meta-erp --seed examples/rbac-shop/schema.yaml > /tmp/rbac-test.log 2>&1 &

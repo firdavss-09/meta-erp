@@ -337,6 +337,16 @@ fn required_permission(
             crate::metadata::accounting_register(schema)
                 .map(|r| (r.name.clone(), "read".to_string()))
         }
+        ["api", "reports", "cogs"] => {
+            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+        }
+        ["api", "reports", "custom", _] => None,
+        ["ui", "reports", "custom", _] => None,
+        // Step 9.2 + 9.3: system endpoints — any logged-in user may
+        // re-post from a date or verify the hash chain (they change
+        // nothing without the underlying post/unpost permissions).
+        ["api", "system", "repost-from"] if *method == Method::POST => None,
+        ["api", "system", "verify-integrity"] if *method == Method::GET => None,
         ["api", "registers", name, "latest"] => Some((name.to_string(), "read".to_string())),
         ["api", "audit", entity, _] if *method == Method::GET => {
             Some((entity.to_string(), "read".to_string()))

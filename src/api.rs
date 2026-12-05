@@ -27,6 +27,8 @@ pub struct ApiState {
     /// HTTP client for the outbox worker (step 8.4): POSTs webhook
     /// events. 10 s timeout per delivery attempt.
     pub http: reqwest::Client,
+    /// WASM plugins (step 9.5): loaded from plugins/ next to schema.yaml.
+    pub plugins: std::sync::Arc<crate::plugins::PluginSet>,
 }
 
 // ---------------------------------------------------------------------------
@@ -134,7 +136,7 @@ async fn create_in_tx(
         let created = db::get_row(&mut **tx, entity, &id)
             .await?
             .ok_or_else(|| ApiError::internal("created row vanished"))?;
-        db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created))
+        db::audit_log(tx, &entity.name, &id, "create", username, None, Some(&created))
             .await?;
         return Ok(created);
     }
@@ -182,7 +184,7 @@ async fn create_in_tx(
     let created = read_full_row(tx, entity, &id)
         .await?
         .ok_or_else(|| ApiError::internal("created row vanished"))?;
-    db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created)).await?;
+    db::audit_log(tx, &entity.name, &id, "create", username, None, Some(&created)).await?;
     Ok(created)
 }
 
@@ -364,7 +366,7 @@ async fn update_in_tx(
     let new = read_full_row(tx, entity, id)
         .await?
         .ok_or_else(|| ApiError::internal("updated row vanished"))?;
-    db::audit_log(&mut **tx, &entity.name, id, "update", username, Some(&old), Some(&new)).await?;
+    db::audit_log(tx, &entity.name, id, "update", username, Some(&old), Some(&new)).await?;
     Ok(new)
 }
 
@@ -428,7 +430,7 @@ async fn delete_in_tx(
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    db::audit_log(&mut **tx, &entity.name, id, "delete", username, Some(&old), None).await?;
+    db::audit_log(tx, &entity.name, id, "delete", username, Some(&old), None).await?;
     Ok(())
 }
 
@@ -458,6 +460,7 @@ pub async fn post_document(
         &state.pool,
         &state.schema,
         &state.scripts_dir,
+        &state.plugins,
         &doc_name,
         &id,
     )
@@ -476,17 +479,82 @@ pub async fn unpost_document(
 }
 
 /// GET /api/reports/stock — current balances: SUM(quantity) by product+warehouse.
-pub async fn stock_report(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
-    let rows = db::stock_report(&state.pool, &state.schema).await?;
+/// Step 9.2: `?as_of=<ISO8601>` shows the balance as of that moment.
+pub async fn stock_report(
+    State(state): State<ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let as_of = crate::system::parse_as_of(params.get("as_of").map(|s| s.as_str()))?;
+    let rows = db::stock_report(&state.pool, &state.schema, as_of.as_deref()).await?;
     Ok(Json(json!(rows)))
 }
 
 /// GET /api/reports/trial-balance — per-account debit, credit and
 /// balance from the general ledger (step 8.2). The balances sum to
 /// zero. 400 when the schema has no accounting register.
-pub async fn trial_balance(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
-    let rows = db::trial_balance(&state.pool, &state.schema).await?;
+/// Step 9.2: `?as_of=<ISO8601>` shows the trial balance as of then.
+pub async fn trial_balance(
+    State(state): State<ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let as_of = crate::system::parse_as_of(params.get("as_of").map(|s| s.as_str()))?;
+    let rows = db::trial_balance(&state.pool, &state.schema, as_of.as_deref()).await?;
     Ok(Json(rows))
+}
+
+/// GET /api/reports/cogs — FIFO costing (step 9.1): every recorded
+/// sale with its revenue, cost of goods sold and profit, plus totals.
+pub async fn cogs_report(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
+    let report = crate::fifo::cogs_report(&state.pool).await?;
+    Ok(Json(report))
+}
+
+/// GET /api/reports/custom/{name} — a declarative report (step 9.4).
+/// The SQL is generated from the report definition in schema.yaml;
+/// 404 when the schema declares no report with this name.
+pub async fn custom_report(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let report = crate::metadata::find_report(&state.schema, &name)
+        .ok_or_else(|| ApiError::not_found(format!("report '{}' not found", name)))?;
+    let result = db::custom_report(&state.pool, &state.schema, report).await?;
+    Ok(Json(result))
+}
+
+// ---------------------------------------------------------------------------
+// Step 9.2 — chronological re-posting (time travel).
+// ---------------------------------------------------------------------------
+
+/// POST /api/system/repost-from?date=<timestamp> — recompute every
+/// posted document dated at or after `date`, oldest first (each one
+/// unposted and posted again). `date` is required.
+pub async fn repost_from(
+    State(state): State<ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let from = params
+        .get("date")
+        .ok_or_else(|| ApiError::bad_request("missing ?date= (an ISO8601 timestamp)"))?;
+    let from = crate::system::parse_as_of(Some(from))?.unwrap_or_default();
+    let summary = crate::system::repost_from(
+        &state.pool,
+        &state.schema,
+        &state.scripts_dir,
+        &state.plugins,
+        &from,
+    )
+    .await?;
+    Ok(Json(summary))
+}
+
+/// GET /api/system/verify-integrity — check the hash-chained ledger
+/// (step 9.3): every audit and ledger row, recomputed and compared.
+pub async fn verify_integrity(
+    State(state): State<ApiState>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let report = crate::system::verify_integrity(&state.pool, &state.schema).await?;
+    Ok(Json(report))
 }
 
 // ---------------------------------------------------------------------------

@@ -53,8 +53,12 @@ documents:
       - { name: price, type: number }
 
 registers:
+  # FIFO costing (step 9.1): every receipt opens a priced batch,
+  # every sale consumes the oldest batches first (COGS + profit:
+  # GET /api/reports/cogs).
   - name: stock
     label: Stock Register
+    costing: fifo
     dimensions:
       - { name: product, type: reference, ref: products }
       - { name: warehouse, type: reference, ref: warehouses }
@@ -91,6 +95,24 @@ chart_of_accounts:
   - { code: "1010", name: Cash }
   - { code: "2910", name: Inventory }
   - { code: "4010", name: Revenue }
+
+# Declarative reports (step 9.4): the engine generates safe SQL from
+# these — no hand-written queries. Units sold and the average price
+# per product, and the total stock per warehouse.
+reports:
+  - name: sales_by_product
+    label: Sales by Product
+    source: sales_invoice.lines
+    group_by: [product]
+    metrics:
+      - { field: quantity, agg: sum }
+      - { field: price, agg: avg }
+  - name: stock_by_warehouse
+    label: Stock by Warehouse
+    source: stock
+    group_by: [warehouse]
+    metrics:
+      - { field: quantity, agg: sum }
 
 # Scheduled jobs (step 7.4): a database backup every hour and a
 # low-stock check every 5 minutes. Run history: UI -> Scheduled jobs.

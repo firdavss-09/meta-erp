@@ -2,12 +2,15 @@ mod api;
 mod auth;
 mod db;
 mod error;
+mod fifo;
 mod jobs;
 mod mcp;
 mod metadata;
 mod outbox;
+mod plugins;
 mod posting;
 mod seed;
+mod system;
 mod ui;
 mod values;
 
@@ -85,17 +88,28 @@ async fn main() -> anyhow::Result<()> {
         .map(|p| p.join("scripts"))
         .unwrap_or_else(|| PathBuf::from("scripts"));
 
+    // Step 9.5: WASM plugins live in plugins/ next to schema.yaml.
+    // A bad plugin fails startup loudly (see plugins::PluginSet::load).
+    let plugins_dir = std::path::Path::new(&schema_path)
+        .parent()
+        .map(|p| p.join("plugins"))
+        .unwrap_or_else(|| PathBuf::from("plugins"));
+    let plugins = crate::plugins::PluginSet::load(&plugins_dir)?;
+    if !plugins.is_empty() {
+        tracing::info!("WASM plugins: {} loaded", plugins.count());
+    }
+
     let schema = Arc::new(schema);
 
     // Step 6.1: demo data for an empty database (safe to repeat).
     if seed_flag {
-        seed::seed_if_empty(&pool, &schema, &scripts_dir).await?;
+        seed::seed_if_empty(&pool, &schema, &scripts_dir, &plugins).await?;
     }
 
     // Step 5.1: MCP mode — stdio JSON-RPC, no web server.
     if mcp_mode {
         tracing::info!("Meta-ERP MCP server on stdio");
-        mcp::run_mcp(schema, pool, scripts_dir).await?;
+        mcp::run_mcp(schema, pool, scripts_dir, plugins).await?;
         return Ok(());
     }
 
@@ -117,6 +131,8 @@ async fn main() -> anyhow::Result<()> {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new()),
+        // Step 9.5: the WASM plugins.
+        plugins,
     };
 
     let app = Router::new()
@@ -131,6 +147,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/reports/stock", get(api::stock_report))
         // Step 8.2: trial balance (double-entry ledger).
         .route("/api/reports/trial-balance", get(api::trial_balance))
+        // Step 9.1: FIFO costing report.
+        .route("/api/reports/cogs", get(api::cogs_report))
+        // Step 9.4: declarative reports (1C SKD analog).
+        .route("/api/reports/custom/{name}", get(api::custom_report))
+        // Step 9.2: chronological re-posting. Step 9.3: integrity check.
+        .route("/api/system/repost-from", post(api::repost_from))
+        .route("/api/system/verify-integrity", get(api::verify_integrity))
         // Step 8.4: the transactional outbox.
         .route("/api/outbox", get(api::list_outbox))
         .route("/api/outbox/deliver", post(api::deliver_outbox_now))
@@ -163,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/ui/dashboard", get(ui::dashboard_fragment))
         .route("/ui/reports/stock", get(ui::stock_report_fragment))
         .route("/ui/reports/trial-balance", get(ui::trial_balance_fragment))
+        .route("/ui/reports/custom/{name}", get(ui::custom_report_fragment))
         .route("/ui/jobs", get(ui::jobs_fragment))
         .route("/ui/jobs/{name}/run", post(ui::run_job_form))
         .route("/ui/{entity}/line-row", get(ui::line_row))
@@ -227,6 +251,7 @@ async fn schema_handler(State(state): State<api::ApiState>) -> Json<serde_json::
         "registers": state.schema.registers,
         "enums": state.schema.enums,
         "chart_of_accounts": state.schema.chart_of_accounts,
+        "reports": state.schema.reports,
     }))
 }
 

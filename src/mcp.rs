@@ -35,6 +35,7 @@ pub async fn run_mcp(
     schema: Arc<Schema>,
     pool: SqlitePool,
     scripts_dir: PathBuf,
+    plugins: Arc<crate::plugins::PluginSet>,
 ) -> anyhow::Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
@@ -43,7 +44,7 @@ pub async fn run_mcp(
         if line.is_empty() {
             continue;
         }
-        if let Some(response) = handle_message(&schema, &pool, &scripts_dir, line).await {
+        if let Some(response) = handle_message(&schema, &pool, &scripts_dir, &plugins, line).await {
             out.write_all(response.as_bytes()).await?;
             out.write_all(b"\n").await?;
             out.flush().await?;
@@ -57,6 +58,7 @@ async fn handle_message(
     schema: &Arc<Schema>,
     pool: &SqlitePool,
     scripts_dir: &PathBuf,
+    plugins: &Arc<crate::plugins::PluginSet>,
     line: &str,
 ) -> Option<String> {
     let msg: JsonValue = match serde_json::from_str(line) {
@@ -105,7 +107,7 @@ async fn handle_message(
                 .unwrap_or_else(|| json!({}));
             Some(result_response(
                 id,
-                call_tool(schema, pool, scripts_dir, &name, &args).await,
+                call_tool(schema, pool, scripts_dir, plugins, &name, &args).await,
             ))
         }
         _ => Some(error_response(id, -32601, "Method not found")),
@@ -191,6 +193,7 @@ async fn call_tool(
     schema: &Arc<Schema>,
     pool: &SqlitePool,
     scripts_dir: &PathBuf,
+    plugins: &Arc<crate::plugins::PluginSet>,
     name: &str,
     args: &JsonValue,
 ) -> JsonValue {
@@ -213,12 +216,12 @@ async fn call_tool(
             Err(e) => error_result(e.message),
         },
         "create_and_post_document" => {
-            match create_and_post(schema, pool, scripts_dir, args).await {
+            match create_and_post(schema, pool, scripts_dir, plugins, args).await {
                 Ok(text) => text_result(text),
                 Err(e) => error_result(e.message),
             }
         }
-        "get_stock_balance" => match db::stock_report(pool, schema).await {
+        "get_stock_balance" => match db::stock_report(pool, schema, None).await {
             Ok(rows) => text_result(
                 serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string()),
             ),
@@ -300,6 +303,7 @@ async fn create_and_post(
     schema: &Arc<Schema>,
     pool: &SqlitePool,
     scripts_dir: &PathBuf,
+    plugins: &Arc<crate::plugins::PluginSet>,
     args: &JsonValue,
 ) -> Result<String, ApiError> {
     let doc_name = args
@@ -360,7 +364,7 @@ async fn create_and_post(
             map.insert("lines".to_string(), JsonValue::Array(doc_lines));
         }
         db::audit_log(
-            &mut *tx,
+            &mut tx,
             &entity.name,
             &id,
             "create",
@@ -380,6 +384,6 @@ async fn create_and_post(
         }
     }
     let summary =
-        crate::posting::post_document(pool, schema, scripts_dir, doc_name, &id).await?;
+        crate::posting::post_document(pool, schema, scripts_dir, plugins, doc_name, &id).await?;
     Ok(serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string()))
 }
