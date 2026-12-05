@@ -1,6 +1,6 @@
 [package]
 name = "meta-erp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Metadata-driven ERP and business-logic engine — single binary, zero external dependencies"
 license = "MIT OR Apache-2.0"
@@ -43,6 +43,11 @@ tracing-subscriber = "0.3"
 # Password hashing for _users (step 7.3). Argon2 is pure Rust —
 # keeps the single-binary, zero-dependency promise.
 argon2 = "0.5"
+
+# Outgoing webhooks (step 8.4). reqwest with rustls (pure Rust TLS)
+# — no OpenSSL needed at runtime, the binary stays self-contained.
+# default-features off: only rustls-tls + json (for .json(&payload)).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 [profile.release]
 # Small single binary (~20 MB target)

@@ -342,9 +342,42 @@ async fn create_and_post(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    db::insert_row(pool, &entity, &id, &fields, date.as_deref()).await?;
-    for (i, line_fields) in lines.iter().enumerate() {
-        db::insert_line(pool, &entity, &id, i as i64, line_fields).await?;
+    // The row, its lines and the audit entry (step 8.3) are written in
+    // one transaction — a failed line never leaves a bare header, and
+    // the audit trail never misses a create. (MCP has no user, so the
+    // audit entry's username is NULL.)
+    let mut tx = pool.begin().await?;
+    let created: Result<(), ApiError> = async {
+        db::insert_row(&mut *tx, &entity, &id, &fields, date.as_deref()).await?;
+        for (i, line_fields) in lines.iter().enumerate() {
+            db::insert_line(&mut *tx, &entity, &id, i as i64, line_fields).await?;
+        }
+        let mut created_row = db::get_row(&mut *tx, &entity, &id)
+            .await?
+            .ok_or_else(|| ApiError::internal("created row vanished"))?;
+        if let JsonValue::Object(map) = &mut created_row {
+            let doc_lines = db::get_lines(&mut *tx, &entity, &id).await?;
+            map.insert("lines".to_string(), JsonValue::Array(doc_lines));
+        }
+        db::audit_log(
+            &mut *tx,
+            &entity.name,
+            &id,
+            "create",
+            None,
+            None,
+            Some(&created_row),
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    match created {
+        Ok(()) => tx.commit().await?,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
     }
     let summary =
         crate::posting::post_document(pool, schema, scripts_dir, doc_name, &id).await?;

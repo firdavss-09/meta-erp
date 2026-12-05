@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// schemas without them keep working exactly as before.)
 /// (v0.2.0, part 2: `roles` and `jobs` are optional too — a schema
 /// without `roles:` runs in open mode, exactly like v0.1.0.)
+/// (v0.3.0: `chart_of_accounts` + register `type: accounting` are
+/// optional too — a schema without them has no ledger, exactly like
+/// v0.2.0. `webhooks:` is optional as well.)
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Schema {
     #[serde(default)]
@@ -19,12 +22,42 @@ pub struct Schema {
     pub roles: Vec<RoleDef>,
     #[serde(default)]
     pub jobs: Vec<JobDef>,
+    /// Double-entry chart of accounts (step 8.2), e.g. 1010 Cash.
+    #[serde(default)]
+    pub chart_of_accounts: Vec<AccountDef>,
+    /// Outgoing webhooks (step 8.4): which event goes to which URL.
+    #[serde(default)]
+    pub webhooks: Vec<WebhookDef>,
+}
+
+/// One account in the chart of accounts (step 8.2): a code (1010) and
+/// a human name (Cash). Postings address accounts by code.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct AccountDef {
+    pub code: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One outgoing webhook (step 8.4): every event with this name is
+/// POSTed to `url` as JSON by the background outbox worker.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct WebhookDef {
+    pub event: String,
+    pub url: String,
 }
 
 impl Schema {
     /// Find an enum by name (case-insensitive).
     pub fn find_enum(&self, name: &str) -> Option<&EnumDef> {
         self.enums.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Find an account by code (case-insensitive).
+    pub fn find_account(&self, code: &str) -> Option<&AccountDef> {
+        self.chart_of_accounts
+            .iter()
+            .find(|a| a.code.eq_ignore_ascii_case(code))
     }
 
     /// Auth is on only when the schema declares at least one role.
@@ -50,7 +83,7 @@ impl Schema {
 
 /// One role: a name plus the (entity, action) pairs it may do.
 /// `entity: "*"` means every entity; an action `"*"` means every action.
-/// Actions: read, create, post, unpost, run (scheduled jobs).
+/// Actions: read, create, update, delete, post, unpost, run (scheduled jobs).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RoleDef {
     pub name: String,
@@ -164,6 +197,9 @@ pub enum RegisterType {
     #[default]
     Accumulation,
     Information,
+    /// Double-entry general ledger (v0.3.0): dimensions = [account],
+    /// resources = [debit, credit]; written by `post_entry` in Rhai.
+    Accounting,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -276,6 +312,58 @@ fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
         }
         if job.interval_seconds == 0 {
             anyhow::bail!("job '{}' has interval_seconds 0", job.name);
+        }
+    }
+    // Chart of accounts (step 8.2): unique, non-empty codes.
+    let mut seen_accounts: HashSet<String> = HashSet::new();
+    for account in &schema.chart_of_accounts {
+        if account.code.trim().is_empty() {
+            anyhow::bail!("chart of accounts: an account has an empty code");
+        }
+        if !seen_accounts.insert(account.code.to_lowercase()) {
+            anyhow::bail!("duplicate account code '{}'", account.code);
+        }
+    }
+    // Accounting registers (step 8.2): the shape post_entry and the
+    // trial balance assume — one `account` dimension and `debit` +
+    // `credit` resources. Anything else fails fast at startup.
+    for r in &schema.registers {
+        if r.register_type == RegisterType::Accounting {
+            let has_account = r.dimensions.iter().any(|f| f.name == "account");
+            let has_debit = r.resources.iter().any(|f| f.name == "debit");
+            let has_credit = r.resources.iter().any(|f| f.name == "credit");
+            if !has_account || !has_debit || !has_credit {
+                anyhow::bail!(
+                    "accounting register '{}' needs an 'account' dimension and 'debit' + 'credit' resources",
+                    r.name
+                );
+            }
+        }
+    }
+    // Webhooks (step 8.4): an event may have several URLs, but the
+    // same (event, url) pair twice is a mistake; URLs must be http(s).
+    let mut seen_hooks: HashSet<String> = HashSet::new();
+    for hook in &schema.webhooks {
+        if hook.event.trim().is_empty() {
+            anyhow::bail!("webhook with an empty event");
+        }
+        if !(hook.url.starts_with("http://") || hook.url.starts_with("https://")) {
+            anyhow::bail!(
+                "webhook '{}' has a non-http(s) url '{}'",
+                hook.event,
+                hook.url
+            );
+        }
+        if !seen_hooks.insert(format!(
+            "{}\u{1f}{}",
+            hook.event.to_lowercase(),
+            hook.url.to_lowercase()
+        )) {
+            anyhow::bail!(
+                "duplicate webhook '{}' -> '{}'",
+                hook.event,
+                hook.url
+            );
         }
     }
     Ok(())
@@ -404,6 +492,17 @@ pub fn resolve_register<'s>(schema: &'s Schema, name: &str) -> Option<&'s Regist
         .registers
         .iter()
         .find(|r| r.name.eq_ignore_ascii_case(name))
+}
+
+/// The double-entry ledger: the first register of type `accounting`,
+/// if the schema declares one (step 8.2). A schema without it has no
+/// ledger — `post_entry` then fails loudly instead of silently
+/// dropping the entry.
+pub fn accounting_register(schema: &Schema) -> Option<&RegisterDef> {
+    schema
+        .registers
+        .iter()
+        .find(|r| r.register_type == RegisterType::Accounting)
 }
 
 /// Find an entity by name (case-insensitive: `/api/Products` == `/api/products`).

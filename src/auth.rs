@@ -59,6 +59,15 @@ impl Auth {
             Auth::User(s) => schema.role_allows(&s.role, entity, action),
         }
     }
+
+    /// The logged-in username, for the audit trail (step 8.3).
+    /// None in open mode — the entry is still written, without a user.
+    pub fn username(&self) -> Option<&str> {
+        match self {
+            Auth::Open => None,
+            Auth::User(s) => Some(&s.username),
+        }
+    }
 }
 
 /// Server-side sessions: token -> user. In-memory only (a restart logs
@@ -324,13 +333,24 @@ fn required_permission(
         ["api", "reports", "stock"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
         }
+        ["api", "reports", "trial-balance"] => {
+            crate::metadata::accounting_register(schema)
+                .map(|r| (r.name.clone(), "read".to_string()))
+        }
         ["api", "registers", name, "latest"] => Some((name.to_string(), "read".to_string())),
+        ["api", "audit", entity, _] if *method == Method::GET => {
+            Some((entity.to_string(), "read".to_string()))
+        }
         ["api", "jobs"] if *method == Method::GET => {
             Some(("jobs".to_string(), "read".to_string()))
         }
         ["api", "jobs", _, "run"] if *method == Method::POST => {
             Some(("jobs".to_string(), "run".to_string()))
         }
+        // Step 8.4: the outbox — any logged-in user may inspect it
+        // and trigger a delivery pass.
+        ["api", "outbox"] if *method == Method::GET => None,
+        ["api", "outbox", "deliver"] if *method == Method::POST => None,
         ["api", "documents", doc, _, "post"] if *method == Method::POST => {
             Some((doc.to_string(), "post".to_string()))
         }
@@ -348,9 +368,19 @@ fn required_permission(
         ["api", entity, _] if *method == Method::GET => {
             Some((entity.to_string(), "read".to_string()))
         }
+        ["api", entity, _] if *method == Method::PUT => {
+            Some((entity.to_string(), "update".to_string()))
+        }
+        ["api", entity, _] if *method == Method::DELETE => {
+            Some((entity.to_string(), "delete".to_string()))
+        }
         ["ui", "menu"] | ["ui", "dashboard"] => None,
         ["ui", "reports", "stock"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+        }
+        ["ui", "reports", "trial-balance"] => {
+            crate::metadata::accounting_register(schema)
+                .map(|r| (r.name.clone(), "read".to_string()))
         }
         ["ui", "jobs"] if *method == Method::GET => {
             Some(("jobs".to_string(), "read".to_string()))

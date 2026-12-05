@@ -286,6 +286,220 @@ check "unposting the dedup receipt removes 0 info rows" \
 check "stock is back to Laptop 2, Mouse 2 after unposting both test receipts" \
   bash -c "curl -sf $BASE/api/reports/stock | python3 -c \"import sys,json; rows={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert rows=={'Laptop': 2.0, 'Mouse': 2.0}, rows\""
 
+echo "== step 8.1: SQLite tuning + auto-migration =="
+check "PRAGMA journal_mode is WAL" \
+  bash -c "python3 -c \"import sqlite3; assert sqlite3.connect('data.db').execute('PRAGMA journal_mode').fetchone()[0]=='wal'\""
+# synchronous / foreign_keys / busy_timeout are per-connection settings
+# (a fresh connection reads the defaults), so they cannot be read from
+# the DB file. The busy_timeout lock test below proves the after_connect
+# hook runs in the server; this check proves the pragma statements
+# themselves are valid and read back as intended on a live connection.
+check "the four PRAGMA statements are valid and read back correctly" \
+  bash -c "python3 -c \"import sqlite3; c=sqlite3.connect(':memory:'); c.execute('PRAGMA busy_timeout = 5000'); c.execute('PRAGMA foreign_keys = ON'); c.execute('PRAGMA synchronous = NORMAL'); assert c.execute('PRAGMA busy_timeout').fetchone()[0]==5000 and c.execute('PRAGMA foreign_keys').fetchone()[0]==1 and c.execute('PRAGMA synchronous').fetchone()[0]==1\""
+check "busy_timeout: a write waits out a 2s exclusive lock (201, not 'database is locked')" \
+  bash -c "BASE=$BASE python3 - <<'PYEOF'
+import json, os, sqlite3, threading, time, urllib.request
+con = sqlite3.connect('data.db', timeout=5, check_same_thread=False)
+con.execute('BEGIN EXCLUSIVE')
+con.execute('UPDATE catalog_products SET price=price')
+def release():
+    time.sleep(2)
+    con.commit()
+    con.close()
+threading.Thread(target=release).start()
+req = urllib.request.Request(
+    os.environ['BASE'] + '/api/products',
+    data=json.dumps({'code': 'P-LOCK', 'name': 'LockTest', 'price': 1}).encode(),
+    headers={'Content-Type': 'application/json'}, method='POST')
+t0 = time.time()
+with urllib.request.urlopen(req, timeout=10) as r:
+    assert r.status == 201, r.status
+    json.load(r)
+elapsed = time.time() - t0
+assert elapsed >= 1.5, 'write did not wait for the lock'
+print('busy_timeout ok: waited', round(elapsed, 1), 's, then 201')
+PYEOF"
+# Schema-field migration: a DB created with a reduced schema gains the
+# missing column when the server restarts with the full schema.
+mkdir -p /tmp/mig-test && cp schema.yaml /tmp/mig-test/schema.yaml && cp -r scripts /tmp/mig-test/scripts
+python3 -c "s=open('/tmp/mig-test/schema.yaml').read(); s=s.replace('      - { name: phone, type: string }\n',''); open('/tmp/mig-test/schema.yaml','w').write(s)"
+rm -f /tmp/mig-test.db
+DATABASE_URL=sqlite:/tmp/mig-test.db PORT=3005 ./target/debug/meta-erp /tmp/mig-test/schema.yaml > /tmp/mig-test.log 2>&1 &
+MIG_PID=$!
+sleep 2
+MIG_CLIENT=$(curl -sf -X POST http://localhost:3005/api/clients -H 'Content-Type: application/json' -d '{"name":"MigCorp"}' | jget "['id']")
+check "migration setup: client created in the reduced schema" \
+  bash -c "test -n '$MIG_CLIENT'"
+kill $MIG_PID 2>/dev/null || true
+sleep 1
+# Restart with the FULL schema on the same DB: the migration must add
+# the missing phone column (the reduced schema is replaced, not reused).
+cp schema.yaml /tmp/mig-test/schema.yaml
+DATABASE_URL=sqlite:/tmp/mig-test.db PORT=3005 ./target/debug/meta-erp /tmp/mig-test/schema.yaml > /tmp/mig-test2.log 2>&1 &
+MIG_PID=$!
+sleep 2
+check "migration adds the missing phone column" \
+  bash -c "python3 -c \"import sqlite3; cols=[r[1] for r in sqlite3.connect('/tmp/mig-test.db').execute('PRAGMA table_info(catalog_clients)')]; assert 'phone' in cols, cols\""
+check "old client survives the migration" \
+  bash -c "curl -sf http://localhost:3005/api/clients | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert any(r['name']=='MigCorp' for r in rows), rows\""
+check "new client with a phone works after migration" \
+  bash -c "curl -sf -X POST http://localhost:3005/api/clients -H 'Content-Type: application/json' -d '{\"name\":\"Mig2\",\"phone\":\"+123\"}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['phone']=='+123', d\""
+kill $MIG_PID 2>/dev/null || true
+
+echo "== step 8.2: double-entry accounting =="
+check "main server trial balance: Cash -2105, Inventory 3725, Revenue -1620, sums to zero" \
+  bash -c "curl -sf $BASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); by={a['account']: a for a in d['accounts']}; assert by['1010']=={'account':'1010','name':'Cash','debit':1620.0,'credit':3725.0,'balance':-2105.0}, by['1010']; assert by['2910']['balance']==3725.0 and by['4010']['balance']==-1620.0 and d['total_debit']==5345.0 and d['total_credit']==5345.0 and d['total_balance']==0.0, d\""
+rm -f /tmp/meta-erp-ledger.db
+DATABASE_URL=sqlite:/tmp/meta-erp-ledger.db PORT=3006 ./target/debug/meta-erp --seed > /tmp/ledger-test.log 2>&1 &
+LEDGER_PID=$!
+sleep 2
+LBASE=http://localhost:3006
+check "trial balance after seed: Cash -15655, Inventory 20215, Revenue -4560, sums to zero" \
+  bash -c "curl -sf $LBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); by={a['account']: a for a in d['accounts']}; assert by['1010']=={'account':'1010','name':'Cash','debit':4560.0,'credit':20215.0,'balance':-15655.0}, by['1010']; assert by['2910']['balance']==20215.0 and by['4010']['balance']==-4560.0 and d['total_debit']==24775.0 and d['total_credit']==24775.0 and d['total_balance']==0.0, d\""
+LPROD=$(curl -sf $LBASE/api/products | jget "[0]['id']")
+LWH=$(curl -sf $LBASE/api/warehouses | jget "[0]['id']")
+LCLIENT=$(curl -sf $LBASE/api/clients | jget "[1]['id']")
+LSALE=$(curl -sf -X POST $LBASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$LWH\",\"client\":\"$LCLIENT\",\"lines\":[{\"product\":\"$LPROD\",\"quantity\":1,\"price\":1500}]}" | jget "['id']")
+check "sale posts with 1 double entry" \
+  bash -c "curl -sf -X POST $LBASE/api/documents/sales_invoice/$LSALE/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['entries']==1, d\""
+check "trial balance after the sale: Cash debit 6060, Revenue credit 6060, still zero" \
+  bash -c "curl -sf $LBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); by={a['account']: a for a in d['accounts']}; assert by['1010']['debit']==6060.0 and by['4010']['credit']==6060.0 and d['total_balance']==0.0, d\""
+check "unposting the sale removes its 2 ledger rows (removed_ledger=2)" \
+  bash -c "curl -sf -X POST $LBASE/api/documents/sales_invoice/$LSALE/unpost | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['removed_ledger']==2, d\""
+check "trial balance is back to the seed values after unpost" \
+  bash -c "curl -sf $LBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); by={a['account']: a for a in d['accounts']}; assert by['1010']['balance']==-15655.0 and d['total_balance']==0.0, d\""
+check "UI trial balance page shows the accounts and totals" \
+  bash -c "curl -sf $LBASE/ui/reports/trial-balance | grep -q '1010' && curl -sf $LBASE/ui/reports/trial-balance | grep -q 'Cash' && curl -sf $LBASE/ui/reports/trial-balance | grep -q 'Total'"
+check "UI menu has a Trial balance link" \
+  bash -c "curl -sf $LBASE/ui/menu | grep -q 'Trial balance'"
+kill $LEDGER_PID 2>/dev/null || true
+# post_entry validation: a temp config whose sales script uses a bad
+# account, then a bad amount. The server re-reads the script on every
+# post, so editing the file between posts exercises each failure.
+mkdir -p /tmp/acct-test && cp schema.yaml /tmp/acct-test/schema.yaml && cp -r scripts /tmp/acct-test/scripts
+rm -f /tmp/acct-test.db
+DATABASE_URL=sqlite:/tmp/acct-test.db PORT=3007 ./target/debug/meta-erp /tmp/acct-test/schema.yaml > /tmp/acct-test.log 2>&1 &
+ACCT_PID=$!
+sleep 2
+ABASE=http://localhost:3007
+APROD=$(curl -sf -X POST $ABASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-001","name":"Laptop","price":1200}' | jget "['id']")
+ACLIENT=$(curl -sf -X POST $ABASE/api/clients -H 'Content-Type: application/json' -d '{"name":"ACME","phone":"+1"}' | jget "['id']")
+AWH=$(curl -sf -X POST $ABASE/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Main"}' | jget "['id']")
+AREC=$(curl -sf -X POST $ABASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$AWH\",\"supplier\":\"$ACLIENT\",\"lines\":[{\"product\":\"$APROD\",\"quantity\":10,\"price\":1200}]}" | jget "['id']")
+curl -sf -X POST $ABASE/api/documents/goods_receipt/$AREC/post > /dev/null
+ASALE=$(curl -sf -X POST $ABASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$AWH\",\"client\":\"$ACLIENT\",\"lines\":[{\"product\":\"$APROD\",\"quantity\":1,\"price\":1500}]}" | jget "['id']")
+python3 -c "s=open('/tmp/acct-test/scripts/sales_invoice.rhai').read(); s=s.replace('post_entry(\"1010\", \"4010\", total,', 'post_entry(\"9999\", \"4010\", total,'); open('/tmp/acct-test/scripts/sales_invoice.rhai','w').write(s)"
+check "post_entry with an unknown account fails (400), sale stays a draft, stock stays 10" \
+  bash -c "curl -s -X POST $ABASE/api/documents/sales_invoice/$ASALE/post | grep -q 'unknown debit account' && curl -sf $ABASE/api/sales_invoice/$ASALE | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted']==0\" && curl -sf $ABASE/api/reports/stock | python3 -c \"import sys,json; assert json.load(sys.stdin)[0]['balance']==10\""
+python3 -c "s=open('/tmp/acct-test/scripts/sales_invoice.rhai').read(); s=s.replace('post_entry(\"9999\", \"4010\", total,', 'post_entry(\"1010\", \"4010\", 0,'); open('/tmp/acct-test/scripts/sales_invoice.rhai','w').write(s)"
+check "post_entry with amount 0 fails (400)" \
+  bash -c "curl -s -X POST $ABASE/api/documents/sales_invoice/$ASALE/post | grep -q 'positive number'"
+cp scripts/sales_invoice.rhai /tmp/acct-test/scripts/sales_invoice.rhai
+check "restored script posts the sale with 1 double entry" \
+  bash -c "curl -sf -X POST $ABASE/api/documents/sales_invoice/$ASALE/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['posted'] is True and d['entries']==1, d\""
+check "acct-test trial balance: Cash -10500, Inventory 12000, Revenue -1500" \
+  bash -c "curl -sf $ABASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); by={a['account']: a for a in d['accounts']}; assert by['1010']['balance']==-10500.0 and by['2910']['balance']==12000.0 and by['4010']['balance']==-1500.0 and d['total_balance']==0.0, d\""
+kill $ACCT_PID 2>/dev/null || true
+
+echo "== step 8.3: optimistic concurrency + audit trail =="
+check "_version column exists on catalog and document tables" \
+  bash -c "python3 -c \"import sqlite3; c=sqlite3.connect('data.db'); assert '_version' in [r[1] for r in c.execute('PRAGMA table_info(catalog_products)')]; assert '_version' in [r[1] for r in c.execute('PRAGMA table_info(document_goods_receipt)')]\""
+VPROD=$(curl -sf -X POST $BASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-VER","name":"Laptop","price":1200}' | jget "['id']")
+check "a fresh row reads back with _version 1" \
+  bash -c "curl -sf $BASE/api/products/$VPROD | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['_version']==1, d\""
+check "PUT with the right _version updates the row and bumps _version to 2 (partial: price kept)" \
+  bash -c "curl -sf -X PUT $BASE/api/products/$VPROD -H 'Content-Type: application/json' -d '{\"_version\":1,\"name\":\"Laptop Pro\"}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['name']=='Laptop Pro' and d['price']==1200 and d['_version']==2, d\""
+check "PUT with a stale _version is 409 Conflict" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X PUT $BASE/api/products/$VPROD -H 'Content-Type: application/json' -d '{\"_version\":1,\"name\":\"Stale\"}')\" = 409"
+check "PUT without _version is 400" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X PUT $BASE/api/products/$VPROD -H 'Content-Type: application/json' -d '{\"name\":\"NoVer\"}')\" = 400"
+check "PUT on a posted document is 400" \
+  bash -c "curl -sf $BASE/api/goods_receipt/$DOC3 | python3 -c \"import sys,json; v=json.load(sys.stdin)['_version']; print(v)\" > /tmp/doc3ver.txt; test \"\$(curl -s -o /dev/null -w '%{http_code}' -X PUT $BASE/api/goods_receipt/$DOC3 -H 'Content-Type: application/json' -d \"{\\\"_version\\\":\$(cat /tmp/doc3ver.txt),\\\"warehouse\\\":\\\"$WH\\\"}\")\" = 400"
+VSALE=$(curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1500}]}" | jget "['id']")
+check "PUT replaces a draft document's lines (1 -> 2 lines, _version 2)" \
+  bash -c "curl -sf -X PUT $BASE/api/sales_invoice/$VSALE -H 'Content-Type: application/json' -d '{\"_version\":1,\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1500},{\"product\":\"$MOUSE\",\"quantity\":2,\"price\":40}]}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert len(d['lines'])==2 and d['_version']==2, d\""
+check "DELETE a draft document works and it is gone after" \
+  bash -c "curl -sf -X DELETE $BASE/api/sales_invoice/$VSALE | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['deleted'] is True, d\" && test \"\$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/sales_invoice/$VSALE)\" = 404"
+check "DELETE a posted document is 400" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X DELETE $BASE/api/goods_receipt/$DOC3)\" = 400"
+check "DELETE a catalog row works" \
+  bash -c "curl -sf -X DELETE $BASE/api/products/$VPROD | python3 -c \"import sys,json; assert json.load(sys.stdin)['deleted'] is True\" && test \"\$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/products/$VPROD)\" = 404"
+check "audit log: the product has create + update entries with the right diff" \
+  bash -c "curl -sf $BASE/api/audit/products/$VPROD | python3 -c \"import sys,json; es=json.load(sys.stdin); assert len(es)==3, es; u=[e for e in es if e['action']=='update'][0]; c=[e for e in es if e['action']=='create'][0]; d=[e for e in es if e['action']=='delete'][0]; assert u['old_value']['name']=='Laptop' and u['new_value']['name']=='Laptop Pro' and u['new_value']['_version']==2, u; assert c['old_value'] is None and c['new_value']['name']=='Laptop' and c['username'] is None, c; assert d['new_value'] is None and d['old_value']['name']=='Laptop Pro', d\""
+check "audit log: the deleted sale has one delete entry with its lines" \
+  bash -c "curl -sf $BASE/api/audit/sales_invoice/$VSALE | python3 -c \"import sys,json; es=json.load(sys.stdin); ds=[e for e in es if e['action']=='delete']; assert len(ds)==1 and len(ds[0]['old_value']['lines'])==2 and ds[0]['new_value'] is None, es\""
+check "PUT on a register is 400" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X PUT $BASE/api/stock/whatever -H 'Content-Type: application/json' -d '{\"_version\":1}')\" = 400"
+check "PUT on a missing row is 404" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X PUT $BASE/api/products/00000000-0000-0000-0000-000000000000 -H 'Content-Type: application/json' -d '{\"_version\":1,\"name\":\"Ghost\"}')\" = 404"
+# _version migrates onto a table created by v0.2.0 (no _version column).
+rm -f /tmp/meta-erp-old.db
+python3 -c "import sqlite3; c=sqlite3.connect('/tmp/meta-erp-old.db'); c.execute('CREATE TABLE catalog_products (id TEXT PRIMARY KEY, code TEXT, name TEXT, price REAL)'); c.execute(\"INSERT INTO catalog_products VALUES ('old-1', 'P-OLD', 'Old Product', 99)\"); c.commit()"
+DATABASE_URL=sqlite:/tmp/meta-erp-old.db PORT=3008 ./target/debug/meta-erp > /tmp/old-test.log 2>&1 &
+OLD_PID=$!
+sleep 2
+check "_version is added to a v0.2.0 table (auto-migration)" \
+  bash -c "python3 -c \"import sqlite3; cols=[r[1] for r in sqlite3.connect('/tmp/meta-erp-old.db').execute('PRAGMA table_info(catalog_products)')]; assert '_version' in cols, cols\""
+check "the old row reads back with _version 1" \
+  bash -c "curl -sf http://localhost:3008/api/products/old-1 | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['_version']==1 and d['name']=='Old Product', d\""
+kill $OLD_PID 2>/dev/null || true
+
+echo "== step 8.4: transactional outbox + webhook worker =="
+# A temp copy of the webhook-shop example: sales go to a local
+# receiver (good URL), receipts go to a closed port (bad URL).
+rm -f /tmp/webhook-received.jsonl
+mkdir -p /tmp/hook-test && cp -r examples/webhook-shop/* /tmp/hook-test/
+python3 -c "s=open('/tmp/hook-test/schema.yaml').read(); s=s.replace('https://example.com/hooks/sales','http://127.0.0.1:18080/hooks/sales'); s=s.replace('https://example.com/hooks/receipts','http://127.0.0.1:9/hooks/receipts'); open('/tmp/hook-test/schema.yaml','w').write(s)"
+cat > /tmp/webhook-receiver.py <<'PYEOF'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(n).decode()
+        with open('/tmp/webhook-received.jsonl', 'a') as f:
+            f.write(body + '\n')
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'ok')
+    def log_message(self, *a):
+        pass
+HTTPServer(('127.0.0.1', 18080), H).serve_forever()
+PYEOF
+python3 /tmp/webhook-receiver.py > /tmp/receiver.log 2>&1 &
+RECV_PID=$!
+rm -f /tmp/hook-test.db
+DATABASE_URL=sqlite:/tmp/hook-test.db PORT=3009 ./target/debug/meta-erp /tmp/hook-test/schema.yaml > /tmp/hook-test.log 2>&1 &
+HOOK_PID=$!
+sleep 2
+HBASE=http://localhost:3009
+HPROD=$(curl -sf -X POST $HBASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-001","name":"Laptop","price":1200}' | jget "['id']")
+HCLIENT=$(curl -sf -X POST $HBASE/api/clients -H 'Content-Type: application/json' -d '{"name":"ACME","phone":"+1"}' | jget "['id']")
+HWH=$(curl -sf -X POST $HBASE/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Main"}' | jget "['id']")
+HREC=$(curl -sf -X POST $HBASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$HWH\",\"supplier\":\"$HCLIENT\",\"lines\":[{\"product\":\"$HPROD\",\"quantity\":10,\"price\":1200}]}" | jget "['id']")
+check "receipt post queues 1 outbox event (events=1)" \
+  bash -c "curl -sf -X POST $HBASE/api/documents/goods_receipt/$HREC/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['events']==1, d\""
+HSALE=$(curl -sf -X POST $HBASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$HWH\",\"client\":\"$HCLIENT\",\"lines\":[{\"product\":\"$HPROD\",\"quantity\":1,\"price\":1500}]}" | jget "['id']")
+check "sale post queues 1 outbox event (events=1)" \
+  bash -c "curl -sf -X POST $HBASE/api/documents/sales_invoice/$HSALE/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['events']==1, d\""
+check "GET /api/outbox lists 2 pending rows with the right topics" \
+  bash -c "curl -sf $HBASE/api/outbox | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert len(rows)==2 and {r['topic'] for r in rows}=={'goods_receipt.posted','sales_invoice.posted'} and all(r['status']=='pending' and r['attempts']==0 for r in rows), rows\""
+sleep 7
+check "worker delivers the sale event to the receiver (payload intact)" \
+  bash -c "python3 -c \"import json; lines=[json.loads(l) for l in open('/tmp/webhook-received.jsonl')]; assert len(lines)==1 and lines[0]['document']=='sales_invoice' and lines[0]['total']==1500, lines\""
+check "receipt event failed and is scheduled for retry (attempts=1, pending, last_error set)" \
+  bash -c "curl -sf $HBASE/api/outbox | python3 -c \"import sys,json; rows={r['topic']: r for r in json.load(sys.stdin)}; s=rows['sales_invoice.posted']; f=rows['goods_receipt.posted']; assert s['status']=='sent' and f['status']=='pending' and f['attempts']==1 and f['next_attempt_at'] and f['last_error'], rows\""
+HSALE2=$(curl -sf -X POST $HBASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$HWH\",\"client\":\"$HCLIENT\",\"lines\":[{\"product\":\"$HPROD\",\"quantity\":1,\"price\":1500}]}" | jget "['id']")
+curl -sf -X POST $HBASE/api/documents/sales_invoice/$HSALE2/post > /dev/null
+check "manual POST /api/outbox/deliver sends the new event right away (failed row is not due yet)" \
+  bash -c "curl -sf -X POST $HBASE/api/outbox/deliver | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d=={'delivered':1,'failed':0,'pending':1}, d\" && python3 -c \"import json; lines=[json.loads(l) for l in open('/tmp/webhook-received.jsonl')]; assert len(lines)==2, lines\""
+kill $HOOK_PID $RECV_PID 2>/dev/null || true
+# A schema without webhooks: emit_event is a no-op (events=0, empty outbox).
+NOSALE=$(curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$MOUSE\",\"quantity\":1,\"price\":40}]}" | jget "['id']")
+check "main server (no webhooks): post queues 0 events" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/$NOSALE/post | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['events']==0, d\""
+check "main server outbox is empty" \
+  bash -c "curl -sf $BASE/api/outbox | python3 -c \"import sys,json; assert json.load(sys.stdin)==[]\""
+
 echo "== step 7.3: auth + RBAC (rbac-shop example) =="
 rm -f /tmp/meta-erp-rbac.db
 DATABASE_URL=sqlite:/tmp/meta-erp-rbac.db PORT=3004 ./target/debug/meta-erp --seed examples/rbac-shop/schema.yaml > /tmp/rbac-test.log 2>&1 &

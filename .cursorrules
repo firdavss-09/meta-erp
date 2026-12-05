@@ -13,13 +13,27 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
   Iterate `doc.items`, read `stock["item-id|warehouse-id"]`, return movements
   `#{ product, warehouse, quantity }` (`product` = item-dimension value).
   Throw `"Omborda tovar yetarli emas: ..."` on insufficient stock.
+  Totals start as a float (`let total = 0.0;`). Extra functions:
+  `get_latest` / `write_info` (information registers),
+  `post_entry("2910", "1010", amount, "memo")` (double entry — guard with
+  `if total > 0`), `emit_event("sales_invoice.posted", #{...})` (outbox).
 - **Axum 0.8 routes use `{param}`**, never `:param` (it panics at startup).
 - **Rhai Engine/Scope are `!Send`** — evaluate inside a block that ends
-  before any `.await`.
+  before any `.await`. Queues holding `rhai::Map`/`Dynamic` (`write_info`,
+  `post_entry`, `emit_event`) live inside that block; only plain JSON
+  leaves it.
 - **SQL values are always bound parameters**, never interpolated.
 - **Lines tables use `parent_id`** (FK to the document), never `document_id`.
 - **In `--mcp` mode stdout is pure JSON-RPC** — log only to stderr.
-- **After every change run `./smoke-test.sh`** — it must pass (37+ checks).
+- **After every change run `./smoke-test.sh`** — it must pass (135 checks).
+- **Writes are audited** — every create/update/delete (API, UI, MCP) writes
+  `_audit_log` in the same transaction. PUT needs the `_version` just read
+  (stale = 409); posted documents cannot be edited or deleted.
+- **PRAGMAs live in `create_pool`**: `journal_mode = WAL` (persistent, once)
+  and `busy_timeout = 5000` + `foreign_keys = ON` + `synchronous = NORMAL`
+  in the `after_connect` hook (per-connection — do not move them out).
+- **A `Transaction` owned by the function uses `&mut *tx`**; a `&mut
+  Transaction` passed in uses `&mut **tx`.
 
 ## Adding a module (Cash, Payroll, CRM...)
 
@@ -33,8 +47,11 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
 
 - `schema.yaml` — the business model
 - `src/metadata.rs` — schema structs, entity resolution, stock register
-- `src/db.rs` — pool, schema→tables, CRUD, stock report
+- `src/db.rs` — pool (+ PRAGMAs), schema→tables (+ auto-migration), CRUD,
+  stock report, trial balance, audit log
 - `src/posting.rs` — post/unpost transactions + Rhai
+- `src/outbox.rs` — webhook outbox + delivery worker
 - `src/mcp.rs` — MCP server (get_schema, list_records,
-  create_and_post_document, get_stock_balance)
-- `examples/` — retail-shop and service-center configs to copy from
+  create_and_post_document, get_stock_balance, get_latest_record)
+- `examples/` — retail-shop, service-center, rbac-shop, webhook-shop
+  configs to copy from

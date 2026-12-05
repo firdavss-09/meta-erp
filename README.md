@@ -2,7 +2,7 @@
 
 # meta-erp
 
-### A ~5 MB, zero-dependency, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
+### A ~6.5 MB, zero-dependency, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -47,7 +47,7 @@ cargo run -- --seed
 |  | 1C:Enterprise | Odoo | Heavy ERPs | **meta-erp** |
 |---|---|---|---|---|
 | Setup | Server + DB + licenses | Server + PostgreSQL + Docker | Weeks of consultants | **One binary, `./meta-erp --seed`** |
-| Size | Hundreds of MB | Hundreds of MB | GBs | **~5 MB** |
+| Size | Hundreds of MB | Hundreds of MB | GBs | **~6.5 MB** |
 | License | Proprietary, expensive | Open Core (paid modules) | Proprietary | **MIT** |
 | Business logic | Built-in language | Python modules | Custom code | **YAML metadata + Rhai scripts** |
 | Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file** |
@@ -161,6 +161,66 @@ registers:
   /api/registers/price_history/latest?product=<id>` — or ask the AI,
   which has a `get_latest_record` MCP tool for the same thing.
 
+## Production hardening (v0.3.0)
+
+**SQLite tuning & auto-migration** — on connect the engine sets
+`journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`
+and `foreign_keys = ON` (WAL is persistent; the other three are set on
+every pool connection). A field added to `schema.yaml` later appears in
+an existing database automatically: startup compares
+`PRAGMA table_info` with the schema and `ALTER TABLE ... ADD COLUMN`s
+the missing columns — no manual migration, no data loss.
+
+**Double-entry accounting** — declare a chart of accounts and a
+register with `type: accounting`:
+
+```yaml
+chart_of_accounts:
+  - { code: "1010", name: Cash }
+  - { code: "2910", name: Inventory }
+  - { code: "4010", name: Revenue }
+
+registers:
+  - name: general_ledger
+    type: accounting
+    dimensions:
+      - { name: account, type: string }
+    resources:
+      - { name: debit, type: number }
+      - { name: credit, type: number }
+```
+
+A posting script writes with `post_entry("2910", "1010", amount,
+"memo")` — one debit row and one credit row, in the same transaction,
+tagged with the source document (unposting removes them). Unknown
+accounts and non-positive amounts fail the posting (400) and roll it
+back. `GET /api/reports/trial-balance` returns per-account debit,
+credit and balance (they always sum to zero), with a matching UI page.
+
+**Optimistic concurrency & audit trail** — every catalog and document
+row carries `_version` (INTEGER, starts at 1; added to old tables by
+the auto-migration). `PUT /api/{entity}/{id}` requires the `_version`
+the client read: a stale version is `409 Conflict`, a match updates
+the row (only the fields present in the body change) and bumps
+`_version` by 1. Posted documents cannot be edited or deleted (unpost
+them first). Every create, update and delete — via the API, the UI
+forms or MCP — writes a row to `_audit_log` (user, time, action, JSON
+diff `old_value` vs `new_value`); `GET /api/audit/{entity}/{id}`
+reads one row's trail, newest first.
+
+**Transactional outbox & webhooks** — declare `webhooks:` in
+`schema.yaml` (`event` + `url`; event `"*"` matches all). A posting
+script calls `emit_event("sales_invoice.posted", #{...})` — the event
+is written to `_outbox` inside the same transaction as the posting, so
+a rolled-back posting emits nothing and a committed one never loses
+its event. A background worker polls the outbox every 5 s and POSTs
+each pending event as JSON to its webhook URL (reqwest + pure-Rust
+rustls, no OpenSSL at runtime). A 2xx marks it `sent`; any failure
+increments `attempts`, records `last_error` and retries with backoff
+(30 s × attempts, capped at 1 h). `GET /api/outbox` lists the rows;
+`POST /api/outbox/deliver` runs one pass right now. See
+`examples/webhook-shop/` (sales → one URL, receipts → another).
+
 ## Features
 
 - **Schema-driven** — catalogs, documents, registers and lines are defined
@@ -204,13 +264,29 @@ registers:
   or a `script` job (a read-only Rhai script, e.g. low-stock check).
   Every run is recorded in `_job_runs` and visible in the UI's
   **Scheduled jobs** page; `GET /api/jobs`, `POST /api/jobs/<name>/run`.
+- **Double-entry accounting** — a chart of accounts + a
+  `type: accounting` register; posting scripts write with
+  `post_entry(debit, credit, amount, memo)`; `GET
+  /api/reports/trial-balance` (balances always sum to zero).
+- **Optimistic concurrency & audit trail** — `_version` on every
+  catalog/document row; `PUT` needs the version just read (stale =
+  `409 Conflict`); every create/update/delete lands in `_audit_log`
+  with a JSON diff (`GET /api/audit/{entity}/{id}`).
+- **Transactional outbox & webhooks** — `emit_event(topic, payload)`
+  in posting scripts; the outbox worker POSTs each event to the
+  subscribed webhook URLs with retry + backoff (`GET /api/outbox`,
+  `POST /api/outbox/deliver`).
+- **SQLite production tuning** — WAL + `synchronous = NORMAL` +
+  `busy_timeout = 5000` + `foreign_keys = ON`; new schema fields
+  migrate onto existing databases automatically.
 - **Real-world templates** — `examples/retail-shop` (with customer
   returns), `examples/service-center` (spare parts; its register's item
-  dimension is `part`, proving the engine is generic) and
+  dimension is `part`, proving the engine is generic),
   `examples/rbac-shop` (roles + jobs enabled: admin/admin and
-  cashier/cashier).
+  cashier/cashier) and `examples/webhook-shop` (sales and receipts
+  posted to two webhook URLs).
 - **Demo data** — `--seed` fills an empty database with a small shop.
-- **Tiny** — ~5 MB release binary, zero external dependencies.
+- **Tiny** — ~6.5 MB release binary, zero external dependencies.
 
 ## AI & MCP Integration
 
@@ -253,7 +329,7 @@ pure Rust, JSON-RPC 2.0, no extra dependencies:
 
 | Tool | Description |
 |---|---|
-| `get_schema` | Learn the business model (catalogs, documents, registers, enums) |
+| `get_schema` | Learn the business model (catalogs, documents, registers, enums, chart of accounts) |
 | `list_records` | Read any catalog/document (resolves names to IDs) |
 | `create_and_post_document` | Create + post a document in one call |
 | `get_stock_balance` | Current balances per product × warehouse |
@@ -285,9 +361,15 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 | `GET /api/{entity}` | All rows as JSON (case-insensitive) |
 | `GET /api/{entity}/{id}` | One row; documents include `lines` |
 | `POST /api/{entity}` | Insert a row (documents accept `"lines": [...]`; information registers accept direct writes) |
+| `PUT /api/{entity}/{id}` | Update a row (partial: only the fields in the body change); `_version` is required — stale version is `409 Conflict` |
+| `DELETE /api/{entity}/{id}` | Delete a catalog row or a draft document (posted documents: unpost first) |
+| `GET /api/audit/{entity}/{id}` | The audit trail of one row (newest first: action, user, time, JSON diff) |
 | `POST /api/documents/{doc}/{id}/post` | Post: run the Rhai script, write movements, mark posted |
 | `POST /api/documents/{doc}/{id}/unpost` | Unpost: delete the document's movements, mark draft |
 | `GET /api/reports/stock` | Current balances (`SUM(quantity)` by item × warehouse) |
+| `GET /api/reports/trial-balance` | Per-account debit, credit and balance (balances sum to zero) |
+| `GET /api/outbox` | The outbox rows, newest first |
+| `POST /api/outbox/deliver` | Run one webhook delivery pass now (`{delivered, failed, pending}`) |
 | `GET /api/registers/{name}/latest?{dimension}={value}` | Newest record of an information register for the filter |
 | `GET /api/schema` | The loaded metadata as JSON |
 | `POST /api/login` | Log in: `{"username", "password"}` → `{token, username, role}` |
@@ -302,8 +384,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (92 checks) — must pass
-cargo build --release        # ~5 MB binary
+./smoke-test.sh              # full end-to-end suite (135 checks) — must pass
+cargo build --release        # ~6.5 MB binary
 ```
 
 The rules for adding a new business module (Cash, Payroll, CRM) live in

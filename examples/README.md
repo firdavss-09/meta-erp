@@ -1,6 +1,6 @@
 # examples/ — ready business configurations
 
-Three complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
+Four complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
 — copy one as the starting point for a new business, or run it as-is:
 
 | Config | What it is | Interesting bit |
@@ -8,6 +8,7 @@ Three complete configs. Each is a `schema.yaml` + `scripts/*.rhai` + README
 | [retail-shop/](retail-shop/) | Small shop + warehouse | Adds a third document: **customer return** (stock back in) |
 | [service-center/](service-center/) | Service/repair center + spare parts | The stock register's item dimension is **`part`**, not `product` — the engine is generic |
 | [rbac-shop/](rbac-shop/) | Same shop, with **roles + jobs** | RBAC (`admin` / `cashier`) and scheduled jobs (hourly backup, low-stock check every 5 s for the demo) |
+| [webhook-shop/](webhook-shop/) | Same shop, with **webhooks** | `emit_event` in the posting scripts + a `webhooks:` block: sales go to one URL, receipts to another; the outbox worker POSTs each event with retry + backoff |
 
 ## Run one
 

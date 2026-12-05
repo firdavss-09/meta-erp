@@ -5,6 +5,7 @@ mod error;
 mod jobs;
 mod mcp;
 mod metadata;
+mod outbox;
 mod posting;
 mod seed;
 mod ui;
@@ -111,6 +112,11 @@ async fn main() -> anyhow::Result<()> {
         scripts_dir,
         sessions: auth::new_sessions(),
         database_path,
+        // Step 8.4: the webhook worker's HTTP client (10 s per attempt).
+        http: reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new()),
     };
 
     let app = Router::new()
@@ -123,6 +129,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/schema", get(schema_handler))
         // Step 3: posting + stock report. Step 4.1: unposting.
         .route("/api/reports/stock", get(api::stock_report))
+        // Step 8.2: trial balance (double-entry ledger).
+        .route("/api/reports/trial-balance", get(api::trial_balance))
+        // Step 8.4: the transactional outbox.
+        .route("/api/outbox", get(api::list_outbox))
+        .route("/api/outbox/deliver", post(api::deliver_outbox_now))
         // Step 7.2: latest record of an information register.
         .route("/api/registers/{name}/latest", get(api::latest_register_row))
         // Step 7.4: scheduled jobs.
@@ -138,12 +149,20 @@ async fn main() -> anyhow::Result<()> {
         )
         // Step 2: dynamic CRUD — one handler for every entity in schema.yaml.
         .route("/api/{entity}", get(api::list_entities).post(api::create_entity))
-        .route("/api/{entity}/{id}", get(api::get_entity))
+        .route(
+            "/api/{entity}/{id}",
+            get(api::get_entity)
+                .put(api::update_entity)
+                .delete(api::delete_entity),
+        )
+        // Step 8.3: the audit trail of one row.
+        .route("/api/audit/{entity}/{id}", get(api::get_audit))
         // Step 2: auto-generated HTMX UI fragments. Step 4.2: line rows.
         // Step 5.2: dashboard. Step 7.4: jobs page.
         .route("/ui/menu", get(ui::menu))
         .route("/ui/dashboard", get(ui::dashboard_fragment))
         .route("/ui/reports/stock", get(ui::stock_report_fragment))
+        .route("/ui/reports/trial-balance", get(ui::trial_balance_fragment))
         .route("/ui/jobs", get(ui::jobs_fragment))
         .route("/ui/jobs/{name}/run", post(ui::run_job_form))
         .route("/ui/{entity}/line-row", get(ui::line_row))
@@ -165,6 +184,16 @@ async fn main() -> anyhow::Result<()> {
             auth::auth_middleware,
         ))
         .with_state(state.clone());
+
+    // Step 8.4: the webhook worker (web mode only, only when the
+    // schema subscribes to at least one event).
+    if !state.schema.webhooks.is_empty() {
+        tracing::info!(
+            "Webhooks: {} subscription(s) — outbox worker polling every 5 s",
+            state.schema.webhooks.len()
+        );
+        outbox::spawn_outbox_worker(state.clone());
+    }
 
     // Step 7.4: background jobs (web mode only).
     if !state.schema.jobs.is_empty() {
@@ -197,6 +226,7 @@ async fn schema_handler(State(state): State<api::ApiState>) -> Json<serde_json::
         "documents": state.schema.documents,
         "registers": state.schema.registers,
         "enums": state.schema.enums,
+        "chart_of_accounts": state.schema.chart_of_accounts,
     }))
 }
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use crate::db;
 use crate::error::ApiError;
 use crate::metadata::{EntityKind, RegisterType, Schema};
-use crate::values::{coerce_fields, validate_enum_fields, DynValue};
+use crate::values::{coerce_fields, coerce_json, validate_enum_fields, DynValue};
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -24,6 +24,9 @@ pub struct ApiState {
     pub sessions: crate::auth::Sessions,
     /// SQLite file path (from DATABASE_URL), for the backup job.
     pub database_path: String,
+    /// HTTP client for the outbox worker (step 8.4): POSTs webhook
+    /// events. 10 s timeout per delivery attempt.
+    pub http: reqwest::Client,
 }
 
 // ---------------------------------------------------------------------------
@@ -65,8 +68,11 @@ pub async fn get_entity(
 /// Information registers also accept direct writes (optional "date"
 /// is the record's period; default now). Accumulation registers are
 /// still written only by document posting.
+/// The row, its lines and the audit entry (step 8.3) are written in
+/// ONE transaction: a failed line never leaves a bare header behind.
 pub async fn create_entity(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
     Json(body): Json<JsonValue>,
 ) -> Result<(StatusCode, Json<JsonValue>), ApiError> {
@@ -75,7 +81,28 @@ pub async fn create_entity(
     let obj = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
+    let username = auth.username().map(|s| s.to_string());
+    let mut tx = state.pool.begin().await?;
+    let result = create_in_tx(&state, &mut tx, &entity, obj, username.as_deref()).await;
+    match result {
+        Ok(created) => {
+            tx.commit().await?;
+            Ok((StatusCode::CREATED, Json(created)))
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
 
+async fn create_in_tx(
+    state: &ApiState,
+    tx: &mut db::Tx<'_>,
+    entity: &crate::metadata::EntityDef,
+    obj: &serde_json::Map<String, JsonValue>,
+    username: Option<&str>,
+) -> Result<JsonValue, ApiError> {
     if entity.kind == EntityKind::Register {
         if entity.register_type != RegisterType::Information {
             return Err(ApiError::bad_request(
@@ -96,18 +123,20 @@ pub async fn create_entity(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         db::insert_register_row(
-            &state.pool,
-            &entity,
+            &mut **tx,
+            entity,
             &id,
             &fields,
             None,
             date.as_deref(),
         )
         .await?;
-        let created = db::get_row(&state.pool, &entity, &id)
+        let created = db::get_row(&mut **tx, entity, &id)
             .await?
             .ok_or_else(|| ApiError::internal("created row vanished"))?;
-        return Ok((StatusCode::CREATED, Json(created)));
+        db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created))
+            .await?;
+        return Ok(created);
     }
 
     // Coerce header fields by schema type; reject unknown keys.
@@ -146,12 +175,274 @@ pub async fn create_entity(
         }
     }
 
-    db::insert_row(&state.pool, &entity, &id, &fields, date.as_deref()).await?;
+    db::insert_row(&mut **tx, entity, &id, &fields, date.as_deref()).await?;
     for (i, line_fields) in lines.iter().enumerate() {
-        db::insert_line(&state.pool, &entity, &id, i as i64, line_fields).await?;
+        db::insert_line(&mut **tx, entity, &id, i as i64, line_fields).await?;
     }
-    let created = get_entity(State(state.clone()), Path((entity_name, id))).await?;
-    Ok((StatusCode::CREATED, created))
+    let created = read_full_row(tx, entity, &id)
+        .await?
+        .ok_or_else(|| ApiError::internal("created row vanished"))?;
+    db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created)).await?;
+    Ok(created)
+}
+
+/// Read a row the way GET /api/{entity}/{id} returns it: the header
+/// plus its lines for documents. Used inside transactions, so the
+/// audit trail sees exactly what was written. None when the row does
+/// not exist. Shared with the UI form handlers (same audit trail).
+pub(crate) async fn read_full_row(
+    tx: &mut db::Tx<'_>,
+    entity: &crate::metadata::EntityDef,
+    id: &str,
+) -> Result<Option<JsonValue>, ApiError> {
+    let Some(mut row) = db::get_row(&mut **tx, entity, id).await? else {
+        return Ok(None);
+    };
+    if entity.kind == EntityKind::Document {
+        let lines = db::get_lines(&mut **tx, entity, id).await?;
+        if let JsonValue::Object(map) = &mut row {
+            map.insert("lines".to_string(), JsonValue::Array(lines));
+        }
+    }
+    Ok(Some(row))
+}
+
+// ---------------------------------------------------------------------------
+// Step 8.3 — optimistic concurrency (PUT) + delete + the audit trail.
+// ---------------------------------------------------------------------------
+
+/// PUT /api/{entity}/{id} — update a catalog row or a document header.
+/// Only the fields present in the body change; `_version` is required
+/// and must match the row's current version, or the request fails with
+/// 409 Conflict (someone else changed the row first). A successful
+/// update bumps `_version` by 1. Posted documents cannot be edited
+/// (unpost them first). A `lines` array replaces the whole tabular
+/// section. Registers are not updated by hand.
+pub async fn update_entity(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
+    Path((entity_name, id)): Path<(String, String)>,
+    Json(body): Json<JsonValue>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    if entity.kind == EntityKind::Register {
+        return Err(ApiError::bad_request(
+            "registers are written by document posting, not by hand",
+        ));
+    }
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
+    if obj.contains_key("posted") {
+        return Err(ApiError::bad_request(
+            "use /post or /unpost to change the posted state",
+        ));
+    }
+    let expected_version = obj
+        .get("_version")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| {
+            ApiError::bad_request("missing _version: read the row first (optimistic concurrency)")
+        })?;
+    if entity.kind == EntityKind::Catalog && obj.contains_key("date") {
+        return Err(ApiError::bad_request("only documents have a date"));
+    }
+    // Partial update: only the fields present in the body change.
+    // (A full-replacement PUT would wipe every field the client did
+    // not send — a partial body must never do that.)
+    let mut fields: Vec<(String, DynValue)> = vec![];
+    for field in &entity.fields {
+        if let Some(v) = obj.get(&field.name) {
+            let value = coerce_json(field.field_type, v)
+                .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
+            fields.push((field.name.clone(), value));
+        }
+    }
+    for key in obj.keys() {
+        if ["id", "_version", "lines", "date"].contains(&key.as_str()) {
+            continue;
+        }
+        if !entity.fields.iter().any(|f| &f.name == key) {
+            return Err(ApiError::bad_request(format!("unknown field '{}'", key)));
+        }
+    }
+    validate_enum_fields(&state.schema, &entity.fields, &fields)
+        .map_err(ApiError::bad_request)?;
+    // A `lines` array replaces the whole tabular section.
+    let mut new_lines: Option<Vec<Vec<(String, DynValue)>>> = None;
+    if let Some(JsonValue::Array(arr)) = obj.get("lines") {
+        if entity.kind != EntityKind::Document {
+            return Err(ApiError::bad_request("only documents have lines"));
+        }
+        let mut lines: Vec<Vec<(String, DynValue)>> = vec![];
+        for (i, item) in arr.iter().enumerate() {
+            let line_obj = item
+                .as_object()
+                .ok_or_else(|| ApiError::bad_request(format!("lines[{}] must be an object", i)))?;
+            let line_fields = coerce_fields(&entity.lines, line_obj, &[])
+                .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
+            validate_enum_fields(&state.schema, &entity.lines, &line_fields)
+                .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
+            lines.push(line_fields);
+        }
+        new_lines = Some(lines);
+    }
+    let date_update: Option<String> = if entity.kind == EntityKind::Document {
+        obj.get("date").and_then(|v| v.as_str()).map(|s| s.to_string())
+    } else {
+        None
+    };
+
+    let username = auth.username().map(|s| s.to_string());
+    let mut tx = state.pool.begin().await?;
+    let result = update_in_tx(
+        &mut tx,
+        &entity,
+        &id,
+        fields,
+        date_update,
+        new_lines,
+        expected_version,
+        username.as_deref(),
+    )
+    .await;
+    match result {
+        Ok(updated) => {
+            tx.commit().await?;
+            Ok(Json(updated))
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+async fn update_in_tx(
+    tx: &mut db::Tx<'_>,
+    entity: &crate::metadata::EntityDef,
+    id: &str,
+    mut fields: Vec<(String, DynValue)>,
+    date_update: Option<String>,
+    new_lines: Option<Vec<Vec<(String, DynValue)>>>,
+    expected_version: i64,
+    username: Option<&str>,
+) -> Result<JsonValue, ApiError> {
+    let old = read_full_row(tx, entity, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+    if entity.kind == EntityKind::Document
+        && old.get("posted").and_then(|v| v.as_i64()).unwrap_or(0) != 0
+    {
+        return Err(ApiError::bad_request(
+            "cannot edit a posted document — unpost it first",
+        ));
+    }
+    if let Some(d) = date_update {
+        fields.push(("date".to_string(), DynValue::Text(d)));
+    }
+    let updated = db::update_row(&mut **tx, entity, id, &fields, expected_version).await?;
+    if !updated {
+        return Err(ApiError::conflict(format!(
+            "{} '{}' was changed by someone else (expected _version {}, read it again)",
+            entity.name, id, expected_version
+        )));
+    }
+    if let Some(lines) = new_lines {
+        sqlx::query(&format!(
+            "DELETE FROM {} WHERE parent_id = ?",
+            entity.lines_table()
+        ))
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        for (i, line_fields) in lines.iter().enumerate() {
+            db::insert_line(&mut **tx, entity, id, i as i64, line_fields).await?;
+        }
+    }
+    let new = read_full_row(tx, entity, id)
+        .await?
+        .ok_or_else(|| ApiError::internal("updated row vanished"))?;
+    db::audit_log(&mut **tx, &entity.name, id, "update", username, Some(&old), Some(&new)).await?;
+    Ok(new)
+}
+
+/// DELETE /api/{entity}/{id} — delete a catalog row or a draft
+/// document (posted documents cannot be deleted — unpost them first).
+/// A document's lines go with it. Registers are not deleted by hand.
+pub async fn delete_entity(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
+    Path((entity_name, id)): Path<(String, String)>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    if entity.kind == EntityKind::Register {
+        return Err(ApiError::bad_request(
+            "registers are written by document posting, not by hand",
+        ));
+    }
+    let username = auth.username().map(|s| s.to_string());
+    let mut tx = state.pool.begin().await?;
+    let result = delete_in_tx(&state, &mut tx, &entity, &id, username.as_deref()).await;
+    match result {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(Json(json!({ "deleted": true, "id": id })))
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+async fn delete_in_tx(
+    _state: &ApiState,
+    tx: &mut db::Tx<'_>,
+    entity: &crate::metadata::EntityDef,
+    id: &str,
+    username: Option<&str>,
+) -> Result<(), ApiError> {
+    let old = read_full_row(tx, entity, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+    if entity.kind == EntityKind::Document
+        && old.get("posted").and_then(|v| v.as_i64()).unwrap_or(0) != 0
+    {
+        return Err(ApiError::bad_request(
+            "cannot delete a posted document — unpost it first",
+        ));
+    }
+    if entity.kind == EntityKind::Document {
+        sqlx::query(&format!(
+            "DELETE FROM {} WHERE parent_id = ?",
+            entity.lines_table()
+        ))
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query(&format!("DELETE FROM {} WHERE id = ?", entity.table()))
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    db::audit_log(&mut **tx, &entity.name, id, "delete", username, Some(&old), None).await?;
+    Ok(())
+}
+
+/// GET /api/audit/{entity}/{id} — the audit trail of one row, newest
+/// first (step 8.3). Each entry has action, username, time and the
+/// JSON diff (old_value vs new_value).
+pub async fn get_audit(
+    State(state): State<ApiState>,
+    Path((entity_name, id)): Path<(String, String)>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    let entries = db::audit_entries(&state.pool, &entity.name, &id).await?;
+    Ok(Json(json!(entries)))
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +479,37 @@ pub async fn unpost_document(
 pub async fn stock_report(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
     let rows = db::stock_report(&state.pool, &state.schema).await?;
     Ok(Json(json!(rows)))
+}
+
+/// GET /api/reports/trial-balance — per-account debit, credit and
+/// balance from the general ledger (step 8.2). The balances sum to
+/// zero. 400 when the schema has no accounting register.
+pub async fn trial_balance(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
+    let rows = db::trial_balance(&state.pool, &state.schema).await?;
+    Ok(Json(rows))
+}
+
+// ---------------------------------------------------------------------------
+// Step 8.4 — the transactional outbox.
+// ---------------------------------------------------------------------------
+
+/// GET /api/outbox — the outbox rows, newest first (step 8.4).
+pub async fn list_outbox(State(state): State<ApiState>) -> Result<Json<JsonValue>, ApiError> {
+    let rows = crate::outbox::list_outbox(&state, 50).await?;
+    Ok(Json(crate::outbox::outbox_json(rows)))
+}
+
+/// POST /api/outbox/deliver — run one delivery pass right now and
+/// report what happened (step 8.4).
+pub async fn deliver_outbox_now(
+    State(state): State<ApiState>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let (delivered, failed, pending) = crate::outbox::deliver_pending(&state).await;
+    Ok(Json(json!({
+        "delivered": delivered,
+        "failed": failed,
+        "pending": pending,
+    })))
 }
 
 /// GET /api/registers/{name}/latest?{dimension}={value}... — the newest

@@ -84,6 +84,15 @@ pub async fn menu(
             "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/reports/stock\" hx-target=\"#content\">Stock balances</a>",
         );
     }
+    // Step 8.2: trial balance, only when the schema has a ledger.
+    let ledger_name = crate::metadata::accounting_register(schema).map(|r| r.name.clone());
+    if let Some(ledger) = ledger_name {
+        if auth.can(schema, &ledger, "read") {
+            reports.push_str(
+                "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/reports/trial-balance\" hx-target=\"#content\">Trial balance</a>",
+            );
+        }
+    }
     if auth.can(schema, "jobs", "read") {
         reports.push_str(
             "<a href=\"#\" class=\"block px-2 py-1 rounded hover:bg-slate-100\" hx-get=\"/ui/jobs\" hx-target=\"#content\">Scheduled jobs</a>",
@@ -432,10 +441,11 @@ fn parse_form_lines(
 /// Documents open their detail view (so lines can be added); others show the list.
 pub async fn create_entity_form(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
-    match create_entity_form_inner(&state, &entity_name, form).await {
+    match create_entity_form_inner(&state, &entity_name, form, auth.username()).await {
         Ok(html) => Html(html),
         Err(e) => err_html(&e.message),
     }
@@ -445,9 +455,38 @@ async fn create_entity_form_inner(
     state: &ApiState,
     entity_name: &str,
     form: HashMap<String, String>,
+    username: Option<&str>,
 ) -> Result<String, ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+    // The row, its lines and the audit entry (step 8.3) are written in
+    // one transaction, like the API create.
+    let mut tx = state.pool.begin().await?;
+    let result = create_form_in_tx(state, &mut tx, &entity, &form, username).await;
+    let id = match result {
+        Ok(id) => {
+            tx.commit().await?;
+            id
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    };
+    if entity.kind == EntityKind::Document {
+        entity_detail_inner(state, &entity_name, &id).await
+    } else {
+        entity_fragment_inner(state, &entity_name).await
+    }
+}
+
+async fn create_form_in_tx(
+    state: &ApiState,
+    tx: &mut db::Tx<'_>,
+    entity: &EntityDef,
+    form: &HashMap<String, String>,
+    username: Option<&str>,
+) -> Result<String, ApiError> {
     if entity.kind == EntityKind::Register {
         if entity.register_type != crate::metadata::RegisterType::Information {
             return Err(ApiError::bad_request(
@@ -465,8 +504,13 @@ async fn create_entity_form_inner(
         crate::values::validate_enum_fields(&state.schema, &entity.fields, &fields)
             .map_err(ApiError::bad_request)?;
         let id = uuid::Uuid::new_v4().to_string();
-        db::insert_register_row(&state.pool, &entity, &id, &fields, None, None).await?;
-        return entity_fragment_inner(state, &entity_name).await;
+        db::insert_register_row(&mut **tx, entity, &id, &fields, None, None).await?;
+        let created = db::get_row(&mut **tx, entity, &id)
+            .await?
+            .ok_or_else(|| ApiError::internal("created row vanished"))?;
+        db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created))
+            .await?;
+        return Ok(id);
     }
     let mut fields: Vec<(String, DynValue)> = vec![];
     for field in &entity.fields {
@@ -479,25 +523,24 @@ async fn create_entity_form_inner(
         .map_err(ApiError::bad_request)?;
     let id = uuid::Uuid::new_v4().to_string();
     let date = form.get("date").map(|s| s.as_str());
-    db::insert_row(&state.pool, &entity, &id, &fields, date).await?;
+    db::insert_row(&mut **tx, entity, &id, &fields, date).await?;
 
     // Lines entered in the creation form itself (step 4.2).
     if entity.kind == EntityKind::Document {
-        let lines = parse_form_lines(&form, &entity)?;
+        let lines = parse_form_lines(form, entity)?;
         for line_fields in &lines {
             crate::values::validate_enum_fields(&state.schema, &entity.lines, line_fields)
                 .map_err(ApiError::bad_request)?;
         }
         for (i, line_fields) in lines.iter().enumerate() {
-            db::insert_line(&state.pool, &entity, &id, i as i64, line_fields).await?;
+            db::insert_line(&mut **tx, entity, &id, i as i64, line_fields).await?;
         }
     }
-
-    if entity.kind == EntityKind::Document {
-        entity_detail_inner(state, &entity_name, &id).await
-    } else {
-        entity_fragment_inner(state, &entity_name).await
-    }
+    let created = crate::api::read_full_row(tx, entity, &id)
+        .await?
+        .ok_or_else(|| ApiError::internal("created row vanished"))?;
+    db::audit_log(&mut **tx, &entity.name, &id, "create", username, None, Some(&created)).await?;
+    Ok(id)
 }
 
 /// GET /ui/{entity}/{id} — detail view (documents: header + lines + add-line form).
@@ -594,10 +637,11 @@ async fn add_line_form_html(
 /// POST /ui/{entity}/{id}/lines — add one document line, refresh the detail view.
 pub async fn add_line_form(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
-    match add_line_form_inner(&state, &entity_name, &id, form).await {
+    match add_line_form_inner(&state, &entity_name, &id, form, auth.username()).await {
         Ok(html) => Html(html),
         Err(e) => err_html(&e.message),
     }
@@ -608,17 +652,12 @@ async fn add_line_form_inner(
     entity_name: &str,
     id: &str,
     form: HashMap<String, String>,
+    username: Option<&str>,
 ) -> Result<String, ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     if entity.kind != EntityKind::Document {
         return Err(ApiError::bad_request("only documents have lines"));
-    }
-    let header = db::get_row(&state.pool, &entity, id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("document not found"))?;
-    if header.get("posted").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
-        return Err(ApiError::bad_request("cannot edit a posted document"));
     }
     let mut fields: Vec<(String, DynValue)> = vec![];
     for field in &entity.lines {
@@ -629,8 +668,42 @@ async fn add_line_form_inner(
     }
     crate::values::validate_enum_fields(&state.schema, &entity.lines, &fields)
         .map_err(ApiError::bad_request)?;
-    let line_no = db::next_line_no(&state.pool, &entity, id).await?;
-    db::insert_line(&state.pool, &entity, id, line_no, &fields).await?;
+    // The line and the audit entry (step 8.3) go in one transaction.
+    let mut tx = state.pool.begin().await?;
+    let result: Result<(), ApiError> = async {
+        let old = crate::api::read_full_row(&mut tx, &entity, id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("document not found"))?;
+        if old.get("posted").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+            return Err(ApiError::bad_request("cannot edit a posted document"));
+        }
+        let line_no = db::next_line_no(&mut *tx, &entity, id).await?;
+        db::insert_line(&mut *tx, &entity, id, line_no, &fields).await?;
+        let new = crate::api::read_full_row(&mut tx, &entity, id)
+            .await?
+            .ok_or_else(|| ApiError::internal("document vanished"))?;
+        db::audit_log(
+            &mut *tx,
+            &entity.name,
+            id,
+            "update",
+            username,
+            Some(&old),
+            Some(&new),
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            tx.commit().await?;
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    }
     entity_detail_inner(state, &entity_name, id).await
 }
 
@@ -790,6 +863,57 @@ pub async fn stock_report_fragment(State(state): State<ApiState>) -> Html<String
             Html(s)
         }
         Ok(_) => err_html("unexpected report shape"),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+/// GET /ui/reports/trial-balance — the trial balance as an HTML table
+/// (step 8.2): account, debit, credit, balance, plus totals.
+pub async fn trial_balance_fragment(State(state): State<ApiState>) -> Html<String> {
+    match crate::api::trial_balance(State(state.clone())).await {
+        Ok(Json(report)) => {
+            let accounts = report
+                .get("accounts")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut s = String::from(
+                "<h2 class=\"text-lg font-semibold mb-3\">Trial balance</h2>\
+                 <div class=\"overflow-x-auto bg-white rounded shadow\"><table class=\"min-w-full text-sm\">\
+                 <thead><tr class=\"bg-slate-50 text-left\">\
+                 <th class=\"px-3 py-2\">Account</th><th class=\"px-3 py-2\">Name</th><th class=\"px-3 py-2\">Debit</th><th class=\"px-3 py-2\">Credit</th><th class=\"px-3 py-2\">Balance</th>\
+                 </tr></thead><tbody>",
+            );
+            if accounts.is_empty() {
+                s.push_str("<tr><td colspan=\"5\" class=\"px-3 py-4 text-center text-slate-400\">No ledger entries yet</td></tr>");
+            }
+            for row in &accounts {
+                let account = row.get("account").and_then(|v| v.as_str()).unwrap_or("?");
+                let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let debit = row.get("debit").cloned().unwrap_or(JsonValue::Null);
+                let credit = row.get("credit").cloned().unwrap_or(JsonValue::Null);
+                let balance = row.get("balance").cloned().unwrap_or(JsonValue::Null);
+                s.push_str(&format!(
+                    "<tr class=\"border-t\"><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td></tr>",
+                    esc(account),
+                    esc(name),
+                    esc(&debit.to_string()),
+                    esc(&credit.to_string()),
+                    esc(&balance.to_string())
+                ));
+            }
+            let total_debit = report.get("total_debit").cloned().unwrap_or(JsonValue::Null);
+            let total_credit = report.get("total_credit").cloned().unwrap_or(JsonValue::Null);
+            let total_balance = report.get("total_balance").cloned().unwrap_or(JsonValue::Null);
+            s.push_str(&format!(
+                "<tr class=\"border-t bg-slate-50 font-semibold\"><td class=\"px-3 py-2\" colspan=\"2\">Total</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td><td class=\"px-3 py-2\">{}</td></tr>",
+                esc(&total_debit.to_string()),
+                esc(&total_credit.to_string()),
+                esc(&total_balance.to_string())
+            ));
+            s.push_str("</tbody></table></div>");
+            Html(s)
+        }
         Err(e) => err_html(&e.message),
     }
 }

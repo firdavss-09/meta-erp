@@ -1,0 +1,115 @@
+# Meta-ERP metadata — the whole data model lives here, not in code.
+# Catalogs = reference lists, Documents = business operations,
+# Registers = movements written when a document is posted.
+# Field types: string, number, integer, boolean, date, uuid, reference (ref: <catalog>),
+# enum (enum: <name>, see top-level enums:).
+# Registers: type: accumulation (default, summed movements like stock)
+# or type: information (current values / history like prices;
+# periodic: true keeps every dated record).
+
+enums:
+  - name: payment_method
+    values: [cash, card, transfer]
+
+catalogs:
+  - name: products
+    label: Products
+    fields:
+      - { name: code, type: string }
+      - { name: name, type: string }
+      - { name: price, type: number }
+
+  - name: clients
+    label: Clients
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+
+documents:
+  - name: goods_receipt
+    label: Goods Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: reference, ref: clients }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+  - name: sales_invoice
+    label: Sales Invoice
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: client, type: reference, ref: clients }
+      - { name: payment_method, type: enum, enum: payment_method }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+registers:
+  - name: stock
+    label: Stock Register
+    dimensions:
+      - { name: product, type: reference, ref: products }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }
+
+  # Information register (step 7.2): the price history of each product.
+  # Written by goods_receipt posting (scripts/goods_receipt.rhai) and
+  # directly via POST /api/price_history; read via
+  # GET /api/registers/price_history/latest?product=<id>.
+  - name: price_history
+    label: Price History
+    type: information
+    periodic: true
+    dimensions:
+      - { name: product, type: reference, ref: products }
+    resources:
+      - { name: price, type: number }
+
+  # Double-entry general ledger (step 8.2): every posting writes a
+  # debit row and a credit row here (see post_entry in the scripts).
+  # Trial balance: GET /api/reports/trial-balance.
+  - name: general_ledger
+    label: General Ledger
+    type: accounting
+    dimensions:
+      - { name: account, type: string }
+    resources:
+      - { name: debit, type: number }
+      - { name: credit, type: number }
+
+# Chart of accounts (step 8.2): postings address accounts by code.
+chart_of_accounts:
+  - { code: "1010", name: Cash }
+  - { code: "2910", name: Inventory }
+  - { code: "4010", name: Revenue }
+
+
+# Outgoing webhooks (step 8.4): every posting emits an event, and the
+# outbox worker POSTs it as JSON to the subscribed URLs. Replace the
+# example.com URLs with your own receiver (an order service, a
+# notification bot, an analytics endpoint...). Event "*" matches all.
+webhooks:
+  - event: sales_invoice.posted
+    url: https://example.com/hooks/sales
+  - event: goods_receipt.posted
+    url: https://example.com/hooks/receipts
+
+# Scheduled jobs (step 7.4): a database backup every hour and a
+# low-stock check every 5 minutes. Run history: UI -> Scheduled jobs.
+jobs:
+  - name: backup
+    type: backup
+    interval_seconds: 3600
+  - name: low_stock_check
+    type: script
+    script: scripts/low_stock_check.rhai
+    interval_seconds: 300

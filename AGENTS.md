@@ -13,7 +13,7 @@ cargo run                          # web UI on http://localhost:3000 (schema.yam
 cargo run examples/retail-shop/schema.yaml   # run a different config (scripts live next to the schema)
 ./meta-erp --mcp                   # MCP server over stdio (JSON-RPC 2.0) for AI clients
 ./smoke-test.sh                    # full end-to-end suite — MUST pass after every change
-cargo build --release              # release binary (target ~20 MB, currently ~4.4 MB)
+cargo build --release              # release binary (~6.5 MB)
 ```
 
 `DATABASE_URL=sqlite:other.db` overrides the database file.
@@ -24,13 +24,14 @@ cargo build --release              # release binary (target ~20 MB, currently ~4
 |---|---|
 | `schema.yaml` | The whole business model: catalogs, documents, registers. Tables are created from it. |
 | `src/metadata.rs` | Schema structs, `resolve_entity` (case-insensitive), `stock_register` |
-| `src/db.rs` | Pool, `init_from_schema` (+ migrations), generic CRUD, `row_to_json`, `stock_report` |
+| `src/db.rs` | Pool (+ PRAGMAs, step 8.1), `init_from_schema` (+ migrations), generic CRUD, `row_to_json`, `stock_report`, `trial_balance`, `audit_log` |
 | `src/api.rs` | REST handlers (`ApiState` carries schema + pool + scripts dir) |
 | `src/ui.rs` | HTMX fragments (menu, tables, forms, dashboard) |
 | `src/posting.rs` | Post/unpost: Rhai script + movements + transaction + safety nets |
 | `src/mcp.rs` | MCP server over stdio (5 tools) |
 | `src/auth.rs` | RBAC (7.3): roles, users, Argon2, `/login`, Bearer tokens, middleware |
 | `src/jobs.rs` | Scheduled jobs (7.4): backup + Rhai script jobs, `_job_runs` |
+| `src/outbox.rs` | Webhook outbox (8.4): `emit_event` queue, delivery worker, retries |
 | `src/values.rs` | `DynValue`, `coerce_json`/`coerce_str`/`coerce_fields`, `validate_enum_fields` |
 | `scripts/*.rhai` | Posting logic, one file per document |
 | `static/index.html` | App shell (Tailwind + HTMX via CDN) |
@@ -87,9 +88,10 @@ fields. Never name the parent link `document_id` again (renamed in step
   startup ("Path segments must not start with `:`").
 - **Rhai `Engine`/`Scope` are `!Send`** — evaluate the script inside a
   block that ends before any `.await`, or the handler future is not `Send`.
-  The same applies to `rhai::Map`/`Dynamic`: the `write_info` queue
-  (which holds `rhai::Map`s) is created *inside* the eval block and only
-  plain JSON leaves it — an `Arc<Mutex<Vec<(String, rhai::Map)>>>` held
+  The same applies to `rhai::Map`/`Dynamic`: the `write_info`,
+  `post_entry` and `emit_event` queues (which hold `rhai::Map`s /
+  `Dynamic`s) are created *inside* the eval block and only plain JSON
+  leaves it — an `Arc<Mutex<Vec<(String, rhai::Map)>>>` held
   in the async function itself makes the handler future `!Send`, even
   with an explicit `drop()` before the awaits.
 - **`sqlx::Row::try_get` takes 2 generic args** — use type-annotated
@@ -101,6 +103,17 @@ fields. Never name the parent link `document_id` again (renamed in step
 - **In `--mcp` mode stdout is pure JSON-RPC** — logs go to stderr, never
   print anything else to stdout.
 - **Values are always bound as SQL parameters**, never interpolated.
+- **A `Transaction` owned by the function uses `&mut *tx`** (one deref)
+  for executor arguments; a `&mut Transaction` passed in as a parameter
+  uses `&mut **tx` (two derefs). Mixing them up is a compile error
+  ("type `SqliteConnection` cannot be dereferenced").
+- **reqwest needs the `json` feature** for `.json(&payload)` — with
+  `default-features = false` it is off, and the build fails with "no
+  method named `json`".
+- **Argon2's `OsRng` is unavailable** (rand_core `getrandom` feature not
+  enabled) — salts are 16 random bytes from a v4 UUID.
+- **`pkill -f` can match your own shell** — kill test servers by port
+  (`fuser -k <port>/tcp`).
 
 ## Adding a new business module (e.g. Cash, Payroll, CRM)
 
@@ -222,3 +235,96 @@ to keep every dated record instead of one current row per dimension set.
   writes have no document) and `date` doubles as the period.
 - **`stock_register` only ever picks an accumulation register** — an
   information register with two dimensions and one resource is ignored.
+
+## SQLite tuning & auto-migration (v0.3.0, step 8.1)
+
+`create_pool` sets the PRAGMAs: `journal_mode = WAL` (the one persistent
+setting, stored in the file header, set once after pool creation) and,
+in the pool's `after_connect` hook (per-connection — a fresh connection
+reads the defaults, so they must be set on every new connection):
+`busy_timeout = 5000`, `foreign_keys = ON`, `synchronous = NORMAL`.
+**Do not move `synchronous` out of the hook** — it is per-connection,
+not persistent (a fresh connection reads FULL=2 even after NORMAL was
+set; only `journal_mode` survives a reconnect).
+
+Auto-migration is `db::ensure_columns(pool, table, &[(name, ddl)])`:
+`init_from_schema` compares `PRAGMA table_info` with the desired
+columns and `ALTER TABLE ... ADD COLUMN`s the missing ones. It covers
+schema fields (catalogs, documents, lines, register dimensions /
+resources), the register `document_type` (step 4.1) and `_version`
+(step 8.3). Limits: it only ADDS columns — it never renames, drops or
+changes a column's type (the lines `document_id` → `parent_id` rename
+is still a separate migration).
+
+## Double-entry accounting (v0.3.0, step 8.2)
+
+Top-level `chart_of_accounts:` in `schema.yaml` (`{code, name}`; codes
+unique, non-empty) and a register with `type: accounting`. The register
+must have an `account` dimension and `debit` + `credit` resources
+(validated at startup — a wrong shape fails fast). Its table also
+carries a `memo` column.
+
+- **Writes:** a posting script calls `post_entry("2910", "1010",
+  amount, "memo")` (queued in the eval block, written in the same
+  transaction as the movements: one debit row + one credit row, tagged
+  with the document so unposting removes them). Unknown accounts and
+  non-positive amounts fail the posting (400) and roll it back. The
+  scripts guard with `if total > 0` so a document with no prices posts
+  without an entry. `db::trial_balance` returns per-account debit /
+  credit / balance plus totals; the balances always sum to zero.
+- **Reads:** `GET /api/reports/trial-balance`, UI page
+  `GET /ui/reports/trial-balance` (menu link only when the schema has
+  a ledger). Both need the accounting register's `read` permission.
+- **Rhai totals are `0.0`, not `0`:** a script total must start as a
+  float (`let total = 0.0;`) — `total += item.quantity * item.price`
+  with integer prices stays an integer, and `post_entry` reads the
+  amount as JSON `as_f64` (which handles both).
+
+## Optimistic concurrency & audit trail (v0.3.0, step 8.3)
+
+Every catalog and document header table has `_version INTEGER NOT
+NULL DEFAULT 1` (added to old tables by the 8.1 migration; lines and
+registers have none).
+
+- **PUT `/api/{entity}/{id}`** — partial update (only the fields in the
+  body change; a `lines` array replaces the whole tabular section).
+  `_version` is required and must match the row's current version:
+  a stale version is **409 Conflict**, a match updates the row and
+  bumps `_version` by 1 (one atomic `UPDATE ... WHERE id = ? AND
+  _version = ?`). Posted documents cannot be edited or deleted (400).
+  Registers are not updated by hand (400). RBAC actions `update` /
+  `delete` are new — a role without them gets 403 (admin `*` covers
+  them; the rbac-shop cashier has neither).
+- **DELETE `/api/{entity}/{id}`** — catalog rows and draft documents
+  (a document's lines go with it). Returns `{"deleted": true, "id"}`.
+- **Audit:** every create / update / delete (API, UI forms, MCP)
+  writes one `_audit_log` row in the SAME transaction as the write
+  (user from the session, `None` in open mode / MCP; `old_value` /
+  `new_value` as JSON text). `GET /api/audit/{entity}/{id}` returns
+  the trail newest first, with old/new parsed back to JSON. The UI
+  "add line" form is audited as an `update` of the document.
+
+## Transactional outbox & webhooks (v0.3.0, step 8.4)
+
+Top-level `webhooks:` in `schema.yaml` (`{event, url}`; event `"*"`
+matches all; URLs must be http(s); duplicate (event, url) pairs are
+rejected at startup).
+
+- **Emit:** a posting script calls `emit_event("sales_invoice.posted",
+  #{...})` (queued in the eval block, like `write_info`). In the same
+  transaction, one `_outbox` row is written per subscribed webhook
+  (`status = 'pending'`, `attempts = 0`). No subscribers → no rows.
+- **Deliver:** `outbox::spawn_outbox_worker` (web mode only, only when
+  `webhooks:` is non-empty) polls every 5 s and POSTs up to 10 due
+  rows as JSON (reqwest + rustls, 10 s timeout; the client lives in
+  `ApiState.http`). 2xx → `sent`; anything else → `attempts` + 1,
+  `last_error` recorded, `next_attempt_at` = now + min(30 s × attempts,
+  1 h). The worker never crashes on a bad URL.
+- **API:** `GET /api/outbox` (newest 50, payload parsed back to JSON),
+  `POST /api/outbox/deliver` (one pass now → `{delivered, failed,
+  pending}`). Both are open to any logged-in user.
+- **Example:** `examples/webhook-shop/` — the main shop schema with
+  sales → one URL and receipts → another (example.com placeholders;
+  replace them). The smoke test copies it to /tmp, points the URLs at
+  a local Python receiver (good) and a closed port (bad), and checks
+  delivery, retry and the manual trigger.
