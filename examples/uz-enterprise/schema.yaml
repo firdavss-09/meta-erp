@@ -1,0 +1,170 @@
+# O'zbekiston korxonasi — example business configuration
+#
+# A Uzbek trading company: products with MXIK/IKPU + marking codes,
+# clients with STIR (TIN) and bank requisites, goods receipt and sales
+# invoice with QQS (VAT) 12%, double entry on the BHMS chart of
+# accounts (NAS 21), FIFO stock, price history.
+#
+# Run it:
+#   DATABASE_URL=sqlite:uz.db PORT=3031 cargo run -- --seed examples/uz-enterprise/schema.yaml
+#   # then open http://localhost:3031
+#
+# QQS rule (see scripts/sales_invoice.rhai): line prices are
+# VAT-exclusive (net). The sale books:
+#   Dr 1010 Kassa (net + QQS) / Cr 4010 Sotishdan tushum (net)
+#   Dr 1010 Kassa (QQS part)  / Cr 6410 Byudjetga to'lovlar (QQS 12%)
+# A 4 560 so'm net sale therefore books QQS 547.20 to 6410.
+#
+# Everything (API, UI, MCP tools) is generated from this file — no code
+# changes needed. See AGENTS.md for the schema rules.
+#
+# Chart note: the codes below are the BHMS (NAS 21) working chart as
+# used by 1C:Enterprise Uzbekistan configs and by this engine's main
+# schema (1010 Kassa, 2910 Tovarlar, 4010 revenue, 6410 budget
+# payments). NAS No. 21 as restated from 1 January 2025 renumbered
+# the chart (1010 is now materials, revenue moved to 9010, 4010 is
+# now receivables) — a company adopting the 2025 chart should remap
+# the codes here and in scripts/*.rhai. QQS itself sits on the
+# 6410 sub-account 6411 in strict 1C practice; this example books it
+# to 6410, the synthetic budget-payments account.
+
+enums:
+  - name: payment_method
+    values: [cash, card, transfer]
+
+catalogs:
+  - name: products
+    label: Products
+    fields:
+      - { name: code, type: string }
+      - { name: name, type: string }
+      - { name: price, type: number }
+      - { name: unit, type: string }
+      # MXIK (IKPU) — 17-digit code from tasnif.soliq.uz. Verified
+      # example: 01701001001021001 (packaged sugar). Look every other
+      # code up in the catalogue; a wrong code costs a 1% fine.
+      - { name: mxik, type: string }
+      # IKPU is the same 17-digit code under its Russian name; kept as
+      # a separate field for 1C imports that carry it under this name.
+      - { name: ikpu, type: string }
+      # DataMatrix marking code (Asl Belgisi) for marked goods:
+      # 01 + GTIN-14 + 21 + serial [+ GS + 93 + 4 chars].
+      - { name: marking_code, type: string }
+      - { name: barcode, type: string }
+  - name: clients
+    label: Clients
+    fields:
+      - { name: name, type: string }
+      # STIR (TIN) — 9 digits for a legal entity.
+      - { name: tin, type: string }
+      - { name: phone, type: string }
+      - { name: address, type: string }
+      # 20-digit settlement account + 5-digit bank MFO.
+      - { name: bank_account, type: string }
+      - { name: bank_mfo, type: string }
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+      - { name: address, type: string }
+
+documents:
+  - name: goods_receipt
+    label: Goods Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: reference, ref: clients }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+  - name: sales_invoice
+    label: Sales Invoice
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: client, type: reference, ref: clients }
+      - { name: payment_method, type: enum, enum: payment_method }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+
+registers:
+  # FIFO costing (step 9.1): every receipt opens a priced batch,
+  # every sale consumes the oldest batches first (COGS + profit:
+  # GET /api/reports/cogs).
+  - name: stock
+    label: Stock Register
+    costing: fifo
+    dimensions:
+      - { name: product, type: reference, ref: products }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }
+
+  # Information register (step 7.2): the price history of each product.
+  - name: price_history
+    label: Price History
+    type: information
+    periodic: true
+    dimensions:
+      - { name: product, type: reference, ref: products }
+    resources:
+      - { name: price, type: number }
+
+  # Double-entry general ledger (step 8.2) on the BHMS chart below.
+  - name: general_ledger
+    label: General Ledger
+    type: accounting
+    dimensions:
+      - { name: account, type: string }
+    resources:
+      - { name: debit, type: number }
+      - { name: credit, type: number }
+
+# Base currency for multi-currency postings (v1.0, block 1).
+base_currency: UZS
+
+# Print templates (v1.0, block 1): named invoice layouts, edited in
+# the Visual Configurator (/ui/configurator).
+print_templates:
+  - name: sales_invoice_std
+    label: Sales Invoice
+    document: sales_invoice
+    title: Sales Invoice
+    header_fields: [client, payment_method]
+    line_fields: [product, quantity, price]
+    footer: Thank you for your business.
+
+# Chart of accounts (step 8.2, BHMS / NAS 21 working chart — see the
+# note at the top of this file about the 2025 renumbering).
+chart_of_accounts:
+  - { code: "1010", name: Kassa }
+  - { code: "1110", name: Hisob-kitob schyoti }
+  - { code: "2010", name: Asosiy ishlab chiqarish }
+  - { code: "2810", name: Tayyor mahsulot }
+  - { code: "2910", name: Tovarlar }
+  - { code: "4010", name: Sotishdan tushum }
+  - { code: "4410", name: Kiritiladigan QQS }
+  - { code: "5110", name: Ustav kapitali }
+  - { code: "6010", name: Mol yetkazib beruvchilar va pudratchilarga to'lanadigan schyotlar }
+  - { code: "6410", name: Byudjetga to'lovlar bo'yicha qarz }
+  - { code: "6411", name: QQS bo'yicha qarz }
+  - { code: "6710", name: Xodimlar bilan mehnat haqi bo'yicha hisob-kitoblar }
+  - { code: "9110", name: Sotilgan tovarlar tannarxi }
+  - { code: "9420", name: Ma'muriy xarajatlar }
+
+# Declarative reports (step 9.4): the engine generates safe SQL from
+# these — no hand-written queries.
+reports:
+  - name: sales_by_product
+    label: Sales by Product
+    source: sales_invoice.lines
+    group_by: [product]
+    metrics:
+      - { field: quantity, agg: sum }
+      - { field: price, agg: avg }
+    pivot_rows: [product]
+    chart: { kind: bar, x: product, y: m_0 }
+    drill_down: products
+    filters: [product]

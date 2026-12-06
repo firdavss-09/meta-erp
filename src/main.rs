@@ -1,10 +1,13 @@
 mod api;
 mod auth;
 mod based_on;
+mod bank_client;
 mod configurator;
 mod db;
 mod error;
+mod esf;
 mod fifo;
+mod i18n;
 mod import_1c;
 mod jobs;
 mod mcp;
@@ -18,6 +21,8 @@ mod seed;
 mod security;
 mod system;
 mod ui;
+mod uz_payments;
+mod uz_tax;
 mod values;
 
 use std::path::PathBuf;
