@@ -1244,6 +1244,110 @@ check "anomalies: a posted zero-total invoice is flagged" \
 check "anomalies: endpoint returns checked + anomalies array" \
   bash -c "curl -sf $BASE/api/system/anomalies | python3 -c \"import sys,json; d=json.load(sys.stdin); assert isinstance(d['checked'], int) and isinstance(d['anomalies'], list), d\""
 
+echo "== v1.0, block 3: Uzbekistan localization (uz-enterprise, temp server) =="
+rm -rf /tmp/uz-smoke /tmp/uz-smoke.db
+mkdir -p /tmp/uz-smoke && cp examples/uz-enterprise/schema.yaml /tmp/uz-smoke/schema.yaml && cp -r examples/uz-enterprise/scripts /tmp/uz-smoke/scripts
+CLICK_SECRET=test-click-secret CLICK_SERVICE_ID=2002 PAYME_KEY=testkey UZUM_SECRET=uzum-secret UZUM_MERCHANT_ID=M1 DATABASE_URL=sqlite:/tmp/uz-smoke.db PORT=3035 ./target/debug/meta-erp /tmp/uz-smoke/schema.yaml --seed > /tmp/uz-smoke.log 2>&1 &
+UZ_PID=$!
+sleep 3
+UZBASE=http://localhost:3035
+# Seeded demo sale: net 4560, so QQS 12% = 547.20 must sit on 6410.
+check "uz: seed books QQS 12% — 6410 credit 547.20" \
+  bash -c "curl -sf $UZBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['6410']['credit']==547.2 and a['4010']['credit']==4560, a\""
+UZ_PROD=$(curl -sf -X POST $UZBASE/api/products -H 'Content-Type: application/json' -d '{"code":"KB-1","name":"Keyboard","price":100,"mxik":"01701001001021001"}' | jget "['id']")
+UZ_CLIENT=$(curl -sf -X POST $UZBASE/api/clients -H 'Content-Type: application/json' -d '{"name":"ACME Corp","tin":"123456789"}' | jget "['id']")
+UZ_WH=$(curl -sf -X POST $UZBASE/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Main"}' | jget "['id']")
+UZ_REC=$(curl -sf -X POST $UZBASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$UZ_WH\",\"supplier\":\"$UZ_CLIENT\",\"lines\":[{\"product\":\"$UZ_PROD\",\"quantity\":10,\"price\":100}]}" | jget "['id']")
+curl -sf -X POST $UZBASE/api/documents/goods_receipt/$UZ_REC/post > /dev/null
+check "uz: receipt books input QQS 12% — 4410 debit grows by 120, 2910 by 1000" \
+  bash -c "curl -sf $UZBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['4410']['debit']==2545.8 and a['2910']['debit']==21215.0, a\""
+UZ_SALE=$(curl -sf -X POST $UZBASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$UZ_WH\",\"client\":\"$UZ_CLIENT\",\"lines\":[{\"product\":\"$UZ_PROD\",\"quantity\":2,\"price\":120}]}" | jget "['id']")
+curl -sf -X POST $UZBASE/api/documents/sales_invoice/$UZ_SALE/post > /dev/null
+check "uz: sale books QQS 12% — 6410 credit grows by 28.80, 4010 by 240" \
+  bash -c "curl -sf $UZBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['6410']['credit']==576.0 and a['4010']['credit']==4800.0 and a['1010']['debit']==5376.0, a\""
+check "uz i18n: menu in Russian with lang=ru cookie" \
+  bash -c "curl -sf -H 'Cookie: lang=ru' $UZBASE/ui/menu | grep -q 'Панель управления'"
+check "uz i18n: menu defaults to Uzbek Latin" \
+  bash -c "curl -sf $UZBASE/ui/menu | grep -q 'Boshqaruv paneli'"
+check "uz i18n: shell has the language selector, login in Russian says Войти" \
+  bash -c "curl -sf $UZBASE/ | grep -q 'lang-select' && curl -sf -H 'Cookie: lang=ru' $UZBASE/login | grep -q 'Войти'"
+cat > /tmp/uz-smoke-webhooks.py <<'PYEOF'
+import base64, hashlib, hmac, json, os, sys, urllib.error, urllib.parse, urllib.request
+base = os.environ["UZBASE"]; sale = os.environ["UZ_SALE"]
+mode = sys.argv[1]
+def post(path, data, headers):
+    req = urllib.request.Request(base + path, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req) as r: return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read())
+if mode == "click":
+    secret, svc = "test-click-secret", "2002"
+    md5 = lambda s: hashlib.md5(s.encode()).hexdigest()
+    st = "20261207000000"
+    sign = md5("1001" + svc + secret + sale + "268.8" + "0" + st)
+    fields = {"click_trans_id": "1001", "service_id": svc, "merchant_trans_id": sale,
+              "amount": "268.8", "action": "0", "sign_time": st, "sign_string": sign}
+    code, d = post("/api/payments/click", urllib.parse.urlencode(fields).encode(),
+                   {"Content-Type": "application/x-www-form-urlencoded"})
+    assert code == 200 and d.get("error") == 0 and d.get("merchant_prepare_id"), (code, d)
+    prep = d["merchant_prepare_id"]
+    bad = dict(fields, sign_string="0" * 32)
+    code, d = post("/api/payments/click", urllib.parse.urlencode(bad).encode(),
+                   {"Content-Type": "application/x-www-form-urlencoded"})
+    assert code == 403, (code, d)
+    sign2 = md5("1001" + svc + secret + sale + prep + "268.8" + "1" + st)
+    fields2 = dict(fields, action="1", merchant_prepare_id=prep, sign_string=sign2)
+    code, d = post("/api/payments/click", urllib.parse.urlencode(fields2).encode(),
+                   {"Content-Type": "application/x-www-form-urlencoded"})
+    assert code == 200 and d.get("error") == 0, (code, d)
+    print("click ok")
+elif mode == "payme":
+    def call(body, auth=True):
+        h = {"Content-Type": "application/json"}
+        if auth: h["Authorization"] = "Basic " + base64.b64encode(b"Paycom:testkey").decode()
+        return post("/api/payments/payme", json.dumps(body).encode(), h)
+    code, d = call({"jsonrpc": "2.0", "id": 1, "method": "CheckPerformTransaction",
+                    "params": {"account": {"order_id": sale}, "amount": 26880}})
+    assert code == 200 and d.get("result", {}).get("allow") is True, (code, d)
+    code, d = call({"jsonrpc": "2.0", "id": 2, "method": "CheckPerformTransaction",
+                    "params": {"account": {"order_id": sale}, "amount": 26881}})
+    assert code == 200 and d.get("error", {}).get("code") == -31007, (code, d)
+    code, d = call({"jsonrpc": "2.0", "id": 3, "method": "CheckPerformTransaction",
+                    "params": {"account": {"order_id": sale}, "amount": 26880}}, auth=False)
+    assert code == 401, (code, d)
+    code, d = call({"jsonrpc": "2.0", "id": 4, "method": "CreateTransaction",
+                    "params": {"id": "payme-tx-1", "time": 1765000000000,
+                               "account": {"order_id": sale}, "amount": 26880}})
+    assert code == 200 and d.get("result", {}).get("state") == 1, (code, d)
+    code, d = call({"jsonrpc": "2.0", "id": 5, "method": "PerformTransaction",
+                    "params": {"id": "payme-tx-1", "time": 1765000001000}})
+    assert code == 200 and d.get("result", {}).get("state") == 2, (code, d)
+    print("payme ok")
+elif mode == "uzum":
+    body = {"merchant_id": "M1", "transaction_id": "UZ-1", "order_id": sale,
+            "amount": 268.8, "currency": "UZS", "status": "paid"}
+    raw = json.dumps(body).encode()
+    sig = hmac.new(b"uzum-secret", raw, hashlib.sha256).hexdigest()
+    code, d = post("/api/payments/uzum", raw,
+                   {"Content-Type": "application/json", "X-Signature": sig})
+    assert code == 200 and d.get("status") == "ok", (code, d)
+    code, d = post("/api/payments/uzum", raw,
+                   {"Content-Type": "application/json", "X-Signature": "0" * 64})
+    assert code == 403, (code, d)
+    print("uzum ok")
+else:
+    raise SystemExit("unknown mode " + mode)
+PYEOF
+check "uz: Click webhook — prepare, bad signature 403, complete" \
+  bash -c "UZBASE=$UZBASE UZ_SALE=$UZ_SALE python3 /tmp/uz-smoke-webhooks.py click"
+check "uz: Payme webhook — check allow, wrong amount -31007, bad auth 401, create + perform" \
+  bash -c "UZBASE=$UZBASE UZ_SALE=$UZ_SALE python3 /tmp/uz-smoke-webhooks.py payme"
+check "uz: Uzum webhook — valid HMAC ok, bad HMAC 403" \
+  bash -c "UZBASE=$UZBASE UZ_SALE=$UZ_SALE python3 /tmp/uz-smoke-webhooks.py uzum"
+check "uz: Bank-Client export lists the completed payments" \
+  bash -c "curl -sf '$UZBASE/api/payments/bank-client?from=2026-01-01&to=2026-12-31' | grep -q '1CClientBankExchange' && curl -sf '$UZBASE/api/payments/bank-client?from=2026-01-01&to=2026-12-31' | grep -q '1001'"
+kill $UZ_PID 2>/dev/null || true
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 test "$FAIL" = 0

@@ -317,6 +317,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/approval/{id}/approve", post(approval::approve_queue))
         .route("/api/approval/{id}/reject", post(approval::reject_queue))
         .route("/api/system/anomalies", get(anomaly::anomalies))
+        // v1.0, block 3: Uzbekistan payment webhooks + Bank-Client export.
+        // Public (no session): the provider signature is the auth.
+        .route("/api/payments/click", post(uz_payments::click_webhook))
+        .route("/api/payments/payme", post(uz_payments::payme_webhook))
+        .route("/api/payments/uzum", post(uz_payments::uzum_webhook))
+        .route("/api/payments/bank-client", get(uz_payments::bank_client_export))
         // Step 8.4: the transactional outbox.
         .route("/api/outbox", get(api::list_outbox))
         .route("/api/outbox/deliver", post(api::deliver_outbox_now))

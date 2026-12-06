@@ -1062,11 +1062,17 @@ pub async fn auth_middleware(
     // login page itself loads app.css from there (step 10.0).
     // /metrics is public as well (v1.0, block 2 — Prometheus scrapes
     // it without credentials, like /health).
+    // v1.0, block 3: Uzbekistan payment webhooks are public too —
+    // the providers cannot log in; the signature is the auth.
     if path == "/health"
         || path == "/metrics"
         || path == "/login"
         || path == "/api/login"
         || path == "/logout"
+        || path == "/api/payments/click"
+        || path == "/api/payments/payme"
+        || path == "/api/payments/uzum"
+        || path == "/api/payments/bank-client"
         || path.starts_with("/static/")
     {
         return next.run(req).await;

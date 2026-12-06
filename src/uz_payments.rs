@@ -629,10 +629,7 @@ fn click_ok_response(
 /// POST /api/payments/click — Click SHOP API Prepare (action=0) and
 /// Complete (action=1). Form-urlencoded (or JSON) body.
 ///
-/// NOTE: dead_code is allowed until the coordinator wires the route
-/// in main.rs (see the route lines in this file's header docs) — the
-/// handler is the module's public entry point, not dead code.
-#[allow(dead_code)]
+/// Wired in main.rs (`POST /api/payments/click`).
 pub async fn click_webhook(
     State(state): State<ApiState>,
     req: Request<axum::body::Body>,
@@ -857,9 +854,7 @@ fn payme_state_code(status: &str) -> i64 {
 /// POST /api/payments/payme — Payme Merchant API (JSON-RPC 2.0).
 /// Always HTTP 200 except auth failure (401) and an unreadable body.
 ///
-/// NOTE: dead_code is allowed until the coordinator wires the route
-/// in main.rs (see the route lines in this file's header docs).
-#[allow(dead_code)]
+/// Wired in main.rs (`POST /api/payments/payme`).
 pub async fn payme_webhook(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1233,9 +1228,7 @@ pub fn uzum_verify_hmac(raw_body: &[u8], secret: &str, signature: &str) -> bool 
 /// "paid_at"}`. Amount is in soums (a JSON number). When `order_id`
 /// names a sales invoice, the amount must equal its payable total.
 ///
-/// NOTE: dead_code is allowed until the coordinator wires the route
-/// in main.rs (see the route lines in this file's header docs).
-#[allow(dead_code)]
+/// Wired in main.rs (`POST /api/payments/uzum`).
 pub async fn uzum_webhook(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1421,9 +1414,7 @@ pub async fn uzum_webhook(
 /// details come from the webhook payload's raw JSON when present and
 /// fall back to the provider + order id.
 ///
-/// NOTE: dead_code is allowed until the coordinator wires the route
-/// in main.rs (see the route lines in this file's header docs).
-#[allow(dead_code)]
+/// Wired in main.rs (`GET /api/payments/bank-client`).
 pub async fn bank_client_export(
     State(state): State<ApiState>,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
