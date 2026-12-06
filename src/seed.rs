@@ -18,7 +18,7 @@ use crate::values::DynValue;
 
 /// Seed the database if it is empty. Returns true when demo data was created.
 pub async fn seed_if_empty(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::AnyPool,
     schema: &Arc<Schema>,
     scripts_dir: &std::path::Path,
     plugins: &Arc<crate::plugins::PluginSet>,

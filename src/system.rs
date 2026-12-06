@@ -24,8 +24,10 @@ fn canonical_number(value: &JsonValue) -> String {
 /// Validate an `as_of` / `date` query parameter: a full RFC3339
 /// timestamp ("2026-12-05T10:00:00Z") or a plain date ("2026-12-05",
 /// the start of that day). Returns the value unchanged when it
-/// parses — SQLite's datetime() does the canonicalization at query
-/// time, so no normalization is needed here.
+/// parses — the canonicalization happens at query time
+/// (`db::datetime_expr` / `db::datetime_param`: SQLite's datetime(),
+/// PostgreSQL's `::timestamptz` cast), so no normalization is needed
+/// here.
 pub fn parse_as_of(value: Option<&str>) -> Result<Option<String>, ApiError> {
     let Some(value) = value else {
         return Ok(None);
@@ -56,7 +58,7 @@ pub fn parse_as_of(value: Option<&str>) -> Result<Option<String>, ApiError> {
 /// failed — the documents already re-posted stay posted, the ones
 /// not reached yet stay as they were.
 pub async fn repost_from(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::AnyPool,
     schema: &Schema,
     scripts_dir: &std::path::Path,
     plugins: &crate::plugins::PluginSet,
@@ -67,9 +69,12 @@ pub async fn repost_from(
     for doc in &schema.documents {
         let rows = sqlx::query(&format!(
             "SELECT id, date FROM document_{} \
-             WHERE posted = 1 AND datetime(date) >= datetime(?) \
-             ORDER BY datetime(date) ASC, id ASC",
-            doc.name
+             WHERE posted = 1 AND {} >= {} \
+             ORDER BY {} ASC, id ASC",
+            doc.name,
+            crate::db::datetime_expr("date"),
+            crate::db::datetime_param(1),
+            crate::db::datetime_expr("date")
         ))
         .bind(from)
         .fetch_all(pool)
@@ -145,7 +150,7 @@ pub async fn repost_from(
 /// chain that verifies. The chain proves the data was not changed
 /// *without* recomputing it; it is not a signature.
 pub async fn verify_integrity(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::AnyPool,
     schema: &Schema,
 ) -> Result<JsonValue, ApiError> {
     let mut checked = 0usize;
@@ -153,11 +158,12 @@ pub async fn verify_integrity(
     let mut broken: Vec<JsonValue> = vec![];
 
     // 1. The audit chain.
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT id, entity, entity_id, action, username, created_at, \
          old_value, new_value, prev_hash, row_hash \
-         FROM _audit_log ORDER BY rowid ASC",
-    )
+         FROM _audit_log ORDER BY {}",
+        crate::db::rowid_expr("ASC")
+    ))
     .fetch_all(pool)
     .await?;
     let mut expected_prev = "GENESIS".to_string();
@@ -209,8 +215,9 @@ pub async fn verify_integrity(
         let table = format!("register_{}", reg.name);
         let rows = sqlx::query(&format!(
             "SELECT id, document_id, document_type, date, memo, account, \
-             debit, credit, prev_hash, row_hash FROM {} ORDER BY rowid ASC",
-            table
+             debit, credit, prev_hash, row_hash FROM {} ORDER BY {}",
+            table,
+            crate::db::rowid_expr("ASC")
         ))
         .fetch_all(pool)
         .await?;

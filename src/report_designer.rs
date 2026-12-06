@@ -22,7 +22,7 @@ use axum::{
 };
 use rust_decimal::Decimal;
 use serde_json::{json, Value as JsonValue};
-use sqlx::SqlitePool;
+use crate::db::AnyPool;
 
 use crate::api::ApiState;
 use crate::db;
@@ -275,7 +275,7 @@ pub async fn designer_report(
 // Saved variants: _report_variants (created lazily, see module docs).
 // ---------------------------------------------------------------------------
 
-async fn ensure_variants_table(pool: &SqlitePool) -> Result<(), ApiError> {
+async fn ensure_variants_table(pool: &AnyPool) -> Result<(), ApiError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _report_variants (\
          id TEXT PRIMARY KEY, report TEXT NOT NULL, name TEXT NOT NULL, \
@@ -297,13 +297,13 @@ fn variant_json(id: &str, report: &str, name: &str, filters: &JsonValue, created
 }
 
 async fn list_variants_inner(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     report: &str,
 ) -> Result<Vec<JsonValue>, ApiError> {
     ensure_variants_table(pool).await?;
     let rows = sqlx::query(
         "SELECT id, report, name, filters_json, created_at \
-         FROM _report_variants WHERE report = ? \
+         FROM _report_variants WHERE report = $1 \
          ORDER BY created_at ASC, name ASC",
     )
     .bind(report)
@@ -373,7 +373,7 @@ pub async fn create_variant(
     let filters_text = serde_json::to_string(&filters).unwrap_or_else(|_| "{}".to_string());
     sqlx::query(
         "INSERT INTO _report_variants (id, report, name, filters_json, created_at) \
-         VALUES (?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&id)
     .bind(&report.name)
@@ -400,7 +400,7 @@ pub async fn delete_variant(
     }
     ensure_variants_table(&state.pool).await?;
     let done = sqlx::query(
-        "DELETE FROM _report_variants WHERE report = ? AND id = ?",
+        "DELETE FROM _report_variants WHERE report = $1 AND id = $2",
     )
     .bind(&name)
     .bind(&id)

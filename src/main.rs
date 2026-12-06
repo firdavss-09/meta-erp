@@ -46,7 +46,19 @@ async fn static_handler(Path(path): Path<String>) -> impl IntoResponse {
                 Some("svg") => "image/svg+xml",
                 _ => "application/octet-stream",
             };
-            ([(axum::http::header::CONTENT_TYPE, mime)], file.data).into_response()
+            // Block 2: vendored assets never change per binary, so
+            // browsers and proxies may cache them forever.
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    (
+                        axum::http::header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable",
+                    ),
+                ],
+                file.data,
+            )
+                .into_response()
         }
         None => (StatusCode::NOT_FOUND, "static file not found").into_response(),
     }
@@ -63,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
     //   meta-erp [schema.yaml]              web server (default schema.yaml)
     //   meta-erp --mcp [schema.yaml]        MCP server over stdio (step 5.1)
     //   meta-erp --seed [schema.yaml]       create demo data if the DB is empty (step 6.1)
+    //   meta-erp --db <url> [schema.yaml]   use this database instead of DATABASE_URL (block 2)
     //   meta-erp --help
     // Env: DATABASE_URL (default: sqlite:data.db), PORT (default: 3000)
     // Step 7.3: when schema.yaml declares roles:, the web UI and the API
@@ -70,16 +83,29 @@ async fn main() -> anyhow::Result<()> {
     // without roles: the system runs open, like v0.1.0.
     let mut mcp_mode = false;
     let mut seed_flag = false;
+    let mut db_url: Option<String> = None;
     let mut schema_path = "schema.yaml".to_string();
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1).peekable();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mcp" => mcp_mode = true,
             "--seed" => seed_flag = true,
+            // Block 2: --db overrides DATABASE_URL (a Postgres URL
+            // needs the flag or the env var; there is no fallback —
+            // an unreachable server fails startup, see create_pool).
+            "--db" => {
+                db_url = Some(args.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--db needs a database URL, e.g. --db postgres://user:pass@localhost:5432/meta_erp"
+                    )
+                })?);
+            }
             "--help" | "-h" => {
                 println!("meta-erp — metadata-driven ERP, single binary");
                 println!("  meta-erp [schema.yaml]        web server on http://0.0.0.0:3000");
                 println!("  meta-erp --mcp [schema.yaml]  MCP server over stdio (JSON-RPC 2.0)");
                 println!("  meta-erp --seed [schema.yaml] create demo data if the database is empty");
+                println!("  meta-erp --db <url> [schema.yaml]  use this database (overrides DATABASE_URL)");
                 println!("  DATABASE_URL=sqlite:data.db   (default)");
                 println!("  PORT=3000                     (default)");
                 return Ok(());
@@ -100,11 +126,25 @@ async fn main() -> anyhow::Result<()> {
         schema.registers.len()
     );
 
-    let database_url =
-        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:data.db".to_string());
+    // Block 2: --db wins over DATABASE_URL; DATABASE_URL wins over
+    // the sqlite:data.db default.
+    let database_url = db_url
+        .or_else(|| std::env::var("DATABASE_URL").ok())
+        .unwrap_or_else(|| "sqlite:data.db".to_string());
     let pool = db::create_pool(&database_url).await?;
+    // Never log the raw URL: a Postgres URL carries the password.
+    // The backend kind is what matters here; the SQLite path is
+    // safe to show (it is a local file, no credentials).
+    if db::backend() == db::DbKind::Sqlite {
+        tracing::info!("Database backend: SQLite ({})", database_url);
+    } else {
+        tracing::info!("Database backend: PostgreSQL");
+    }
     db::init_from_schema(&pool, &schema).await?;
-    tracing::info!("SQLite tables created from schema ({})", database_url);
+    tracing::info!(
+        "Database tables created from schema (backend: {:?})",
+        db::backend()
+    );
 
     // Step 7.3: default users (admin/admin, cashier/cashier) for the
     // roles the schema defines — created at startup, so a fresh DB

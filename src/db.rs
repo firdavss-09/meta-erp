@@ -3,12 +3,75 @@ use std::str::FromStr;
 
 use rust_decimal::Decimal;
 use serde_json::{json, Value as JsonValue};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, TypeInfo};
+use sqlx::any::AnyRow;
+use sqlx::{Column, Row, Transaction, TypeInfo};
 
 use crate::error::ApiError;
-use crate::metadata::{EntityDef, EntityKind, FieldDef, Schema};
+use crate::metadata::{EntityDef, EntityKind, FieldDef, FieldType, Schema};
 use crate::values::DynValue;
+
+/// Which database engine the pool talks to (v1.0, block 2 — dual
+/// SQLite + PostgreSQL). sqlx::Any forwards SQL as-is, so every
+/// statement in the engine uses numbered `$1, $2, ...` placeholders:
+/// SQLite accepts `$N` natively and PostgreSQL requires it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbKind {
+    Sqlite,
+    Postgres,
+}
+
+/// The connection pool type. sqlx 0.8 has no `sqlx::any::AnyPool`
+/// alias — the pool is `Pool<Any>` — so the engine defines its own.
+pub type AnyPool = sqlx::Pool<sqlx::any::Any>;
+
+/// The backend in use, set once by `create_pool` at startup.
+pub static BACKEND: std::sync::OnceLock<DbKind> = std::sync::OnceLock::new();
+
+/// The backend this process runs against. Defaults to SQLite when
+/// `create_pool` has not run yet (unit tests that never open a pool).
+pub fn backend() -> DbKind {
+    *BACKEND.get().unwrap_or(&DbKind::Sqlite)
+}
+
+/// Insertion-order column: `rowid` exists only in SQLite. Every
+/// table created for PostgreSQL carries a `seq BIGSERIAL` column
+/// instead, so ORDER BY sites use this helper, never a literal.
+pub fn rowid_expr(direction: &str) -> String {
+    match backend() {
+        DbKind::Sqlite => format!("rowid {}", direction),
+        DbKind::Postgres => format!("seq {}", direction),
+    }
+}
+
+/// A date/timestamp column as a canonical timestamp: SQLite's
+/// `datetime()` parses every ISO8601 spelling (Z, +00:00, a plain
+/// date) into one form; PostgreSQL casts the TEXT column to
+/// `timestamptz`, which parses the same spellings.
+pub fn datetime_expr(col: &str) -> String {
+    match backend() {
+        DbKind::Sqlite => format!("datetime({})", col),
+        DbKind::Postgres => format!("{}::timestamptz", col),
+    }
+}
+
+/// The bound-parameter side of a datetime comparison: `datetime($N)`
+/// on SQLite, `$N::timestamptz` on PostgreSQL.
+pub fn datetime_param(n: usize) -> String {
+    match backend() {
+        DbKind::Sqlite => format!("datetime(${})", n),
+        DbKind::Postgres => format!("${}::timestamptz", n),
+    }
+}
+
+/// A SQLite column type (`metadata::FieldType::sql_type`) mapped to
+/// its PostgreSQL equivalent for the Postgres DDL path.
+fn pg_type(sqlite_type: &str) -> &'static str {
+    match sqlite_type {
+        "INTEGER" => "BIGINT",
+        "REAL" => "DOUBLE PRECISION",
+        _ => "TEXT",
+    }
+}
 
 /// A Decimal as a JSON number. rust_decimal serializes as a JSON
 /// *string* by default ("0.1") — the API contract is a number, so
@@ -50,22 +113,60 @@ pub fn chain_hash(prev_hash: &str, parts: &[&str]) -> String {
 /// Works with a pool or inside a transaction (generic executor).
 pub async fn last_chain_hash<'e, E>(executor: E, table: &str) -> Result<String, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let hash: Option<Option<String>> = sqlx::query_scalar(&format!(
-        "SELECT row_hash FROM {} WHERE row_hash IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        table
+        "SELECT row_hash FROM {} WHERE row_hash IS NOT NULL ORDER BY {} LIMIT 1",
+        table,
+        rowid_expr("DESC")
     ))
     .fetch_optional(executor)
     .await?;
     Ok(hash.flatten().unwrap_or_else(|| "GENESIS".to_string()))
 }
 
-pub async fn create_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
-    // create_if_missing(true): the data.db file is created on first run.
-    // (SqlitePool::connect alone does NOT create a missing file.)
-    let options = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
+pub async fn create_pool(database_url: &str) -> anyhow::Result<AnyPool> {
+    // sqlx::Any panics ("No drivers installed") unless the drivers
+    // are registered first — install the compiled-in ones (SQLite +
+    // PostgreSQL). Safe to call on every create_pool: installing
+    // twice is a no-op for the default set.
+    sqlx::any::install_default_drivers();
+    // The URL scheme picks the backend. Anything else fails fast —
+    // a typo'd scheme must never silently become a SQLite file.
+    let kind = if database_url.starts_with("sqlite:") {
+        DbKind::Sqlite
+    } else if database_url.starts_with("postgres://")
+        || database_url.starts_with("postgresql://")
+    {
+        DbKind::Postgres
+    } else {
+        return Err(anyhow::anyhow!(
+            "unsupported database URL scheme (expected sqlite: or postgres://)"
+        ));
+    };
+    let _ = BACKEND.set(kind);
+
+    // sqlx::Any has no create_if_missing option: a SQLite URL
+    // without `mode=rwc` opens read-write and refuses to create a
+    // missing file. Append it (unless the URL already has a query
+    // string, or is an in-memory database, which sqlx handles).
+    let url = if kind == DbKind::Sqlite
+        && !database_url.contains('?')
+        && !database_url.contains(":memory:")
+    {
+        format!("{}?mode=rwc", database_url)
+    } else {
+        database_url.to_string()
+    };
+
+    let mut options = sqlx::any::AnyPoolOptions::new()
+        // Bound how long startup waits on a dead server: the
+        // default 30 s acquire timeout makes an unreachable
+        // PostgreSQL look hung. 10 s is plenty for a local server
+        // to answer, and the probe below turns the timeout into a
+        // clear "unreachable" startup error.
+        .acquire_timeout(std::time::Duration::from_secs(10));
+    if kind == DbKind::Sqlite {
         // Step 8.1 — per-connection settings (not persisted in the
         // file, so they must be set on every new pool connection):
         //   busy_timeout = 5000 — a writer waits up to 5 s on a locked
@@ -77,7 +178,7 @@ pub async fn create_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
         //     corrupt the database) and much faster than FULL.
         //     (Only journal_mode is persistent; the other three are
         //     per-connection, so they live in this hook, not below.)
-        .after_connect(|conn, _meta| {
+        options = options.after_connect(|conn, _meta| {
             Box::pin(async move {
                 use sqlx::Executor;
                 conn.execute("PRAGMA busy_timeout = 5000").await?;
@@ -85,14 +186,30 @@ pub async fn create_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
                 conn.execute("PRAGMA synchronous = NORMAL").await?;
                 Ok(())
             })
-        })
-        .connect_with(options)
-        .await?;
-    // Step 8.1 — the one persistent setting (stored in the DB file
-    // header, set once; every later connection reads it back):
-    //   journal_mode = WAL — concurrent readers + one writer, no more
-    //     "database is locked" under load.
-    sqlx::query("PRAGMA journal_mode = WAL").execute(&pool).await?;
+        });
+    }
+    let pool = options.connect(&url).await.map_err(|e| {
+        anyhow::anyhow!(
+            "failed to connect to the {:?} database: {}",
+            kind,
+            e
+        )
+    })?;
+    if kind == DbKind::Sqlite {
+        // Step 8.1 — the one persistent setting (stored in the DB file
+        // header, set once; every later connection reads it back):
+        //   journal_mode = WAL — concurrent readers + one writer, no more
+        //     "database is locked" under load.
+        sqlx::query("PRAGMA journal_mode = WAL").execute(&pool).await?;
+    }
+    // AnyPoolOptions::connect opens no connection when
+    // min_connections is 0 (the default), so an unreachable Postgres
+    // server would only fail on the first real query. Probe now so
+    // startup fails fast with a clear error instead of serving a
+    // half-dead server.
+    sqlx::query("SELECT 1").execute(&pool).await.map_err(|e| {
+        anyhow::anyhow!("database {:?} is unreachable: {}", kind, e)
+    })?;
     Ok(pool)
 }
 
@@ -103,7 +220,14 @@ pub async fn create_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
 /// - documents:  `document_<name>`       (id, date, posted + header fields)
 ///               `document_<name>_lines` (id, document_id, line_no + line fields)
 /// - registers:  `register_<name>`       (id, document_id, date + dimensions + resources)
-pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Result<()> {
+pub async fn init_from_schema(pool: &AnyPool, schema: &Schema) -> anyhow::Result<()> {
+    // Block 2: the DDL branches on the backend. The SQLite path
+    // below is unchanged; PostgreSQL gets its own DDL (same tables
+    // and columns, Postgres types, a `seq BIGSERIAL` column on every
+    // table instead of SQLite's `rowid`, plus indexes).
+    if backend() == DbKind::Postgres {
+        return init_from_schema_postgres(pool, schema).await;
+    }
     for catalog in &schema.catalogs {
         let mut sql = format!(
             "CREATE TABLE IF NOT EXISTS catalog_{} (\n  id TEXT PRIMARY KEY,\n  _version INTEGER NOT NULL DEFAULT 1",
@@ -361,6 +485,294 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
     Ok(())
 }
 
+/// PostgreSQL twin of `init_from_schema` (block 2): the same tables
+/// and columns, with Postgres types (TEXT stays TEXT, INTEGER ->
+/// BIGINT, REAL -> DOUBLE PRECISION, BOOLEAN -> BOOLEAN), a `seq
+/// BIGSERIAL` column on every table (the insertion-order key —
+/// SQLite's `rowid` does not exist here), and indexes on the
+/// columns the engine filters and sorts by. Fresh databases only:
+/// `CREATE TABLE IF NOT EXISTS` never adds `seq` to a table created
+/// without it.
+async fn init_from_schema_postgres(pool: &AnyPool, schema: &Schema) -> anyhow::Result<()> {
+    for catalog in &schema.catalogs {
+        let mut sql = format!(
+            "CREATE TABLE IF NOT EXISTS catalog_{} (\n  id TEXT PRIMARY KEY,\n  seq BIGSERIAL,\n  _version BIGINT NOT NULL DEFAULT 1",
+            catalog.name
+        );
+        push_columns_pg(&mut sql, &catalog.fields);
+        sql.push_str("\n);");
+        sqlx::query(&sql).execute(pool).await?;
+        let mut cols: Vec<(String, String)> = vec![(
+            "_version".to_string(),
+            "_version BIGINT NOT NULL DEFAULT 1".to_string(),
+        )];
+        cols.extend(field_columns_pg(&catalog.fields));
+        let refs: Vec<(&str, String)> =
+            cols.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        ensure_columns(pool, &format!("catalog_{}", catalog.name), &refs).await?;
+    }
+
+    for doc in &schema.documents {
+        let mut header = format!(
+            "CREATE TABLE IF NOT EXISTS document_{} (\n  id TEXT PRIMARY KEY,\n  seq BIGSERIAL,\n  date TEXT NOT NULL,\n  posted BIGINT NOT NULL DEFAULT 0,\n  _version BIGINT NOT NULL DEFAULT 1",
+            doc.name
+        );
+        push_columns_pg(&mut header, &doc.fields);
+        header.push_str("\n);");
+        sqlx::query(&header).execute(pool).await?;
+        let mut cols: Vec<(String, String)> = vec![(
+            "_version".to_string(),
+            "_version BIGINT NOT NULL DEFAULT 1".to_string(),
+        )];
+        cols.extend(field_columns_pg(&doc.fields));
+        let refs: Vec<(&str, String)> =
+            cols.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        ensure_columns(pool, &format!("document_{}", doc.name), &refs).await?;
+
+        let mut lines = format!(
+            "CREATE TABLE IF NOT EXISTS document_{}_lines (\n  id TEXT PRIMARY KEY,\n  seq BIGSERIAL,\n  parent_id TEXT NOT NULL,\n  line_no BIGINT NOT NULL",
+            doc.name
+        );
+        push_columns_pg(&mut lines, &doc.lines);
+        lines.push_str(&format!(
+            ",\n  FOREIGN KEY (parent_id) REFERENCES document_{}(id)\n);",
+            doc.name
+        ));
+        sqlx::query(&lines).execute(pool).await?;
+        let cols = field_columns_pg(&doc.lines);
+        let refs: Vec<(&str, String)> =
+            cols.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        ensure_columns(pool, &format!("document_{}_lines", doc.name), &refs).await?;
+        // A table created before the rename (step 4.2) still has
+        // document_id instead of parent_id.
+        migrate_lines_parent_id(pool, &doc.name).await?;
+        sqlx::query(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_document_{}_date_posted ON document_{} (date, posted)",
+            doc.name, doc.name
+        ))
+        .execute(pool)
+        .await?;
+    }
+
+    for register in &schema.registers {
+        let (doc_id_col, doc_type_col) = match register.register_type {
+            crate::metadata::RegisterType::Accumulation
+            | crate::metadata::RegisterType::Accounting => {
+                ("document_id TEXT NOT NULL", "document_type TEXT NOT NULL")
+            }
+            crate::metadata::RegisterType::Information => {
+                ("document_id TEXT", "document_type TEXT")
+            }
+        };
+        let memo_col = if register.register_type == crate::metadata::RegisterType::Accounting {
+            ",\n  memo TEXT"
+        } else {
+            ""
+        };
+        let mut sql = format!(
+            "CREATE TABLE IF NOT EXISTS register_{} (\n  id TEXT PRIMARY KEY,\n  seq BIGSERIAL,\n  {},\n  {},\n  date TEXT NOT NULL{}",
+            register.name, doc_id_col, doc_type_col, memo_col
+        );
+        push_columns_pg(&mut sql, &register.dimensions);
+        push_columns_pg(&mut sql, &register.resources);
+        sql.push_str("\n);");
+        sqlx::query(&sql).execute(pool).await?;
+        let (doc_id_ddl, doc_type_ddl) = match register.register_type {
+            crate::metadata::RegisterType::Accumulation
+            | crate::metadata::RegisterType::Accounting => (
+                "document_id TEXT NOT NULL DEFAULT ''",
+                "document_type TEXT NOT NULL DEFAULT ''",
+            ),
+            crate::metadata::RegisterType::Information => {
+                ("document_id TEXT", "document_type TEXT")
+            }
+        };
+        let mut reg_cols: Vec<(String, String)> = vec![
+            ("document_id".to_string(), doc_id_ddl.to_string()),
+            ("document_type".to_string(), doc_type_ddl.to_string()),
+        ];
+        if register.register_type == crate::metadata::RegisterType::Accounting {
+            reg_cols.push(("memo".to_string(), "memo TEXT".to_string()));
+            reg_cols.push(("prev_hash".to_string(), "prev_hash TEXT".to_string()));
+            reg_cols.push(("row_hash".to_string(), "row_hash TEXT".to_string()));
+        }
+        reg_cols.extend(field_columns_pg(&register.dimensions));
+        reg_cols.extend(field_columns_pg(&register.resources));
+        let refs: Vec<(&str, String)> = reg_cols
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.clone()))
+            .collect();
+        ensure_columns(pool, &format!("register_{}", register.name), &refs).await?;
+        // One index per dimension column + date: the stock report,
+        // latest-row lookups and repost scans all filter on these.
+        let mut index_cols: Vec<String> = register
+            .dimensions
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
+        index_cols.push("date".to_string());
+        for col in &index_cols {
+            sqlx::query(&format!(
+                "CREATE INDEX IF NOT EXISTS idx_register_{}_{} ON register_{} ({})",
+                register.name, col, register.name, col
+            ))
+            .execute(pool)
+            .await?;
+        }
+    }
+
+    // System tables (step 7.3 + 7.4): users and job-run history.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _users (
+           id TEXT PRIMARY KEY,
+           seq BIGSERIAL,
+           username TEXT UNIQUE NOT NULL,
+           password_hash TEXT NOT NULL,
+           role TEXT NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _job_runs (
+           id TEXT PRIMARY KEY,
+           seq BIGSERIAL,
+           job_name TEXT NOT NULL,
+           started_at TEXT NOT NULL,
+           finished_at TEXT NOT NULL,
+           status TEXT NOT NULL,
+           output TEXT NOT NULL DEFAULT ''
+         )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_job_runs_job_started ON _job_runs (job_name, started_at)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _audit_log (
+           id TEXT PRIMARY KEY,
+           seq BIGSERIAL,
+           entity TEXT NOT NULL,
+           entity_id TEXT NOT NULL,
+           action TEXT NOT NULL,
+           username TEXT,
+           created_at TEXT NOT NULL,
+           old_value TEXT,
+           new_value TEXT,
+           prev_hash TEXT,
+           row_hash TEXT
+         )",
+    )
+    .execute(pool)
+    .await?;
+    ensure_columns(
+        pool,
+        "_audit_log",
+        &[
+            ("prev_hash", "prev_hash TEXT".to_string()),
+            ("row_hash", "row_hash TEXT".to_string()),
+        ],
+    )
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_audit_log_entity ON _audit_log (entity, entity_id)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _outbox (
+           id TEXT PRIMARY KEY,
+           seq BIGSERIAL,
+           topic TEXT NOT NULL,
+           payload TEXT NOT NULL,
+           webhook_url TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'pending',
+           attempts BIGINT NOT NULL DEFAULT 0,
+           created_at TEXT NOT NULL,
+           next_attempt_at TEXT,
+           last_error TEXT
+         )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_outbox_status_next ON _outbox (status, next_attempt_at)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _batches (
+           id TEXT PRIMARY KEY,
+           seq BIGSERIAL,
+           register TEXT NOT NULL,
+           item TEXT NOT NULL,
+           warehouse TEXT NOT NULL,
+           quantity TEXT NOT NULL,
+           unit_cost TEXT NOT NULL,
+           document_type TEXT NOT NULL,
+           document_id TEXT NOT NULL,
+           date TEXT NOT NULL,
+           batch_no TEXT,
+           expiry_date TEXT
+         )",
+    )
+    .execute(pool)
+    .await?;
+    ensure_columns(
+        pool,
+        "_batches",
+        &[
+            ("batch_no", "batch_no TEXT".to_string()),
+            ("expiry_date", "expiry_date TEXT".to_string()),
+        ],
+    )
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_batches_item_wh_expiry ON _batches (item, warehouse, expiry_date)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _batch_consumptions (
+           id TEXT PRIMARY KEY,
+           seq BIGSERIAL,
+           batch_id TEXT NOT NULL,
+           document_type TEXT NOT NULL,
+           document_id TEXT NOT NULL,
+           quantity TEXT NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _cogs (
+           id TEXT PRIMARY KEY,
+           seq BIGSERIAL,
+           document_type TEXT NOT NULL,
+           document_id TEXT NOT NULL,
+           item TEXT NOT NULL,
+           warehouse TEXT NOT NULL,
+           quantity TEXT NOT NULL,
+           revenue TEXT NOT NULL,
+           cogs TEXT NOT NULL,
+           profit TEXT NOT NULL,
+           date TEXT NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_cogs_document ON _cogs (document_id)",
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
 /// Add columns that the schema declares but the table does not have
 /// yet (step 8.1 — declarative auto-migration). A new field in
 /// `schema.yaml` appears in an existing database without any manual
@@ -369,15 +781,41 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
 /// `columns` is (name, full column DDL) — e.g. `("phone", "phone TEXT")`.
 /// ADD COLUMN cannot add a NOT NULL column without a default, so the
 /// DDL must carry a DEFAULT for NOT NULL columns.
+/// Column names a table already has: `PRAGMA table_info` on
+/// SQLite, `information_schema.columns` on PostgreSQL (there is no
+/// PRAGMA there). The table name is engine-internal, never user input.
+async fn table_columns(pool: &AnyPool, table: &str) -> anyhow::Result<Vec<String>> {
+    match backend() {
+        DbKind::Sqlite => {
+            let cols: Vec<String> =
+                sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{}')", table))
+                    .fetch_all(pool)
+                    .await?;
+            Ok(cols)
+        }
+        DbKind::Postgres => {
+            // NOTE: column_name must be cast to text — its native
+            // type is Postgres `name`, which sqlx::Any cannot
+            // decode ("Any driver does not support the Postgres
+            // type PgTypeInfo(Name)").
+            let cols: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name::text FROM information_schema.columns \
+                 WHERE table_schema = 'public' AND table_name = $1",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await?;
+            Ok(cols)
+        }
+    }
+}
+
 pub async fn ensure_columns(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     table: &str,
     columns: &[(&str, String)],
 ) -> anyhow::Result<()> {
-    let existing: Vec<String> =
-        sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{}')", table))
-            .fetch_all(pool)
-            .await?;
+    let existing = table_columns(pool, table).await?;
     for (name, ddl) in columns {
         if !existing.iter().any(|c| c == name) {
             sqlx::query(&format!("ALTER TABLE {} ADD COLUMN {}", table, ddl))
@@ -404,12 +842,9 @@ fn field_columns(fields: &[FieldDef]) -> Vec<(String, String)> {
 
 /// Rename the lines-table parent link from `document_id` to `parent_id`
 /// (step 4.2). New databases get `parent_id` from CREATE TABLE above.
-async fn migrate_lines_parent_id(pool: &SqlitePool, doc_name: &str) -> anyhow::Result<()> {
+async fn migrate_lines_parent_id(pool: &AnyPool, doc_name: &str) -> anyhow::Result<()> {
     let table = format!("document_{}_lines", doc_name);
-    let cols: Vec<String> =
-        sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{}')", table))
-            .fetch_all(pool)
-            .await?;
+    let cols = table_columns(pool, &table).await?;
     if cols.iter().any(|c| c == "document_id") && !cols.iter().any(|c| c == "parent_id") {
         sqlx::query(&format!(
             "ALTER TABLE {} RENAME COLUMN document_id TO parent_id",
@@ -427,24 +862,52 @@ fn push_columns(sql: &mut String, fields: &[FieldDef]) {
     }
 }
 
+/// PostgreSQL twin of `push_columns`: same columns, Postgres types.
+fn push_columns_pg(sql: &mut String, fields: &[FieldDef]) {
+    for field in fields {
+        sql.push_str(&format!(
+            ",\n  {} {}",
+            field.name,
+            pg_type(field.field_type.sql_type())
+        ));
+    }
+}
+
+/// PostgreSQL twin of `field_columns`.
+fn field_columns_pg(fields: &[FieldDef]) -> Vec<(String, String)> {
+    fields
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                format!("{} {}", f.name, pg_type(f.field_type.sql_type())),
+            )
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic CRUD (step 2). All values are bound parameters — never interpolated.
 // ---------------------------------------------------------------------------
 
-/// Convert one SQLite row to JSON, using the declared column types.
-pub fn row_to_json(row: &SqliteRow) -> JsonValue {
+/// Convert one row to JSON, using the declared column types.
+/// sqlx::Any reports one set of type names for both backends
+/// ("BIGINT" for an INTEGER column, "DOUBLE" for REAL,
+/// "BOOLEAN", "TEXT", ...), so this matches those names, not the
+/// per-engine ones.
+pub fn row_to_json(row: &AnyRow) -> JsonValue {
     let mut obj = serde_json::Map::new();
     for (i, col) in row.columns().iter().enumerate() {
         let name = col.name().to_string();
         let value = match col.type_info().name() {
-            "INTEGER" => {
+            "INTEGER" | "SMALLINT" | "BIGINT" => {
                 let v: Option<i64> = row.try_get(i).ok().flatten();
                 match v {
                     Some(n) => json!(n),
                     None => JsonValue::Null,
                 }
             }
-            "REAL" => {
+            "REAL" | "DOUBLE" => {
                 // Step 9.1: a REAL column is a decimal stored as a
                 // float. The value crosses back to Decimal through
                 // its shortest string form, so 0.1 reads as 0.1 and
@@ -457,9 +920,16 @@ pub fn row_to_json(row: &SqliteRow) -> JsonValue {
                     None => JsonValue::Null,
                 }
             }
+            "BOOLEAN" => {
+                let v: Option<bool> = row.try_get(i).ok().flatten();
+                match v {
+                    Some(b) => json!(b),
+                    None => JsonValue::Null,
+                }
+            }
             _ => {
                 // Computed columns (e.g. SUM(...)) have no declared type:
-                // try REAL, then INTEGER, then TEXT.
+                // try REAL, then INTEGER, then BOOLEAN, then TEXT.
                 let as_real: Option<f64> = row.try_get(i).ok().flatten();
                 if let Some(n) = as_real {
                     crate::values::dec_from_f64(n)
@@ -470,10 +940,15 @@ pub fn row_to_json(row: &SqliteRow) -> JsonValue {
                     if let Some(n) = as_int {
                         json!(n)
                     } else {
-                        let as_text: Option<String> = row.try_get(i).ok().flatten();
-                        match as_text {
-                            Some(s) => json!(s),
-                            None => JsonValue::Null,
+                        let as_bool: Option<bool> = row.try_get(i).ok().flatten();
+                        if let Some(b) = as_bool {
+                            json!(b)
+                        } else {
+                            let as_text: Option<String> = row.try_get(i).ok().flatten();
+                            match as_text {
+                                Some(s) => json!(s),
+                                None => JsonValue::Null,
+                            }
                         }
                     }
                 }
@@ -485,7 +960,7 @@ pub fn row_to_json(row: &SqliteRow) -> JsonValue {
 }
 
 /// List all rows of an entity table.
-pub async fn list_rows(pool: &SqlitePool, entity: &EntityDef) -> Result<Vec<JsonValue>, ApiError> {
+pub async fn list_rows(pool: &AnyPool, entity: &EntityDef) -> Result<Vec<JsonValue>, ApiError> {
     let sql = format!("SELECT * FROM {}", entity.table());
     let rows = sqlx::query(&sql).fetch_all(pool).await?;
     Ok(rows.iter().map(row_to_json).collect())
@@ -499,9 +974,9 @@ pub async fn get_row<'e, E>(
     id: &str,
 ) -> Result<Option<JsonValue>, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
-    let sql = format!("SELECT * FROM {} WHERE id = ?", entity.table());
+    let sql = format!("SELECT * FROM {} WHERE id = $1", entity.table());
     let row = sqlx::query(&sql).bind(id).fetch_optional(executor).await?;
     Ok(row.map(|r| row_to_json(&r)))
 }
@@ -514,10 +989,10 @@ pub async fn get_lines<'e, E>(
     document_id: &str,
 ) -> Result<Vec<JsonValue>, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let sql = format!(
-        "SELECT * FROM {} WHERE parent_id = ? ORDER BY line_no",
+        "SELECT * FROM {} WHERE parent_id = $1 ORDER BY line_no",
         doc.lines_table()
     );
     let rows = sqlx::query(&sql)
@@ -540,17 +1015,26 @@ pub async fn update_row<'e, E>(
     expected_version: i64,
 ) -> Result<bool, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let mut parts: Vec<String> = fields
         .iter()
-        .map(|(name, _)| format!("{} = ?", name))
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let ph = match field_type_of(&entity.fields, name) {
+                Some(ty) => placeholder(i + 1, ty),
+                None => format!("${}", i + 1),
+            };
+            format!("{} = {}", name, ph)
+        })
         .collect();
     parts.push("_version = _version + 1".to_string());
     let sql = format!(
-        "UPDATE {} SET {} WHERE id = ? AND _version = ?",
+        "UPDATE {} SET {} WHERE id = ${} AND _version = ${}",
         entity.table(),
-        parts.join(", ")
+        parts.join(", "),
+        fields.len() + 1,
+        fields.len() + 2
     );
     let mut query = sqlx::query(&sql);
     for (_, value) in fields {
@@ -597,7 +1081,7 @@ pub async fn audit_log(
     );
     sqlx::query(
         "INSERT INTO _audit_log (id, entity, entity_id, action, username, created_at, old_value, new_value, prev_hash, row_hash) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(entity)
@@ -618,14 +1102,15 @@ pub async fn audit_log(
 /// new_value are parsed back to JSON (a value that does not parse
 /// stays a string).
 pub async fn audit_entries(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     entity: &str,
     entity_id: &str,
 ) -> Result<Vec<JsonValue>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT * FROM _audit_log WHERE entity = ? AND entity_id = ? \
-         ORDER BY created_at DESC, rowid DESC",
-    )
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM _audit_log WHERE entity = $1 AND entity_id = $2 \
+         ORDER BY created_at DESC, {}",
+        rowid_expr("DESC")
+    ))
     .bind(entity)
     .bind(entity_id)
     .fetch_all(pool)
@@ -647,18 +1132,63 @@ pub async fn audit_entries(
     Ok(out)
 }
 
+/// Bind a Decimal to a REAL / DOUBLE PRECISION column (block 2).
+/// SQLite takes the exact decimal text (REAL affinity parses it);
+/// PostgreSQL rejects a text parameter for a float8 column ("column
+/// is of type double precision but expression is of type text"), so
+/// it gets the f64 — the same double the column stores either way,
+/// and the value reads back through `dec_from_f64` identically.
+pub fn bind_decimal<'q>(
+    query: sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments<'q>>,
+    value: Decimal,
+) -> sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments<'q>> {
+    use rust_decimal::prelude::ToPrimitive;
+    match backend() {
+        DbKind::Sqlite => query.bind(value.to_string()),
+        DbKind::Postgres => query.bind(value.to_f64().unwrap_or(0.0)),
+    }
+}
+
+/// Placeholder for a bound value in a dynamic INSERT/UPDATE
+/// (block 2). On PostgreSQL, number/integer/boolean columns need an
+/// explicit cast: a NULL is bound as text (`Option::<String>::None`)
+/// and PostgreSQL rejects a text expression — even a NULL — for a
+/// float8/bigint column ("column ... is of type double precision but
+/// expression is of type text"). The cast types the parameter
+/// correctly for NULL and non-NULL alike. SQLite takes plain `$N`.
+fn placeholder(n: usize, field_type: &FieldType) -> String {
+    match backend() {
+        DbKind::Sqlite => format!("${}", n),
+        DbKind::Postgres => match field_type {
+            FieldType::Number => format!("${}::double precision", n),
+            FieldType::Integer | FieldType::Boolean => format!("${}::bigint", n),
+            _ => format!("${}", n),
+        },
+    }
+}
+
+/// A field's declared type, looked up by name in the entity's
+/// field list (used to type placeholders — see `placeholder`).
+fn field_type_of<'a>(defs: &'a [FieldDef], name: &str) -> Option<&'a FieldType> {
+    defs.iter()
+        .find(|f| f.name == name)
+        .map(|f| &f.field_type)
+}
+
 /// Bind one typed value to a query (dynamic number of parameters).
 fn bind_value<'q>(
-    query: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments<'q>>,
     value: &'q DynValue,
-) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, sqlx::any::Any, sqlx::any::AnyArguments<'q>> {
     match value {
         DynValue::Text(s) => query.bind(s),
-        // Step 9.1: a Decimal is bound as its exact decimal text.
-        // A REAL column's affinity converts "1200.5" back to the
-        // float 1200.5 on storage; the exact value lives in the
-        // Decimal the caller computed with — never in a float sum.
-        DynValue::Dec(n) => query.bind(n.to_string()),
+        // Step 9.1: a Decimal is bound as its exact decimal text
+        // on SQLite. A REAL column's affinity converts "1200.5"
+        // back to the float 1200.5 on storage; the exact value
+        // lives in the Decimal the caller computed with — never in
+        // a float sum. (On PostgreSQL see `bind_decimal`: a text
+        // parameter is rejected for a float8 column.)
+        DynValue::Dec(n) => bind_decimal(query, *n),
         DynValue::Int(n) => query.bind(n),
         DynValue::Bool(b) => query.bind(b),
         DynValue::Null => query.bind(Option::<String>::None),
@@ -678,7 +1208,7 @@ pub async fn insert_row<'e, E>(
     date: Option<&str>,
 ) -> Result<String, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let mut columns = vec!["id".to_string()];
     let mut values: Vec<&DynValue> = vec![];
@@ -692,8 +1222,19 @@ where
         columns.push("date".to_string());
         columns.push("posted".to_string());
     }
-    let placeholders = std::iter::repeat("?")
-        .take(columns.len())
+    let placeholders = (1..=columns.len())
+        .map(|i| {
+            // Position 1 is the id (TEXT); the field values follow
+            // in `fields` order; document date/posted are last.
+            if i > 1 && i <= fields.len() + 1 {
+                match field_type_of(&entity.fields, &fields[i - 2].0) {
+                    Some(ty) => placeholder(i, ty),
+                    None => format!("${}", i),
+                }
+            } else {
+                format!("${}", i)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -723,7 +1264,7 @@ pub async fn insert_line<'e, E>(
     fields: &[(String, DynValue)],
 ) -> Result<String, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let line_id = uuid::Uuid::new_v4().to_string();
     let mut columns = vec![
@@ -740,8 +1281,19 @@ where
         columns.push(name.clone());
         values.push(value.clone());
     }
-    let placeholders = std::iter::repeat("?")
-        .take(columns.len())
+    let placeholders = (1..=columns.len())
+        .map(|i| {
+            // Positions 1-3 are id / parent_id / line_no; the line
+            // field values follow in `fields` order.
+            if i > 3 {
+                match field_type_of(&doc.lines, &fields[i - 4].0) {
+                    Some(ty) => placeholder(i, ty),
+                    None => format!("${}", i),
+                }
+            } else {
+                format!("${}", i)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -766,10 +1318,10 @@ pub async fn next_line_no<'e, E>(
     document_id: &str,
 ) -> Result<i64, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let sql = format!(
-        "SELECT COALESCE(MAX(line_no), -1) + 1 FROM {} WHERE parent_id = ?",
+        "SELECT COALESCE(MAX(line_no), -1) + 1 FROM {} WHERE parent_id = $1",
         doc.lines_table()
     );
     let n: i64 = sqlx::query_scalar(&sql)
@@ -791,7 +1343,7 @@ where
 /// rows to movements dated at or before it — the balance as of that
 /// moment in history. None = the current balance.
 pub async fn stock_report(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     schema: &Schema,
     as_of: Option<&str>,
 ) -> Result<Vec<JsonValue>, ApiError> {
@@ -825,7 +1377,11 @@ pub async fn stock_report(
         // datetime() parses every ISO8601 spelling (Z, +00:00, a
         // plain date) into one canonical form, so the comparison is
         // chronological, not lexicographic — stored dates mix forms.
-        sql.push_str(" WHERE datetime(r.date) <= datetime(?)");
+        sql.push_str(&format!(
+            " WHERE {} <= {}",
+            datetime_expr("r.date"),
+            datetime_param(1)
+        ));
     }
     let mut query = sqlx::query(&sql);
     if let Some(as_of) = as_of {
@@ -921,20 +1477,22 @@ pub async fn insert_ledger_row(
             &credit.normalize().to_string(),
         ],
     );
-    sqlx::query(&format!(
+    let sql = format!(
         "INSERT INTO register_{} \
          (id, document_id, document_type, date, memo, account, debit, credit, prev_hash, row_hash) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         register.name
-    ))
+    );
+    let mut query = sqlx::query(&sql)
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(document.1)
     .bind(document.0)
     .bind(date)
     .bind(memo)
-    .bind(account)
-    .bind(debit.to_string())
-    .bind(credit.to_string())
+    .bind(account);
+    query = bind_decimal(query, debit);
+    query = bind_decimal(query, credit);
+    query
     .bind(prev_hash)
     .bind(row_hash)
     .execute(&mut **tx)
@@ -951,7 +1509,7 @@ pub async fn insert_ledger_row(
 /// float arithmetic). Step 9.2: `as_of` limits the rows to entries
 /// dated at or before the timestamp — the trial balance as of then.
 pub async fn trial_balance(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     schema: &Schema,
     as_of: Option<&str>,
 ) -> Result<JsonValue, ApiError> {
@@ -964,7 +1522,11 @@ pub async fn trial_balance(
     if as_of.is_some() {
         // datetime() parses every ISO8601 spelling (Z, +00:00, a
         // plain date) into one canonical form — see stock_report.
-        sql.push_str(" WHERE datetime(date) <= datetime(?)");
+        sql.push_str(&format!(
+            " WHERE {} <= {}",
+            datetime_expr("date"),
+            datetime_param(1)
+        ));
     }
     let mut query = sqlx::query(&sql);
     if let Some(as_of) = as_of {
@@ -1029,7 +1591,7 @@ pub async fn insert_register_row<'e, E>(
     date: Option<&str>,
 ) -> Result<String, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let mut columns = vec![
         "id".to_string(),
@@ -1054,8 +1616,19 @@ where
         columns.push(name.clone());
         values.push(value.clone());
     }
-    let placeholders = std::iter::repeat("?")
-        .take(columns.len())
+    let placeholders = (1..=columns.len())
+        .map(|i| {
+            // Positions 1-4 are id / document_id / document_type /
+            // date; the field values follow in `fields` order.
+            if i > 4 {
+                match field_type_of(&entity.fields, &fields[i - 5].0) {
+                    Some(ty) => placeholder(i, ty),
+                    None => format!("${}", i),
+                }
+            } else {
+                format!("${}", i)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -1076,7 +1649,7 @@ where
 /// filter: newest `date` first (ties broken by insertion order).
 /// Only dimension columns are filterable; other query params are ignored.
 pub async fn latest_info_row(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     register: &crate::metadata::RegisterDef,
     filters: &std::collections::HashMap<String, String>,
 ) -> Result<Option<JsonValue>, ApiError> {
@@ -1086,7 +1659,11 @@ pub async fn latest_info_row(
     let mut values: Vec<String> = vec![];
     for dim in &register.dimensions {
         if let Some(v) = filters.get(&dim.name) {
-            clauses.push(format!("{} = ?", dim.name));
+            clauses.push(format!(
+                "{} = {}",
+                dim.name,
+                placeholder(clauses.len() + 1, &dim.field_type)
+            ));
             values.push(v.clone());
         }
     }
@@ -1094,7 +1671,7 @@ pub async fn latest_info_row(
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    sql.push_str(" ORDER BY date DESC, rowid DESC LIMIT 1");
+    sql.push_str(&format!(" ORDER BY date DESC, {} LIMIT 1", rowid_expr("DESC")));
     let mut query = sqlx::query(&sql);
     for v in &values {
         query = query.bind(v);
@@ -1112,11 +1689,12 @@ pub async fn load_info_rows<'e, E>(
     register: &crate::metadata::RegisterDef,
 ) -> Result<Vec<JsonValue>, ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let rows = sqlx::query(&format!(
-        "SELECT * FROM register_{} ORDER BY date DESC, rowid DESC",
-        register.name
+        "SELECT * FROM register_{} ORDER BY date DESC, {}",
+        register.name,
+        rowid_expr("DESC")
     ))
     .fetch_all(executor)
     .await?;
@@ -1131,7 +1709,7 @@ where
 /// there is nothing to inject through. The result is
 /// { report, columns: [group_by..., m_0...], rows: [...] }.
 pub async fn custom_report(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     schema: &Schema,
     report: &crate::metadata::ReportDef,
 ) -> Result<JsonValue, ApiError> {
@@ -1177,4 +1755,4 @@ pub async fn custom_report(
     }))
 }
 
-pub type Tx<'c> = Transaction<'c, Sqlite>;
+pub type Tx<'c> = Transaction<'c, sqlx::any::Any>;

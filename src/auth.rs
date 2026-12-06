@@ -30,7 +30,7 @@ use axum::{
     Json,
 };
 use serde_json::json;
-use sqlx::SqlitePool;
+use crate::db::AnyPool;
 
 use crate::api::ApiState;
 use crate::error::ApiError;
@@ -105,15 +105,23 @@ fn verify_password(hash: &str, password: &str) -> bool {
 
 /// Create a user if the username does not exist yet (idempotent).
 pub async fn ensure_user(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     username: &str,
     password: &str,
     role: &str,
 ) -> Result<(), ApiError> {
     let hash = hash_password(password)?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO _users (id, username, password_hash, role) VALUES (?, ?, ?, ?)",
-    )
+    // Block 2: INSERT OR IGNORE is SQLite-only; PostgreSQL needs
+    // ON CONFLICT DO NOTHING (username is UNIQUE in both).
+    let sql = match crate::db::backend() {
+        crate::db::DbKind::Sqlite => {
+            "INSERT OR IGNORE INTO _users (id, username, password_hash, role) VALUES ($1, $2, $3, $4)"
+        }
+        crate::db::DbKind::Postgres => {
+            "INSERT INTO _users (id, username, password_hash, role) VALUES ($1, $2, $3, $4) ON CONFLICT (username) DO NOTHING"
+        }
+    };
+    sqlx::query(sql)
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(username)
     .bind(hash)
@@ -126,7 +134,7 @@ pub async fn ensure_user(
 /// Default users for the roles the schema defines: admin/admin and
 /// cashier/cashier. Called at startup (and therefore on `--seed` runs
 /// too). A role that the schema does not define gets no user.
-pub async fn ensure_default_users(pool: &SqlitePool, schema: &Schema) -> Result<(), ApiError> {
+pub async fn ensure_default_users(pool: &AnyPool, schema: &Schema) -> Result<(), ApiError> {
     for (username, role) in [("admin", "admin"), ("cashier", "cashier")] {
         if schema.find_role(role).is_some() {
             ensure_user(pool, username, username, role).await?;
@@ -137,12 +145,12 @@ pub async fn ensure_default_users(pool: &SqlitePool, schema: &Schema) -> Result<
 
 /// Check a username + password against `_users`. Some(Session) on success.
 pub async fn verify_login(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     username: &str,
     password: &str,
 ) -> Result<Option<Session>, ApiError> {
     let row = sqlx::query(
-        "SELECT username, password_hash, role FROM _users WHERE username = ?",
+        "SELECT username, password_hash, role FROM _users WHERE username = $1",
     )
     .bind(username)
     .fetch_optional(pool)

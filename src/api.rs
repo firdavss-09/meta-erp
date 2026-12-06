@@ -8,7 +8,7 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value as JsonValue};
-use sqlx::SqlitePool;
+use crate::db::AnyPool;
 
 use crate::db;
 use crate::error::ApiError;
@@ -22,7 +22,7 @@ pub struct ApiState {
     /// server. Handlers snapshot it with `schema_snapshot()` (a cheap
     /// Arc clone) and never hold the lock across an `.await`.
     pub schema: Arc<std::sync::RwLock<Arc<Schema>>>,
-    pub pool: SqlitePool,
+    pub pool: AnyPool,
     /// Path of the schema.yaml file (v1.0): the Visual Configurator
     /// saves edits back here before hot-reloading.
     pub schema_path: String,
@@ -376,7 +376,7 @@ async fn update_in_tx(
     }
     if let Some(lines) = new_lines {
         sqlx::query(&format!(
-            "DELETE FROM {} WHERE parent_id = ?",
+            "DELETE FROM {} WHERE parent_id = $1",
             entity.lines_table()
         ))
         .bind(id)
@@ -442,14 +442,14 @@ async fn delete_in_tx(
     }
     if entity.kind == EntityKind::Document {
         sqlx::query(&format!(
-            "DELETE FROM {} WHERE parent_id = ?",
+            "DELETE FROM {} WHERE parent_id = $1",
             entity.lines_table()
         ))
         .bind(id)
         .execute(&mut **tx)
         .await?;
     }
-    sqlx::query(&format!("DELETE FROM {} WHERE id = ?", entity.table()))
+    sqlx::query(&format!("DELETE FROM {} WHERE id = $1", entity.table()))
         .bind(id)
         .execute(&mut **tx)
         .await?;

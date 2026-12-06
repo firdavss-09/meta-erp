@@ -278,11 +278,11 @@ pub async fn batches_report(
     let mut clauses: Vec<String> = vec![];
     let mut values: Vec<String> = vec![];
     if let Some(product) = params.get("product") {
-        clauses.push("item = ?".to_string());
+        clauses.push(format!("item = ${}", values.len() + 1));
         values.push(product.clone());
     }
     if let Some(warehouse) = params.get("warehouse") {
-        clauses.push("warehouse = ?".to_string());
+        clauses.push(format!("warehouse = ${}", values.len() + 1));
         values.push(warehouse.clone());
     }
     if let Some(days) = params.get("days") {
@@ -293,7 +293,7 @@ pub async fn batches_report(
             return Err(ApiError::bad_request("?days= must not be negative"));
         }
         let cutoff = chrono::Utc::now().date_naive() + chrono::Duration::days(days);
-        clauses.push("expiry_date IS NOT NULL AND expiry_date <= ?".to_string());
+        clauses.push(format!("expiry_date IS NOT NULL AND expiry_date <= ${}", values.len() + 1));
         values.push(cutoff.format("%Y-%m-%d").to_string());
     }
     if !clauses.is_empty() {
@@ -301,7 +301,10 @@ pub async fn batches_report(
         sql.push_str(&clauses.join(" AND "));
     }
     // FEFO order: soonest expiry first, batches without an expiry last.
-    sql.push_str(" ORDER BY expiry_date IS NULL, expiry_date ASC, date ASC, rowid ASC");
+    sql.push_str(&format!(
+        " ORDER BY expiry_date IS NULL, expiry_date ASC, date ASC, {}",
+        crate::db::rowid_expr("ASC")
+    ));
     let mut query = sqlx::query(&sql);
     for v in &values {
         query = query.bind(v);

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::{json, Value as JsonValue};
-use sqlx::SqlitePool;
+use crate::db::AnyPool;
 
 use crate::db::{self, decimal_json, json_to_decimal};
 use crate::error::ApiError;
@@ -32,7 +32,7 @@ struct Movement {
 /// Any error (script throw, insufficient stock, missing script) rolls
 /// the whole transaction back.
 pub async fn post_document(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     schema: &Schema,
     scripts_dir: &std::path::Path,
     plugins: &crate::plugins::PluginSet,
@@ -519,22 +519,24 @@ async fn post_inner(
     for m in &movements {
         let movement_id = uuid::Uuid::new_v4().to_string();
         let sql = format!(
-            "INSERT INTO {} (id, document_id, document_type, date, {}, {}, {}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO {} (id, document_id, document_type, date, {}, {}, {}) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             register.table(),
             register.item_dim,
             register.warehouse_dim,
             register.resource
         );
-        sqlx::query(&sql)
+        let mut query = sqlx::query(&sql)
             .bind(movement_id)
             .bind(id)
             .bind(&entity.name)
             .bind(&date)
             .bind(&m.product)
-            .bind(&m.warehouse)
-            .bind(m.quantity.to_string())
-            .execute(&mut **tx)
-            .await?;
+            .bind(&m.warehouse);
+        // Block 2: the movement quantity lands in the register's
+        // REAL / DOUBLE PRECISION resource column — bind it through
+        // db::bind_decimal (text is rejected on PostgreSQL).
+        query = crate::db::bind_decimal(query, m.quantity);
+        query.execute(&mut **tx).await?;
     }
 
     // 7e. FIFO costing (step 9.1): when the stock register has
@@ -735,7 +737,7 @@ async fn post_inner(
 
     // 8. Mark the document posted (guarded: only if still a draft).
     let sql = format!(
-        "UPDATE {} SET posted = 1 WHERE id = ? AND posted = 0",
+        "UPDATE {} SET posted = 1 WHERE id = $1 AND posted = 0",
         entity.table()
     );
     let affected = sqlx::query(&sql)
@@ -774,7 +776,7 @@ async fn post_inner(
 // ---------------------------------------------------------------------------
 
 pub async fn unpost_document(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     schema: &Schema,
     doc_name: &str,
     id: &str,
@@ -818,7 +820,7 @@ async fn unpost_inner(
     // This document's movements, grouped by (item, warehouse).
     let rows = sqlx::query(&format!(
         "SELECT {}, {} , SUM({}) AS qty FROM {} \
-         WHERE document_type = ? AND document_id = ? GROUP BY {}, {}",
+         WHERE document_type = $1 AND document_id = $2 GROUP BY {}, {}",
         register.item_dim,
         register.warehouse_dim,
         register.resource,
@@ -874,7 +876,7 @@ async fn unpost_inner(
 
     // Delete exactly this document's movements.
     let removed = sqlx::query(&format!(
-        "DELETE FROM {} WHERE document_type = ? AND document_id = ?",
+        "DELETE FROM {} WHERE document_type = $1 AND document_id = $2",
         register.table()
     ))
     .bind(&entity.name)
@@ -894,7 +896,7 @@ async fn unpost_inner(
             continue;
         }
         let n = sqlx::query(&format!(
-            "DELETE FROM register_{} WHERE document_type = ? AND document_id = ?",
+            "DELETE FROM register_{} WHERE document_type = $1 AND document_id = $2",
             reg.name
         ))
         .bind(&entity.name)
@@ -918,7 +920,7 @@ async fn unpost_inner(
 
     // Mark the document a draft again (guarded: only if still posted).
     let affected = sqlx::query(&format!(
-        "UPDATE {} SET posted = 0 WHERE id = ? AND posted = 1",
+        "UPDATE {} SET posted = 0 WHERE id = $1 AND posted = 1",
         entity.table()
     ))
     .bind(id)
@@ -949,7 +951,7 @@ async fn load_header(
     entity: &EntityDef,
     id: &str,
 ) -> Result<JsonValue, ApiError> {
-    let sql = format!("SELECT * FROM {} WHERE id = ?", entity.table());
+    let sql = format!("SELECT * FROM {} WHERE id = $1", entity.table());
     let row = sqlx::query(&sql)
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -964,7 +966,7 @@ async fn load_lines(
     id: &str,
 ) -> Result<Vec<JsonValue>, ApiError> {
     let sql = format!(
-        "SELECT * FROM {} WHERE parent_id = ? ORDER BY line_no",
+        "SELECT * FROM {} WHERE parent_id = $1 ORDER BY line_no",
         entity.lines_table()
     );
     let rows = sqlx::query(&sql)

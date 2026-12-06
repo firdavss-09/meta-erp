@@ -55,7 +55,7 @@ pub async fn run_job(state: &ApiState, job: &JobDef) -> (String, String) {
 }
 
 async fn record_run(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::AnyPool,
     job_name: &str,
     started_at: &str,
     finished_at: &str,
@@ -64,7 +64,7 @@ async fn record_run(
 ) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO _job_runs (id, job_name, started_at, finished_at, status, output) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(job_name)
@@ -99,9 +99,10 @@ pub fn spawn_jobs(state: ApiState) {
 pub async fn list_jobs(state: &ApiState) -> Result<Vec<JsonValue>, ApiError> {
     let mut out = vec![];
     for job in &state.schema_snapshot().jobs {
-        let last = sqlx::query(
-            "SELECT * FROM _job_runs WHERE job_name = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
-        )
+        let last = sqlx::query(&format!(
+            "SELECT * FROM _job_runs WHERE job_name = $1 ORDER BY started_at DESC, {} LIMIT 1",
+            crate::db::rowid_expr("DESC")
+        ))
         .bind(&job.name)
         .fetch_optional(&state.pool)
         .await?
@@ -119,9 +120,10 @@ pub async fn list_jobs(state: &ApiState) -> Result<Vec<JsonValue>, ApiError> {
 
 /// Recent runs across all jobs, newest first (for the UI Jobs page).
 pub async fn recent_runs(state: &ApiState, limit: i64) -> Result<Vec<JsonValue>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT * FROM _job_runs ORDER BY started_at DESC, rowid DESC LIMIT ?",
-    )
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM _job_runs ORDER BY started_at DESC, {} LIMIT $1",
+        crate::db::rowid_expr("DESC")
+    ))
     .bind(limit)
     .fetch_all(&state.pool)
     .await?;
@@ -133,6 +135,13 @@ pub async fn recent_runs(state: &ApiState, limit: i64) -> Result<Vec<JsonValue>,
 // ---------------------------------------------------------------------------
 
 async fn run_backup(state: &ApiState) -> Result<String, ApiError> {
+    // Block 2: VACUUM INTO is SQLite-only — on PostgreSQL the job
+    // records this as an error instead of crashing or writing garbage.
+    if crate::db::backend() == crate::db::DbKind::Postgres {
+        return Err(ApiError::internal(
+            "VACUUM INTO is SQLite-only; use pg_dump",
+        ));
+    }
     let stem = std::path::Path::new(&state.database_path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -242,7 +251,7 @@ async fn run_script(state: &ApiState, job: &JobDef) -> Result<String, ApiError> 
 /// Stock data for a job script: per-pair balances, per-item totals,
 /// and the item catalog rows ([{id, name}]).
 async fn load_job_data(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::AnyPool,
     schema: &Schema,
 ) -> Result<(JsonValue, JsonValue, JsonValue), ApiError> {
     let mut stock_map = serde_json::Map::new();

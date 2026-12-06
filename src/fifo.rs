@@ -18,7 +18,7 @@ use std::str::FromStr;
 
 use rust_decimal::Decimal;
 use serde_json::{json, Value as JsonValue};
-use sqlx::{Row, Sqlite};
+use sqlx::Row;
 
 use crate::db::{decimal_json, json_to_decimal};
 use crate::error::ApiError;
@@ -54,11 +54,11 @@ pub async fn create_batch<'e, E>(
     expiry_date: Option<&str>,
 ) -> Result<(), ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     sqlx::query(
         "INSERT INTO _batches (id, register, item, warehouse, quantity, unit_cost, \
-         document_type, document_id, date, batch_no, expiry_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         document_type, document_id, date, batch_no, expiry_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(register)
@@ -95,12 +95,13 @@ pub async fn consume_fifo(
     quantity: Decimal,
     document: (&str, &str),
 ) -> Result<Decimal, ApiError> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT id, quantity, unit_cost FROM _batches \
-         WHERE register = ? AND item = ? AND warehouse = ? \
+         WHERE register = $1 AND item = $2 AND warehouse = $3 \
          AND CAST(quantity AS REAL) > 0 \
-         ORDER BY expiry_date IS NULL, expiry_date ASC, date ASC, rowid ASC",
-    )
+         ORDER BY expiry_date IS NULL, expiry_date ASC, date ASC, {}",
+        crate::db::rowid_expr("ASC")
+    ))
     .bind(register)
     .bind(item)
     .bind(warehouse)
@@ -129,14 +130,14 @@ pub async fn consume_fifo(
         let take = remaining.min(batch.quantity);
         cogs += take * batch.unit_cost;
         let left = batch.quantity - take;
-        sqlx::query("UPDATE _batches SET quantity = ? WHERE id = ?")
+        sqlx::query("UPDATE _batches SET quantity = $1 WHERE id = $2")
             .bind(left.to_string())
             .bind(&batch.id)
             .execute(&mut **tx)
             .await?;
         sqlx::query(
             "INSERT INTO _batch_consumptions (id, batch_id, document_type, document_id, quantity) \
-             VALUES (?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&batch.id)
@@ -170,11 +171,11 @@ pub async fn record_cogs<'e, E>(
     date: &str,
 ) -> Result<(), ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     sqlx::query(
         "INSERT INTO _cogs (id, document_type, document_id, item, warehouse, \
-         quantity, revenue, cogs, profit, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         quantity, revenue, cogs, profit, date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(document.0)
@@ -193,8 +194,8 @@ where
 
 /// The COGS report: every recorded sale with its revenue, FIFO cost
 /// and profit, plus totals. Newest first.
-pub async fn cogs_report(pool: &sqlx::SqlitePool) -> Result<JsonValue, ApiError> {
-    let rows = sqlx::query("SELECT * FROM _cogs ORDER BY date DESC, rowid DESC")
+pub async fn cogs_report(pool: &crate::db::AnyPool) -> Result<JsonValue, ApiError> {
+    let rows = sqlx::query(&format!("SELECT * FROM _cogs ORDER BY date DESC, {}", crate::db::rowid_expr("DESC")))
         .fetch_all(pool)
         .await?;
     let mut out = vec![];
@@ -248,7 +249,7 @@ pub async fn batches_consumed(
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM _batch_consumptions c \
          WHERE c.batch_id IN (SELECT id FROM _batches \
-         WHERE document_type = ? AND document_id = ?)",
+         WHERE document_type = $1 AND document_id = $2)",
     )
     .bind(document.0)
     .bind(document.1)
@@ -271,7 +272,7 @@ pub async fn undo_fifo(
     // 1. Put consumed quantities back into their batches.
     let consumptions = sqlx::query(
         "SELECT batch_id, quantity FROM _batch_consumptions \
-         WHERE document_type = ? AND document_id = ?",
+         WHERE document_type = $1 AND document_id = $2",
     )
     .bind(document.0)
     .bind(document.1)
@@ -283,13 +284,13 @@ pub async fn undo_fifo(
         let qty: String = row.try_get("quantity").unwrap_or_default();
         let add = parse_dec(&qty);
         let current: Option<String> =
-            sqlx::query_scalar("SELECT quantity FROM _batches WHERE id = ?")
+            sqlx::query_scalar("SELECT quantity FROM _batches WHERE id = $1")
                 .bind(&batch_id)
                 .fetch_optional(&mut **tx)
                 .await?;
         if let Some(current) = current {
             let new_qty = parse_dec(&current) + add;
-            sqlx::query("UPDATE _batches SET quantity = ? WHERE id = ?")
+            sqlx::query("UPDATE _batches SET quantity = $1 WHERE id = $2")
                 .bind(new_qty.to_string())
                 .bind(&batch_id)
                 .execute(&mut **tx)
@@ -298,7 +299,7 @@ pub async fn undo_fifo(
         }
     }
     let deleted_consumptions = sqlx::query(
-        "DELETE FROM _batch_consumptions WHERE document_type = ? AND document_id = ?",
+        "DELETE FROM _batch_consumptions WHERE document_type = $1 AND document_id = $2",
     )
     .bind(document.0)
     .bind(document.1)
@@ -308,7 +309,7 @@ pub async fn undo_fifo(
     let _ = deleted_consumptions;
     // 2. Delete the document's COGS rows.
     let deleted_cogs = sqlx::query(
-        "DELETE FROM _cogs WHERE document_type = ? AND document_id = ?",
+        "DELETE FROM _cogs WHERE document_type = $1 AND document_id = $2",
     )
     .bind(document.0)
     .bind(document.1)
@@ -317,7 +318,7 @@ pub async fn undo_fifo(
     .rows_affected();
     // 3. Delete the batches this document created (a receipt's).
     let deleted_batches = sqlx::query(
-        "DELETE FROM _batches WHERE document_type = ? AND document_id = ?",
+        "DELETE FROM _batches WHERE document_type = $1 AND document_id = $2",
     )
     .bind(document.0)
     .bind(document.1)

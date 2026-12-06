@@ -19,7 +19,7 @@
 //! (useful after adding a webhook, or in tests).
 
 use serde_json::{json, Value as JsonValue};
-use sqlx::{Sqlite, SqlitePool};
+use crate::db::AnyPool;
 
 use crate::api::ApiState;
 use crate::db;
@@ -47,13 +47,13 @@ pub async fn enqueue_outbox_row<'e, E>(
     webhook_url: &str,
 ) -> Result<(), ApiError>
 where
-    E: sqlx::Executor<'e, Database = Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let payload_text = serde_json::to_string(payload)
         .map_err(|e| ApiError::internal(format!("event payload: {}", e)))?;
     sqlx::query(
         "INSERT INTO _outbox (id, topic, payload, webhook_url, status, attempts, created_at) \
-         VALUES (?, ?, ?, ?, 'pending', 0, ?)",
+         VALUES ($1, $2, $3, $4, 'pending', 0, $5)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(topic)
@@ -88,11 +88,12 @@ pub fn spawn_outbox_worker(state: ApiState) {
 /// webhook URL. Returns (delivered, failed, still pending afterwards).
 pub async fn deliver_pending(state: &ApiState) -> (usize, usize, usize) {
     let now = chrono::Utc::now().to_rfc3339();
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT * FROM _outbox WHERE status = 'pending' \
-         AND (next_attempt_at IS NULL OR next_attempt_at <= ?) \
-         ORDER BY created_at, rowid LIMIT 10",
-    )
+         AND (next_attempt_at IS NULL OR next_attempt_at <= $1) \
+         ORDER BY created_at, {} LIMIT 10",
+        crate::db::rowid_expr("ASC")
+    ))
     .bind(&now)
     .fetch_all(&state.pool)
     .await;
@@ -120,7 +121,7 @@ pub async fn deliver_pending(state: &ApiState) -> (usize, usize, usize) {
         let result = state.http.post(&url).json(&payload).send().await;
         match result {
             Ok(resp) if resp.status().is_success() => {
-                let _ = sqlx::query("UPDATE _outbox SET status = 'sent' WHERE id = ?")
+                let _ = sqlx::query("UPDATE _outbox SET status = 'sent' WHERE id = $1")
                     .bind(id)
                     .execute(&state.pool)
                     .await;
@@ -143,12 +144,12 @@ pub async fn deliver_pending(state: &ApiState) -> (usize, usize, usize) {
 /// A failed delivery: one more attempt, the error recorded, the next
 /// attempt scheduled with backoff (30 s x attempts, capped at 1 h).
 /// The row stays `pending` — the worker keeps retrying.
-async fn mark_failed(pool: &SqlitePool, id: &str, attempts: i64, error: &str) {
+async fn mark_failed(pool: &AnyPool, id: &str, attempts: i64, error: &str) {
     let next = attempts + 1;
     let delay = std::cmp::min(30 * next, 3600);
     let next_at = (chrono::Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339();
     let _ = sqlx::query(
-        "UPDATE _outbox SET attempts = ?, last_error = ?, next_attempt_at = ? WHERE id = ?",
+        "UPDATE _outbox SET attempts = $1, last_error = $2, next_attempt_at = $3 WHERE id = $4",
     )
     .bind(next)
     .bind(error)
@@ -158,7 +159,7 @@ async fn mark_failed(pool: &SqlitePool, id: &str, attempts: i64, error: &str) {
     .await;
 }
 
-async fn count_pending(pool: &SqlitePool) -> usize {
+async fn count_pending(pool: &AnyPool) -> usize {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM _outbox WHERE status = 'pending'")
         .fetch_one(pool)
         .await
@@ -167,9 +168,10 @@ async fn count_pending(pool: &SqlitePool) -> usize {
 
 /// Outbox rows, newest first (for `GET /api/outbox`).
 pub async fn list_outbox(state: &ApiState, limit: i64) -> Result<Vec<JsonValue>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT * FROM _outbox ORDER BY created_at DESC, rowid DESC LIMIT ?",
-    )
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM _outbox ORDER BY created_at DESC, {} LIMIT $1",
+        crate::db::rowid_expr("DESC")
+    ))
     .bind(limit)
     .fetch_all(&state.pool)
     .await?;

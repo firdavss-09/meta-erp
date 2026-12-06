@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value as JsonValue};
-use sqlx::SqlitePool;
+use crate::db::AnyPool;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::db;
@@ -33,7 +33,7 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Run the MCP server until stdin closes.
 pub async fn run_mcp(
     schema: Arc<Schema>,
-    pool: SqlitePool,
+    pool: AnyPool,
     scripts_dir: PathBuf,
     plugins: Arc<crate::plugins::PluginSet>,
 ) -> anyhow::Result<()> {
@@ -56,7 +56,7 @@ pub async fn run_mcp(
 /// Handle one JSON-RPC message. Returns None for notifications (no reply).
 async fn handle_message(
     schema: &Arc<Schema>,
-    pool: &SqlitePool,
+    pool: &AnyPool,
     scripts_dir: &PathBuf,
     plugins: &Arc<crate::plugins::PluginSet>,
     line: &str,
@@ -191,7 +191,7 @@ fn error_result(message: String) -> JsonValue {
 
 async fn call_tool(
     schema: &Arc<Schema>,
-    pool: &SqlitePool,
+    pool: &AnyPool,
     scripts_dir: &PathBuf,
     plugins: &Arc<crate::plugins::PluginSet>,
     name: &str,
@@ -233,7 +233,7 @@ async fn call_tool(
 
 async fn list_records(
     schema: &Arc<Schema>,
-    pool: &SqlitePool,
+    pool: &AnyPool,
     args: &JsonValue,
 ) -> Result<String, ApiError> {
     let entity_name = args
@@ -268,7 +268,7 @@ async fn list_records(
 /// Latest record of an information register (step 7.2).
 async fn get_latest_record(
     schema: &Arc<Schema>,
-    pool: &SqlitePool,
+    pool: &AnyPool,
     args: &JsonValue,
 ) -> Result<String, ApiError> {
     use crate::metadata::RegisterType;
@@ -301,7 +301,7 @@ async fn get_latest_record(
 /// Create a document from structured arguments, then post it right away.
 async fn create_and_post(
     schema: &Arc<Schema>,
-    pool: &SqlitePool,
+    pool: &AnyPool,
     scripts_dir: &PathBuf,
     plugins: &Arc<crate::plugins::PluginSet>,
     args: &JsonValue,
