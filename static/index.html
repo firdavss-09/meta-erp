@@ -32,6 +32,14 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
           Search <span class="kbd">Ctrl K</span>
         </button>
+        <!-- Language switcher (v1.0, block 3): sets the `lang` cookie
+             and reloads; the sidebar, dashboard and login page follow it. -->
+        <select id="lang-select" class="lang-select" title="Language">
+          <option value="uz-latn">O'zbekcha</option>
+          <option value="uz-cyrl">Ўзбекча</option>
+          <option value="ru">Русский</option>
+          <option value="en">English</option>
+        </select>
         <button class="icon-btn" id="theme-toggle" type="button" title="Toggle dark / light mode"></button>
         <span class="status-text"><span class="status-dot"></span> Server running</span>
         <a href="/api/schema" class="btn btn-sm">Schema JSON</a>
@@ -74,6 +82,21 @@
       if (window.__metaInitDashboard) window.__metaInitDashboard();
     });
     renderThemeBtn();
+
+    // ---------- Language switcher (v1.0, block 3) ----------
+    // The `lang` cookie is read server-side by /ui/menu, /ui/dashboard
+    // and /login. Changing it reloads the page so the new language
+    // applies everywhere at once.
+    (function () {
+      var sel = document.getElementById('lang-select');
+      if (!sel) return;
+      var m = document.cookie.match(/(?:^|; )lang=([^;]*)/);
+      if (m) sel.value = decodeURIComponent(m[1]);
+      sel.addEventListener('change', function () {
+        document.cookie = 'lang=' + encodeURIComponent(sel.value) + '; Path=/; Max-Age=31536000; SameSite=Lax';
+        window.location.reload();
+      });
+    })();
 
     // ---------- Toasts (step 5.2) ----------
     function showToast(text, kind) {

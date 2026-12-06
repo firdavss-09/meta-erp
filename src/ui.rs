@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use axum::{
     extract::{Extension, Form, Path, Query, State},
+    http::HeaderMap,
     response::Html,
     Json,
 };
@@ -112,16 +113,24 @@ fn is_num(value: &JsonValue) -> bool {
 pub async fn menu(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
+    headers: HeaderMap,
 ) -> Html<String> {
     let schema = &state.schema_snapshot();
+    // v1.0, block 3 (i18n): the sidebar labels follow the `lang`
+    // cookie (default uz-latn). Schema labels (catalog/document names)
+    // are business data and stay as the schema defines them.
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
     let mut out = String::new();
     out.push_str("<div class=\"brand\" style=\"padding: 2px 8px 14px;\">Meta-ERP<small>Single binary · SQLite · Rust</small></div>");
     out.push_str("<nav>");
     // Dashboard.
     out.push_str(&format!(
-        "<div class=\"nav-group\"><div class=\"nav-group-label\">Overview</div>\
-         <a href=\"#\" class=\"nav-link active\" hx-get=\"/ui/dashboard\" hx-target=\"#content\">{}Dashboard</a></div>",
-        icon("dashboard")
+        "<div class=\"nav-group\"><div class=\"nav-group-label\">{}</div>\
+         <a href=\"#\" class=\"nav-link active\" hx-get=\"/ui/dashboard\" hx-target=\"#content\">{}{}</a></div>",
+        esc(&t("nav.overview")),
+        icon("dashboard"),
+        esc(&t("nav.dashboard"))
     ));
     let visible = |items: Vec<(String, String)>| -> Vec<(String, String)> {
         items
@@ -132,12 +141,12 @@ pub async fn menu(
     let catalogs = visible(schema.catalogs.iter().map(|c| (c.name.clone(), c.label.clone())).collect::<Vec<_>>());
     let documents = visible(schema.documents.iter().map(|d| (d.name.clone(), d.label.clone())).collect::<Vec<_>>());
     let registers = visible(schema.registers.iter().map(|r| (r.name.clone(), r.label.clone())).collect::<Vec<_>>());
-    out.push_str(&group_html(schema, "Catalogs", "package", &catalogs));
-    out.push_str(&group_html(schema, "Documents", "file-text", &documents));
-    out.push_str(&group_html(schema, "Registers", "table", &registers));
+    out.push_str(&group_html(schema, &t("nav.catalogs"), "package", &catalogs));
+    out.push_str(&group_html(schema, &t("nav.documents"), "file-text", &documents));
+    out.push_str(&group_html(schema, &t("nav.registers"), "table", &registers));
 
     // Reports.
-    let mut reports = String::from("<div class=\"nav-group\"><div class=\"nav-group-label\">Reports</div>");
+    let mut reports = format!("<div class=\"nav-group\"><div class=\"nav-group-label\">{}</div>", esc(&t("nav.reports")));
     let stock_name = crate::metadata::stock_register(schema).map(|r| r.name);
     if stock_name
         .as_deref()
@@ -145,12 +154,14 @@ pub async fn menu(
         .unwrap_or(true)
     {
         reports.push_str(&format!(
-            "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/reports/stock\" hx-target=\"#content\">{}Stock balances</a>",
-            icon("chart")
+            "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/reports/stock\" hx-target=\"#content\">{}{}</a>",
+            icon("chart"),
+            esc(&t("nav.stock"))
         ));
         reports.push_str(&format!(
-            "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/reports/cogs\" hx-target=\"#content\">{}COGS &amp; profit</a>",
-            icon("chart")
+            "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/reports/cogs\" hx-target=\"#content\">{}{}</a>",
+            icon("chart"),
+            esc(&t("nav.cogs"))
         ));
     }
     // Step 8.2: trial balance, only when the schema has a ledger.
@@ -158,8 +169,9 @@ pub async fn menu(
     if let Some(ledger) = &ledger_name {
         if auth.can(schema, ledger, "read") {
             reports.push_str(&format!(
-                "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/reports/trial-balance\" hx-target=\"#content\">{}Trial balance</a>",
-                icon("chart")
+                "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/reports/trial-balance\" hx-target=\"#content\">{}{}</a>",
+                icon("chart"),
+                esc(&t("nav.trial_balance"))
             ));
         }
     }
@@ -181,14 +193,16 @@ pub async fn menu(
     out.push_str(&reports);
 
     // System & Integrity.
-    let mut system = String::from("<div class=\"nav-group\"><div class=\"nav-group-label\">System &amp; Integrity</div>");
+    let mut system = format!("<div class=\"nav-group\"><div class=\"nav-group-label\">{}</div>", esc(&t("nav.system")));
     system.push_str(&format!(
-        "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/system/verify\" hx-target=\"#content\">{}Verify integrity</a>",
-        icon("shield")
+        "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/system/verify\" hx-target=\"#content\">{}{}</a>",
+        icon("shield"),
+        esc(&t("nav.verify"))
     ));
     system.push_str(&format!(
-        "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/outbox\" hx-target=\"#content\">{}Webhook outbox</a>",
-        icon("send")
+        "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/outbox\" hx-target=\"#content\">{}{}</a>",
+        icon("send"),
+        esc(&t("nav.outbox"))
     ));
     // v1.0, block 3: AI approval queue — only shown to roles that
     // may read it (open mode: everyone).
@@ -200,8 +214,9 @@ pub async fn menu(
     }
     // Visual Configurator (v1.0, block 1): edit the business model.
     system.push_str(&format!(
-        "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/configurator\" hx-target=\"#content\">{}Configurator</a>",
-        icon("settings")
+        "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/configurator\" hx-target=\"#content\">{}{}</a>",
+        icon("settings"),
+        esc(&t("nav.configurator"))
     ));
     system.push_str("</div>");
     out.push_str(&system);
@@ -209,9 +224,11 @@ pub async fn menu(
     // Jobs.
     if auth.can(schema, "jobs", "read") {
         out.push_str(&format!(
-            "<div class=\"nav-group\"><div class=\"nav-group-label\">Jobs</div>\
-             <a href=\"#\" class=\"nav-link\" hx-get=\"/ui/jobs\" hx-target=\"#content\">{}Scheduled jobs</a></div>",
-            icon("clock")
+            "<div class=\"nav-group\"><div class=\"nav-group-label\">{}</div>\
+             <a href=\"#\" class=\"nav-link\" hx-get=\"/ui/jobs\" hx-target=\"#content\">{}{}</a></div>",
+            esc(&t("nav.jobs")),
+            icon("clock"),
+            esc(&t("nav.jobs"))
         ));
     }
     out.push_str("</nav>");
@@ -999,15 +1016,25 @@ pub async fn unpost_document_form(
 }
 
 /// GET /ui/dashboard — home: entity counts + stock balance cards.
-pub async fn dashboard_fragment(State(state): State<ApiState>) -> Html<String> {
-    match dashboard_inner(&state).await {
+pub async fn dashboard_fragment(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Html<String> {
+    // v1.0, block 3 (i18n): title/subtitle follow the `lang` cookie.
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match dashboard_inner(&state, lang).await {
         Ok(html) => Html(html),
         Err(e) => err_html(&e.message),
     }
 }
 
-async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
-    let mut s = String::from("<h1 class=\"page-title\">Dashboard</h1><p class=\"page-sub\">Stock, sales and ledger integrity at a glance.</p>");
+async fn dashboard_inner(state: &ApiState, lang: &str) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
+    let mut s = format!(
+        "<h1 class=\"page-title\">{}</h1><p class=\"page-sub\">{}</p>",
+        esc(&t("dashboard.title")),
+        esc(&t("dashboard.subtitle"))
+    );
 
     // Summary counts.
     s.push_str("<div class=\"card-grid\">");
@@ -1038,10 +1065,10 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
         None => 0,
     };
     for (label, value) in [
-        ("Catalog rows", total_rows),
-        ("Documents", total_docs),
-        ("Posted", posted_docs),
-        ("Stock movements", movements),
+        (t("dashboard.catalog_rows"), total_rows),
+        (t("dashboard.documents"), total_docs),
+        (t("dashboard.posted"), posted_docs),
+        (t("dashboard.movements"), movements),
     ] {
         s.push_str(&format!(
             "<div class=\"card\"><div class=\"stat-value num\">{}</div><div class=\"stat-label\">{}</div></div>",
@@ -1052,14 +1079,18 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
 
     // Cryptographic integrity badge (v0.5.0, step 10.2): a button that
     // calls /api/system/verify-integrity and shows the verdict inline.
-    s.push_str(
+    s.push_str(&format!(
         "<div class=\"card\" style=\"margin-bottom: 20px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;\">\
-         <span id=\"integrity-badge\" class=\"badge\">SHA-256 chain — not checked yet</span>\
+         <span id=\"integrity-badge\" class=\"badge\">{}</span>\
          <span class=\"small muted\">Hash-chained ledger (audit log + general ledger), verified against /api/system/verify-integrity.</span>\
          <span style=\"flex: 1;\"></span>\
-         <button class=\"btn btn-sm\" id=\"verify-btn\" type=\"button\">Verify Ledger Integrity</button>\
-         </div>\
-         <script>\
+         <button class=\"btn btn-sm\" id=\"verify-btn\" type=\"button\">{}</button>\
+         </div>",
+        esc(&t("dashboard.integrity_not_checked")),
+        esc(&t("dashboard.verify_integrity")),
+    ));
+    s.push_str(
+        "<script>\
          (function () {\
            var btn = document.getElementById('verify-btn');\
            var badge = document.getElementById('integrity-badge');\
@@ -1078,12 +1109,14 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
 
     // Charts (v0.5.0, step 10.2): uPlot, vendored in static/vendor/,
     // data fetched from the JSON APIs. Colors follow the theme.
-    s.push_str(
+    s.push_str(&format!(
         "<div class=\"chart-grid\">\
-         <div class=\"card\"><div class=\"chart-title\">Stock Overview</div><div class=\"chart-sub\">Balances by product, all warehouses.</div><div class=\"chart-box\" id=\"chart-stock\"></div></div>\
-         <div class=\"card\"><div class=\"chart-title\">Revenue vs COGS vs Profit</div><div class=\"chart-sub\">FIFO costing, per sale (newest first).</div><div class=\"chart-box\" id=\"chart-cogs\"></div></div>\
+         <div class=\"card\"><div class=\"chart-title\">{}</div><div class=\"chart-sub\">Balances by product, all warehouses.</div><div class=\"chart-box\" id=\"chart-stock\"></div></div>\
+         <div class=\"card\"><div class=\"chart-title\">{}</div><div class=\"chart-sub\">FIFO costing, per sale (newest first).</div><div class=\"chart-box\" id=\"chart-cogs\"></div></div>\
          </div>",
-    );
+        esc(&t("dashboard.stock_overview")),
+        esc(&t("dashboard.cogs_profit")),
+    ));
 
     // Stock balance table (compact, with live search).
     let balances = db::stock_report(&state.pool, &state.schema_snapshot(), None).await?;

@@ -305,13 +305,15 @@ fn session_cookie(token: &str) -> String {
 // Login / logout handlers.
 // ---------------------------------------------------------------------------
 
-fn login_html(error: Option<&str>) -> String {
+fn login_html(lang: &str, error: Option<&str>) -> String {
     let err = error.map(|e| {
         format!(
             "<p class=\"alert alert-error\">{}</p>",
             crate::ui::esc(e)
         )
     }).unwrap_or_default();
+    // v1.0, block 3 (i18n): the login strings follow the `lang` cookie.
+    let t = |key: &str| crate::i18n::t(lang, key);
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>Login — meta-erp</title>\
@@ -319,23 +321,29 @@ fn login_html(error: Option<&str>) -> String {
          <body style=\"display: flex; align-items: center; justify-content: center; min-height: 100vh;\">\
          <div class=\"card\" style=\"width: 100%; max-width: 360px;\">\
          <h1 style=\"font-size: 20px; font-weight: 700; margin: 0 0 4px;\">meta-erp</h1>\
-         <p class=\"small muted\" style=\"margin: 0 0 20px;\">Sign in to continue</p>\
+         <p class=\"small muted\" style=\"margin: 0 0 20px;\">{}</p>\
          {err}\
          <form method=\"post\" action=\"/login\">\
-         <label class=\"field\"><span>Username</span>\
+         <label class=\"field\"><span>{}</span>\
          <input type=\"text\" name=\"username\" autofocus required></label>\
-         <label class=\"field\" style=\"margin-top: 12px;\"><span>Password</span>\
+         <label class=\"field\" style=\"margin-top: 12px;\"><span>{}</span>\
          <input type=\"password\" name=\"password\" required></label>\
-         <label class=\"field\" style=\"margin-top: 12px;\"><span>Two-factor code (if enabled)</span>\
+         <label class=\"field\" style=\"margin-top: 12px;\"><span>{}</span>\
          <input type=\"text\" name=\"totp_code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" placeholder=\"123456\"></label>\
-         <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">Log in</button></div>\
-         </form></div></body></html>"
+         <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">{}</button></div>\
+         </form></div></body></html>",
+        crate::ui::esc(&t("login.subtitle")),
+        crate::ui::esc(&t("login.username")),
+        crate::ui::esc(&t("login.password")),
+        crate::ui::esc(&t("login.totp")),
+        crate::ui::esc(&t("login.submit")),
     )
 }
 
 /// GET /login — the login page.
-pub async fn login_page() -> Html<String> {
-    Html(login_html(None))
+pub async fn login_page(headers: HeaderMap) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    Html(login_html(lang, None))
 }
 
 /// Store a session and build the 302 response that carries it as a
@@ -358,8 +366,12 @@ fn login_redirect_response(token: &str, target: &str) -> Response {
 /// supply a valid `totp_code` in the form.
 pub async fn login_form(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    // v1.0, block 3 (i18n): a failed login re-renders the form in the
+    // language the browser asked for.
+    let lang = crate::i18n::lang_from_headers(&headers);
     let username = form.get("username").map(|s| s.as_str()).unwrap_or("");
     let password = form.get("password").map(|s| s.as_str()).unwrap_or("");
     let totp_code = form.get("totp_code").map(|s| s.as_str()).unwrap_or("");
@@ -384,7 +396,7 @@ pub async fn login_form(
                 if !ok {
                     return (
                         StatusCode::UNAUTHORIZED,
-                        Html(login_html(Some(
+                        Html(login_html(lang, Some(
                             "Two-factor code required or invalid.",
                         ))),
                     )
@@ -399,12 +411,12 @@ pub async fn login_form(
         }
         Ok(None) => (
             StatusCode::UNAUTHORIZED,
-            Html(login_html(Some("Invalid username or password."))),
+            Html(login_html(lang, Some("Invalid username or password."))),
         )
             .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Html(login_html(Some(&e.message))),
+            Html(login_html(lang, Some(&e.message))),
         )
             .into_response(),
     }

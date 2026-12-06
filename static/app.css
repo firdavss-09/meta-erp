@@ -219,6 +219,8 @@ dl.kv dd { margin: 0; }
 .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn-danger:hover { filter: brightness(1.08); }
 .btn-sm { padding: 5px 9px; font-size: 12.5px; }
+/* Language switcher (v1.0, block 3): same tokens as the buttons. */
+.lang-select { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; font-size: 12.5px; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
