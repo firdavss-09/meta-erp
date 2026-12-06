@@ -15,11 +15,16 @@ use crate::values::dec_from_f64;
 
 /// One register movement returned by a Rhai posting script.
 /// Step 9.1: quantities are Decimal — exact, never float.
+/// WMS (v1.0, block 1): `batch_no` / `expiry_date` come from the
+/// movement map when the script put them there (the receipt line's
+/// batch fields); None = the line had none.
 #[derive(Debug, Clone)]
 struct Movement {
     product: String,
     warehouse: String,
     quantity: Decimal,
+    batch_no: Option<String>,
+    expiry_date: Option<String>,
 }
 
 /// Post a document: run its Rhai script, write register movements and
@@ -105,6 +110,89 @@ async fn post_inner(
         }
     }
     let info_data = Arc::new(info_data);
+
+    // 3c. Multi-currency (v1.0, block 1): the latest exchange rate
+    // per currency from the `exchange_rates` information register
+    // (dimension `currency`, resource `rate`; newest row wins — the
+    // snapshot is newest-first, so the first row per currency is
+    // the latest). Absent register = empty map (single-currency
+    // mode). Computed here as plain (currency, Decimal) pairs; the
+    // Rhai Map itself is built inside the eval block below.
+    let mut rates_vec: Vec<(String, Decimal)> = vec![];
+    if let Some(reg) = schema
+        .registers
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("exchange_rates"))
+    {
+        let currency_dim = reg
+            .dimensions
+            .first()
+            .map(|f| f.name.as_str())
+            .unwrap_or("currency");
+        let rate_res = reg
+            .resources
+            .first()
+            .map(|f| f.name.as_str())
+            .unwrap_or("rate");
+        if let Some(rows) = info_data.get(&reg.name) {
+            let mut seen: HashSet<String> = HashSet::new();
+            for row in rows {
+                let Some(currency) = row
+                    .get(currency_dim)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                if !seen.insert(currency.clone()) {
+                    continue;
+                }
+                let rate = row
+                    .get(rate_res)
+                    .and_then(json_to_decimal)
+                    .unwrap_or(Decimal::ONE);
+                rates_vec.push((currency, rate));
+            }
+        }
+    }
+
+    // 3d. WMS package factor (v1.0, block 1): product id -> units
+    // in one package, from the stock register's item catalog when
+    // it has a `units_in_package` field; a missing field (or a
+    // missing/NULL value) means 1 — scripts treat a missing key as
+    // dec(1) anyway. Plain pairs here; the Rhai Map is built inside
+    // the eval block.
+    let mut pkg_vec: Vec<(String, Decimal)> = vec![];
+    if let Some(cat_name) = &register.item_ref {
+        let has_pkg_field = schema
+            .catalogs
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(cat_name))
+            .map(|c| c.fields.iter().any(|f| f.name == "units_in_package"))
+            .unwrap_or(false);
+        if has_pkg_field {
+            let rows = sqlx::query(&format!(
+                "SELECT id, units_in_package FROM catalog_{}",
+                cat_name
+            ))
+            .fetch_all(&mut **tx)
+            .await?;
+            for row in rows {
+                let j = db::row_to_json(&row);
+                let Some(id) = j.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                let factor = j
+                    .get("units_in_package")
+                    .and_then(json_to_decimal)
+                    .unwrap_or(Decimal::ONE);
+                pkg_vec.push((id, factor));
+            }
+        }
+    }
+    // Base currency for the scripts ("" = single-currency mode).
+    let base_currency = schema.base_currency.clone().unwrap_or_default();
 
     // 4. Prepare script inputs. `stock` holds balances only for the
     //    (item, warehouse) pairs used by this document (0 default),
@@ -226,6 +314,23 @@ async fn post_inner(
             rhai::serde::to_dynamic(&JsonValue::Object(stock_obj))
                 .map_err(|e| ApiError::internal(e.to_string()))?,
         );
+        // Multi-currency + WMS (v1.0, block 1): `rates` is
+        // currency code -> latest rate (Decimal, base units per 1
+        // foreign unit); `pkg_factor` is product id -> units in one
+        // package (Decimal); `base_currency` is the schema's base
+        // currency ("" when the schema declares none). Built here —
+        // rhai::Map is !Send, so it must not cross an await.
+        let mut rates_map = rhai::Map::new();
+        for (currency, rate) in &rates_vec {
+            rates_map.insert(currency.clone().into(), rhai::Dynamic::from(*rate));
+        }
+        scope.push("rates", rates_map);
+        let mut pkg_map = rhai::Map::new();
+        for (product, factor) in &pkg_vec {
+            pkg_map.insert(product.clone().into(), rhai::Dynamic::from(*factor));
+        }
+        scope.push("pkg_factor", pkg_map);
+        scope.push("base_currency", base_currency.clone());
         let result: rhai::Array = engine
             .eval_with_scope(&mut scope, &script)
             .map_err(|e| ApiError::bad_request(format!("Rhai script error: {}", e)))?;
@@ -262,10 +367,21 @@ async fn post_inner(
                             "bad movement from script: missing quantity".to_string(),
                         )
                     })?;
+                // WMS (v1.0, block 1): a missing key — or a key the
+                // script never set — is None (NULL in _batches).
+                // try_cast returns Option, so a () value is None too.
+                let batch_no = map
+                    .get("batch_no")
+                    .and_then(|v| v.clone().try_cast::<String>());
+                let expiry_date = map
+                    .get("expiry_date")
+                    .and_then(|v| v.clone().try_cast::<String>());
                 Ok(Movement {
                     product,
                     warehouse,
                     quantity,
+                    batch_no,
+                    expiry_date,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -431,6 +547,10 @@ async fn post_inner(
     if let Some(fifo_reg) = crate::metadata::fifo_register(schema) {
         if fifo_reg.name == register.name {
             let mut used_lines: HashSet<usize> = HashSet::new();
+            // Package factors (v1.0, block 1) for the line-price
+            // match below: product id -> units in one package.
+            let pkg_map: HashMap<String, Decimal> =
+                pkg_vec.iter().cloned().collect();
             for m in &movements {
                 if m.quantity > Decimal::ZERO {
                     let unit_cost = match_line_price(
@@ -439,6 +559,7 @@ async fn post_inner(
                         &m.product,
                         &m.quantity,
                         &mut used_lines,
+                        &pkg_map,
                     );
                     fifo::create_batch(
                         &mut **tx,
@@ -449,6 +570,8 @@ async fn post_inner(
                         unit_cost,
                         (&entity.name, id),
                         &date,
+                        m.batch_no.as_deref(),
+                        m.expiry_date.as_deref(),
                     )
                     .await?;
                 } else if m.quantity < Decimal::ZERO {
@@ -468,6 +591,7 @@ async fn post_inner(
                         &m.product,
                         &qty,
                         &mut used_lines,
+                        &pkg_map,
                     );
                     let revenue = qty * unit_price;
                     fifo::record_cogs(
@@ -981,6 +1105,10 @@ fn register_decimal(engine: &mut rhai::Engine) {
     engine.register_fn("dec", |x: String| Decimal::from_str(&x).unwrap_or_default());
     engine.register_fn("dec", |x: Decimal| x);
     engine.register_fn("to_string", |d: Decimal| d.to_string());
+    // Unary minus (v1.0, block 1): scripts negate a Decimal base
+    // quantity (`quantity: -base_qty` in sales_invoice.rhai) — Rhai
+    // has no built-in unary minus for a custom type.
+    engine.register_fn("-", |d: Decimal| -d);
     // Decimal op Decimal
     engine.register_fn("+", |a: Decimal, b: Decimal| a + b);
     engine.register_fn("-", |a: Decimal, b: Decimal| a - b);
@@ -1042,13 +1170,22 @@ fn register_decimal(engine: &mut rhai::Engine) {
 /// quantity. `used` tracks the lines already matched, so two lines
 /// for the same product at different prices match one-to-one.
 /// 0 when no line matches (a script that posts without prices).
+///
+/// v1.0, block 1: a movement quantity is in BASE units while a line
+/// quantity may be in packages — pass 2 matches a line whose
+/// quantity * pkg_factor equals the movement quantity and returns
+/// the price per base unit (price / pkg_factor), so FIFO costing
+/// stays exact when products are received/sold by the package.
 fn match_line_price(
     lines: &[JsonValue],
     item_dim: &str,
     product: &str,
     quantity: &Decimal,
     used: &mut HashSet<usize>,
+    pkg: &HashMap<String, Decimal>,
 ) -> Decimal {
+    // Pass 1: exact match — the v0.4.0 behavior (and the case when
+    // pkg_factor is 1, i.e. every old schema).
     for (i, line) in lines.iter().enumerate() {
         if used.contains(&i) {
             continue;
@@ -1066,6 +1203,30 @@ fn match_line_price(
         }
         used.insert(i);
         return line.get("price").and_then(json_to_decimal).unwrap_or(Decimal::ZERO);
+    }
+    // Pass 2: line in packages, movement in base units.
+    if let Some(factor) = pkg.get(product) {
+        if !factor.is_zero() {
+            for (i, line) in lines.iter().enumerate() {
+                if used.contains(&i) {
+                    continue;
+                }
+                let item = line
+                    .get(item_dim)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if item != product {
+                    continue;
+                }
+                let qty = line.get("quantity").and_then(json_to_decimal);
+                if qty.map(|q| q * *factor) != Some(*quantity) {
+                    continue;
+                }
+                used.insert(i);
+                let price = line.get("price").and_then(json_to_decimal).unwrap_or(Decimal::ZERO);
+                return price / *factor;
+            }
+        }
     }
     Decimal::ZERO
 }

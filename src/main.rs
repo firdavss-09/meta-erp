@@ -1,5 +1,7 @@
 mod api;
 mod auth;
+mod based_on;
+mod configurator;
 mod db;
 mod error;
 mod fifo;
@@ -9,6 +11,7 @@ mod metadata;
 mod outbox;
 mod plugins;
 mod posting;
+mod report_designer;
 mod seed;
 mod system;
 mod ui;
@@ -21,7 +24,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{Html, IntoResponse},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use rust_embed::RustEmbed;
@@ -178,6 +181,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/logout", post(auth::logout))
         // Step 1: schema as JSON.
         .route("/api/schema", get(schema_handler))
+        // Visual Configurator (v1.0, block 1): schema editing API.
+        .route("/api/configurator/schema", get(configurator::get_schema).post(configurator::set_schema))
+        .route("/api/configurator/catalog", post(configurator::add_catalog))
+        .route("/api/configurator/document", post(configurator::add_document))
+        .route("/api/configurator/enum", post(configurator::add_enum))
+        .route("/api/configurator/field", post(configurator::add_field))
+        .route("/api/configurator/template", post(configurator::add_template))
+        .route("/api/configurator/{kind}/{name}", delete(configurator::delete_item))
         // Step 3: posting + stock report. Step 4.1: unposting.
         .route("/api/reports/stock", get(api::stock_report))
         // Step 10.3: CSV exports.
@@ -196,8 +207,24 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/reports/trial-balance", get(api::trial_balance))
         // Step 9.1: FIFO costing report.
         .route("/api/reports/cogs", get(api::cogs_report))
+        // v1.0, block 1: WMS batches report (FEFO order, ?days= filter).
+        .route("/api/reports/batches", get(based_on::batches_report))
         // Step 9.4: declarative reports (1C SKD analog).
         .route("/api/reports/custom/{name}", get(api::custom_report))
+        // v1.0, block 1: report designer — filters, pivot, chart,
+        // drill-down (report_designer.rs) + saved filter variants.
+        .route(
+            "/api/reports/designer/{name}",
+            get(report_designer::designer_report),
+        )
+        .route(
+            "/api/reports/designer/{name}/variants",
+            get(report_designer::list_variants).post(report_designer::create_variant),
+        )
+        .route(
+            "/api/reports/designer/{name}/variants/{id}",
+            delete(report_designer::delete_variant),
+        )
         // Step 9.2: chronological re-posting. Step 9.3: integrity check.
         .route("/api/system/repost-from", post(api::repost_from))
         .route("/api/system/verify-integrity", get(api::verify_integrity))
@@ -216,6 +243,11 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/documents/{doc}/{id}/unpost",
             post(api::unpost_document),
+        )
+        // v1.0, block 1: create a document based on another one.
+        .route(
+            "/api/documents/{doc}/{id}/create-based-on/{target}",
+            post(based_on::create_based_on),
         )
         // Step 2: dynamic CRUD — one handler for every entity in schema.yaml.
         .route("/api/{entity}", get(api::list_entities).post(api::create_entity))
@@ -237,6 +269,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/ui/reports/trial-balance", get(ui::trial_balance_fragment))
         .route("/ui/reports/cogs", get(ui::cogs_fragment))
         .route("/ui/reports/custom/{name}", get(ui::custom_report_fragment))
+        // v1.0, block 1: report designer page.
+        .route(
+            "/ui/reports/designer/{name}",
+            get(report_designer::designer_page),
+        )
         .route("/ui/system/verify", get(ui::verify_fragment))
         .route("/ui/outbox", get(ui::outbox_fragment))
         .route(
@@ -245,6 +282,9 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/ui/jobs", get(ui::jobs_fragment))
         .route("/ui/jobs/{name}/run", post(ui::run_job_form))
+        // Visual Configurator (v1.0, block 1).
+        .route("/ui/configurator", get(configurator::configurator_page))
+        .route("/ui/configurator/apply-yaml", post(configurator::apply_yaml_form))
         .route("/ui/{entity}/line-row", get(ui::line_row))
         .route(
             "/ui/{entity}",
@@ -254,6 +294,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/ui/{entity}/{id}/lines", post(ui::add_line_form))
         .route("/ui/{entity}/{id}/post", post(ui::post_document_form))
         .route("/ui/{entity}/{id}/unpost", post(ui::unpost_document_form))
+        // v1.0, block 1: create-based-on from the document detail page.
+        .route(
+            "/ui/documents/{doc}/{id}/create-based-on/{target}",
+            post(based_on::create_based_on_form),
+        )
         .route("/", get(index_handler))
         // Step 7.3: auth middleware — every /api/* and /ui/* request is
         // authenticated + authorized here (open mode when the schema
@@ -308,6 +353,8 @@ async fn schema_handler(State(state): State<api::ApiState>) -> Json<serde_json::
         "enums": state.schema_snapshot().enums,
         "chart_of_accounts": state.schema_snapshot().chart_of_accounts,
         "reports": state.schema_snapshot().reports,
+        "base_currency": state.schema_snapshot().base_currency,
+        "print_templates": state.schema_snapshot().print_templates,
     }))
 }
 

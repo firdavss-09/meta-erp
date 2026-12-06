@@ -12,7 +12,7 @@ first try and one that compiles but corrupts stock.
 cargo run                          # web UI on http://localhost:3000 (schema.yaml + sqlite:data.db)
 cargo run examples/retail-shop/schema.yaml   # run a different config (scripts live next to the schema)
 ./meta-erp --mcp                   # MCP server over stdio (JSON-RPC 2.0) for AI clients
-./smoke-test.sh                    # full end-to-end suite (185 checks) — MUST pass after every change
+./smoke-test.sh                    # full end-to-end suite (223 checks) — MUST pass after every change
 cargo build --release              # release binary (~8.4 MB)
 ```
 
@@ -31,6 +31,9 @@ cargo build --release              # release binary (~8.4 MB)
 | `src/fifo.rs` | FIFO costing (step 9.1): batches, consumption, COGS/profit |
 | `src/system.rs` | System endpoints (step 9.2–9.3): `parse_as_of`, `repost_from`, `verify_integrity` |
 | `src/plugins.rs` | WASM plugin runtime (step 9.5): wasmi, fuel-limited, `PluginSet::run_all` |
+| `src/configurator.rs` | Visual Configurator (v1.0, block 1): schema mutations + hot-reload, YAML editor |
+| `src/based_on.rs` | Create Based On (v1.0, block 1) + the WMS batches report |
+| `src/report_designer.rs` | Report Designer (v1.0, block 1): filters, pivot, chart, drill-down, saved variants |
 | `src/mcp.rs` | MCP server over stdio (5 tools) |
 | `src/auth.rs` | RBAC (7.3): roles, users, Argon2, `/login`, Bearer tokens, middleware |
 | `src/jobs.rs` | Scheduled jobs (7.4): backup + Rhai script jobs, `_job_runs` |
@@ -545,3 +548,140 @@ with `font-variant-numeric: tabular-nums` (`.num`, `.hash` in
 - The smoke test extracts a created document's id from the detail
   page with the regex `Sales Invoice — ([0-9a-f-]{36})` — the id
   must follow the em-dash directly in the HTML, no wrapping `<span>`.
+
+## Visual Configurator + hot reload (v1.0, block 1)
+
+`src/configurator.rs` lets the schema be edited from the browser and
+applied without restarting the server:
+
+- **Hot reload:** `ApiState.schema` is now
+  `Arc<RwLock<Arc<Schema>>>` with `schema_snapshot()` (cheap Arc clone
+  under a read lock) and `reload_schema(Schema)` (hot-swap). Every
+  handler binds `let schema = state.schema_snapshot();` first —
+  never borrow a temporary snapshot across statements (it does not
+  live long enough). `ApiState` also carries `schema_path` (the
+  schema file the server was started with).
+- **Mutations:** `apply_mutation` clones the schema, applies the
+  change, re-serializes + `parse_schema` (validates), `save_schema`
+  (atomic temp+rename, keeps `<path>.bak`), `init_from_schema`
+  (migrates the DB — a new catalog gets its table), then
+  `reload_schema`. One failure anywhere = nothing changes.
+- **Endpoints:** `GET /api/configurator/schema` (yaml + parsed
+  schema), `POST /api/configurator/schema {"yaml": ...}` (whole-schema
+  replace), `POST /api/configurator/catalog|document|enum|field|template`,
+  `DELETE /api/configurator/{kind}/{name}` (kind = catalog, document,
+  enum, template — the table and its rows stay in the DB),
+  `GET /ui/configurator` + `POST /ui/configurator/apply-yaml`
+  (form field `yaml`). Each mutation endpoint accepts JSON (API) and
+  urlencoded forms (HTMX) and answers JSON to API callers, the
+  refreshed `#configurator-root` fragment to HTMX. **Auth:** the
+  configurator routes map to `("configurator", read|update)` — in
+  RBAC mode that means admin-only (no role has it by default except
+  admin `*`/`*`); in open mode anyone can use them.
+- **Schema additions:** `Schema.base_currency: Option<String>`,
+  `Schema.print_templates: Vec<PrintTemplateDef>` (`{name, label,
+  document, title, header_fields, line_fields, footer}`),
+  `DocumentDef.based_on: Vec<BasedOnRule>` (`{from, field_map,
+  copy_lines}`), `ReportDef` gains `pivot_rows`, `pivot_cols`,
+  `pivot_value`, `chart: {kind, x, y}`, `drill_down`, `filters`.
+  `metadata::parse_schema(&str)` + `save_schema(path, &Schema)` are
+  the round-trip pair; `find_print_template(name)` is used by the
+  print page. `drill_down` may name a catalog or a document.
+- **Gotcha:** serde ignores unknown fields — a stale binary silently
+  drops new schema fields, so always rebuild before testing a
+  schema change. The costing (9.1) validation block in
+  `validate_schema` must survive edits — it was once accidentally
+  deleted by an insertion and restored.
+
+## Create Based On + Multi-Currency + WMS (v1.0, block 1)
+
+`src/based_on.rs` + `src/posting.rs` + `src/fifo.rs` + the two main
+scripts:
+
+- **Create Based On:** a target document declares
+  `based_on: [{from: <source>, field_map: {target_field: source_field}, copy_lines: true}]`.
+  `POST /api/documents/{doc}/{id}/create-based-on/{target}` (201,
+  fresh uuid/date, posted=0, `_version`=1, audited like a create;
+  404 when the rule is missing) and the HTMX twin
+  `POST /ui/documents/{doc}/{id}/create-based-on/{target}` (answers
+  `HX-Redirect` to the new document's detail page). Header fields
+  copy by name or via `field_map`; lines copy by same-named fields
+  when `copy_lines`. The document detail page shows one "Create
+  &lt;label&gt;" button per target (`based_on_targets`). Auth: the API
+  route needs (target, "create"), the UI route the same.
+- **Multi-currency:** `base_currency: UZS` in schema.yaml; documents
+  carry a `currency` reference; `exchange_rates` is a periodic
+  information register (currency → rate). Posting preloads `rates`
+  (latest per currency id) + `base_currency` into the Rhai scope;
+  the scripts book the ledger entry in base currency:
+  `total_base = total * rate` when the doc has a currency different
+  from base; **a missing rate means 1 (no conversion)**. Quirk to
+  know: the script compares the doc's currency **row id** against
+  the base-currency **code** — a UZS doc therefore also enters the
+  branch, but with no exchange_rates row for UZS the rate defaults
+  to 1 and the total is unchanged. Never create an exchange_rates
+  row for the base currency unless that is the intent.
+- **WMS:** lines carry `batch_no`, `serial_no`, `expiry_date`,
+  `bin_location`; movements carry batch_no/expiry_date to FIFO, and
+  `_batches` gained `batch_no` + `expiry_date` columns (CREATE TABLE
+  + `ensure_columns` migration). `consume_fifo` is now **FEFO**:
+  `ORDER BY expiry_date IS NULL, expiry_date ASC, date ASC, rowid
+  ASC`. `GET /api/reports/batches?product=&warehouse=&days=` lists
+  batches in FEFO order (quantities/costs as JSON numbers; `?days=N`
+  keeps only batches expiring within N days, 400 on a bad value).
+- **Multiple units:** products have `units_in_package` (number);
+  posting preloads `pkg_factor` (product → units per package,
+  default 1); movement quantity = line quantity × factor (base
+  units); the FIFO batch unit cost is `price / factor` (the line-price
+  match has a second pass for package quantities). Stock balances
+  are always in base units.
+- **Known limitation (deliberate, not a bug):** the COGS report's
+  revenue/profit stay in the **document's** currency, while the
+  ledger is converted to base currency — a USD sale shows a USD
+  profit against UZS batch costs. Converting COGS to base currency
+  is a follow-up decision, not part of block 1.
+
+## Report designer (v1.0, block 1)
+
+`src/report_designer.rs` builds on the declarative reports (9.4):
+`GET /api/reports/designer/{name}?filter_<col>=<value>&...` runs
+`db::custom_report` and computes the rest in Rust (no user input
+ever reaches SQL):
+
+- **Filters:** only columns in `report.filters` are allowed
+  (anything else is a 400); an empty value means "no filter". A
+  filter matches when the cell's string form equals the value
+  exactly (strings as-is, numbers/bools as JSON text).
+- **Pivot:** when `pivot_rows` is non-empty, `{rows, cols, cells,
+  row_totals, col_totals, grand_total}` — distinct key tuples in
+  first-seen order; a cell key is `row-key \u{1f} col-key`; the value
+  is the Decimal SUM of `pivot_value` (the metric with the same
+  field + agg, else the first metric with the same field, else
+  `m_0`) over the matching rows. With no `pivot_cols` there is a
+  single (empty-key) column.
+- **Chart:** `{kind, labels, values}` from the filtered rows —
+  `x` is a group_by column, `y` a metric alias (`m_0`, …). Pie
+  renders as a bar chart (uPlot has no pie). The page's uPlot code
+  follows the dashboard pattern; both axes need an explicit
+  `stroke` or the labels stay black in dark mode.
+- **Drill-down:** `{drill_down, drill_column}` — `drill_column` is
+  the first group_by column; the UI renders its cells as links to
+  `/ui/{drill_down}/{value}`. `drill_down` may name a catalog or a
+  document — usually the catalog the group_by column references,
+  e.g. `products` for a report grouped by `product`. (The foundation
+  first validated it as document-only; widened in block 1 because
+  the group_by value is that entity's row id.)
+- **Saved variants:** `_report_variants` (id, report, name,
+  filters_json, created_at) is created lazily with `CREATE TABLE IF
+  NOT EXISTS` on first variants call — deliberately NOT in
+  `db::init_from_schema`. `GET/POST
+  /api/reports/designer/{name}/variants`, `DELETE .../variants/{id}`
+  (404 when absent). All values are bound parameters.
+- **UI:** `GET /ui/reports/designer/{name}` — filter form (hx-get
+  back to this page URL), pivot table with totals, uPlot chart,
+  normal report table with drill-down links, saved variants as
+  filter-applying links + a save-current-filters form (POSTs JSON
+  to the variants API, then refreshes the fragment via `htmx.ajax`).
+- **Auth:** the new routes fall through to "any logged-in user"
+  in `auth_middleware` (like the custom reports), so `auth.rs`
+  needed no change.

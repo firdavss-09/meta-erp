@@ -143,9 +143,10 @@ pub struct ReportDef {
     /// Chart for the report page (v1.0): `{kind: bar|line|pie, x, y}`.
     #[serde(default)]
     pub chart: Option<ChartDef>,
-    /// Drill-down (v1.0): clicking a row opens this document's page
-    /// (the row must carry a column named after the document's id,
-    /// e.g. a `document` column — otherwise the row is not a link).
+    /// Drill-down (v1.0): clicking a row opens this entity's page
+    /// (the row must carry the referenced row's id in the first
+    /// group_by column — e.g. group by product, drill_down products
+    /// links each product row to its catalog page).
     #[serde(default)]
     pub drill_down: Option<String>,
     /// Filterable columns (v1.0): the report page offers a filter
@@ -692,12 +693,14 @@ fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
                 );
             }
         }
-        if let Some(doc_name) = &report.drill_down {
-            if !schema.documents.iter().any(|d| d.name == *doc_name) {
+        if let Some(entity_name) = &report.drill_down {
+            let is_entity = schema.documents.iter().any(|d| d.name == *entity_name)
+                || schema.catalogs.iter().any(|c| c.name == *entity_name);
+            if !is_entity {
                 anyhow::bail!(
-                    "report '{}': drill_down refers to unknown document '{}'",
+                    "report '{}': drill_down refers to unknown entity '{}'",
                     report.name,
-                    doc_name
+                    entity_name
                 );
             }
         }

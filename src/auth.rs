@@ -330,6 +330,25 @@ fn required_permission(
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
         ["api", "schema"] => None,
+        // Visual Configurator (v1.0, block 1): editing the business
+        // model is admin-only — entity "configurator", read/update.
+        // (In open mode — no roles: — everything is allowed anyway.)
+        ["api", "configurator", ..] => Some((
+            "configurator".to_string(),
+            if *method == Method::GET {
+                "read".to_string()
+            } else {
+                "update".to_string()
+            },
+        )),
+        ["ui", "configurator", ..] => Some((
+            "configurator".to_string(),
+            if *method == Method::GET {
+                "read".to_string()
+            } else {
+                "update".to_string()
+            },
+        )),
         ["api", "reports", "stock"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
         }
@@ -382,6 +401,17 @@ fn required_permission(
         }
         ["api", "documents", doc, _, "unpost"] if *method == Method::POST => {
             Some((doc.to_string(), "unpost".to_string()))
+        }
+        // v1.0, block 1: create-based-on creates a document of the
+        // TARGET type, so it needs the target's create permission;
+        // the batches report reads the stock register.
+        ["api", "documents", _, _, "create-based-on", target]
+            if *method == Method::POST =>
+        {
+            Some((target.to_string(), "create".to_string()))
+        }
+        ["api", "reports", "batches"] => {
+            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
         }
         ["api", entity] => Some((
             entity.to_string(),
@@ -445,6 +475,11 @@ fn required_permission(
         }
         ["ui", entity, _, "unpost"] if *method == Method::POST => {
             Some((entity.to_string(), "unpost".to_string()))
+        }
+        // v1.0, block 1: create-based-on from the UI creates a
+        // document of the target type.
+        ["ui", "documents", _, _, "create-based-on", target] if *method == Method::POST => {
+            Some((target.to_string(), "create".to_string()))
         }
         _ => None,
     }

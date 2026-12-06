@@ -37,6 +37,10 @@ fn parse_dec(text: &str) -> Decimal {
 
 /// Create one batch from a receipt movement: the goods came in at
 /// `unit_cost` each. Runs inside the posting transaction.
+/// WMS (v1.0, block 1): `batch_no` / `expiry_date` come from the
+/// movement map (the receipt line's `batch_no` / `expiry_date`
+/// fields); absent = NULL — a batch with no expiry sorts last under
+/// FEFO, never first.
 pub async fn create_batch<'e, E>(
     executor: E,
     register: &str,
@@ -46,13 +50,15 @@ pub async fn create_batch<'e, E>(
     unit_cost: Decimal,
     document: (&str, &str),
     date: &str,
+    batch_no: Option<&str>,
+    expiry_date: Option<&str>,
 ) -> Result<(), ApiError>
 where
     E: sqlx::Executor<'e, Database = Sqlite>,
 {
     sqlx::query(
         "INSERT INTO _batches (id, register, item, warehouse, quantity, unit_cost, \
-         document_type, document_id, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         document_type, document_id, date, batch_no, expiry_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(register)
@@ -63,6 +69,8 @@ where
     .bind(document.0)
     .bind(document.1)
     .bind(date)
+    .bind(batch_no)
+    .bind(expiry_date)
     .execute(executor)
     .await?;
     Ok(())
@@ -74,6 +82,11 @@ where
 /// into the exact batches they came from. Runs inside the posting
 /// transaction. The caller has already checked that enough stock
 /// exists, so running out of batches here is an internal error.
+///
+/// WMS (v1.0, block 1): FEFO — when expiry dates exist, the batch
+/// expiring soonest goes first; batches with no expiry date sort
+/// last (`expiry_date IS NULL` first in the ORDER BY puts NULLs
+/// last under ASC), then the receipt date breaks ties.
 pub async fn consume_fifo(
     tx: &mut crate::db::Tx<'_>,
     register: &str,
@@ -85,7 +98,8 @@ pub async fn consume_fifo(
     let rows = sqlx::query(
         "SELECT id, quantity, unit_cost FROM _batches \
          WHERE register = ? AND item = ? AND warehouse = ? \
-         AND CAST(quantity AS REAL) > 0 ORDER BY date ASC, rowid ASC",
+         AND CAST(quantity AS REAL) > 0 \
+         ORDER BY expiry_date IS NULL, expiry_date ASC, date ASC, rowid ASC",
     )
     .bind(register)
     .bind(item)

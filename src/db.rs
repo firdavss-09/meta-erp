@@ -309,10 +309,23 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
            unit_cost TEXT NOT NULL,
            document_type TEXT NOT NULL,
            document_id TEXT NOT NULL,
-           date TEXT NOT NULL
+           date TEXT NOT NULL,
+           batch_no TEXT,
+           expiry_date TEXT
          )",
     )
     .execute(pool)
+    .await?;
+    // WMS (v1.0, block 1): batches created before these columns
+    // existed gain them here (step 8.1 pattern).
+    ensure_columns(
+        pool,
+        "_batches",
+        &[
+            ("batch_no", "batch_no TEXT".to_string()),
+            ("expiry_date", "expiry_date TEXT".to_string()),
+        ],
+    )
     .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _batch_consumptions (

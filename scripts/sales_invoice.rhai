@@ -8,11 +8,19 @@
 // Inputs (provided by Rust):
 //   doc   — Map: id, date, posted, warehouse, client, items: [{product, quantity, price}]
 //   stock — Map: "product|warehouse" -> current balance (f64)
+//   rates — Map: currency id -> latest rate (Decimal, base units per 1 foreign unit)
+//   pkg_factor — Map: product id -> units in one package (Decimal; missing key = 1)
+//   base_currency — String: the schema's base currency ("" = single-currency mode)
 //
 // Extra functions (provided by Rust):
 //   post_entry("1010", "4010", amount, "memo") -> queues a double entry.
 //
-// Returns: Array of movements #{ product, warehouse, quantity }.
+// Returns: Array of movements #{ product, warehouse, quantity, ... }.
+// The movement quantity is in BASE units (line quantity * pkg_factor),
+// checked against the base-unit stock balance; when the line carries
+// batch_no / expiry_date they travel on the movement too (v1.0,
+// block 1). A missing line field reads as () and is left out of the
+// map — () must never be stored as a batch value.
 //
 // Step 9.1: money totals are computed with dec() — exact decimal
 // arithmetic (0.1 * 3 = 0.3). Plain f64 arithmetic would give
@@ -20,22 +28,42 @@
 let movements = [];
 let total = dec(0);
 for item in doc.items {
+    let factor = pkg_factor[item.product];
+    if factor == () {
+        factor = dec(1);
+    }
+    let base_qty = dec(item.quantity) * dec(factor);
     let key = item.product + "|" + doc.warehouse;
     let have = stock[key];
-    if have < item.quantity {
-        throw `Omborda tovar yetarli emas: ${item.product} (mavjud: ${have}, kerak: ${item.quantity})`;
+    if have < base_qty {
+        throw `Omborda tovar yetarli emas: ${item.product} (mavjud: ${have}, kerak: ${base_qty})`;
     }
-    movements.push(#{
-        product: item.product,
-        warehouse: doc.warehouse,
-        quantity: -item.quantity,
-    });
+    let mv = #{ product: item.product, warehouse: doc.warehouse, quantity: -base_qty };
+    if item.batch_no != () {
+        mv["batch_no"] = item.batch_no;
+    }
+    if item.expiry_date != () {
+        mv["expiry_date"] = item.expiry_date;
+    }
+    movements.push(mv);
     if item.price != () {
         total = total + dec(item.quantity) * dec(item.price);
     }
 }
-if total > 0 {
-    post_entry("1010", "4010", total, `Sales invoice ${doc.id}`);
+// Multi-currency (v1.0, block 1): the ledger entry is booked in the
+// base currency. No currency field (or the same currency, or no base
+// currency configured) means the total is already in base currency
+// and nothing changes. A missing rate means 1 (no conversion).
+let total_base = total;
+if doc.currency != () && base_currency != "" && doc.currency != base_currency {
+    let rate = rates[doc.currency];
+    if rate == () {
+        rate = dec(1);
+    }
+    total_base = total * dec(rate);
+}
+if total_base > 0 {
+    post_entry("1010", "4010", total_base, `Sales invoice ${doc.id}`);
 }
 emit_event("sales_invoice.posted", #{ document: "sales_invoice", id: doc.id, warehouse: doc.warehouse, client: doc.client, total: total });
 movements

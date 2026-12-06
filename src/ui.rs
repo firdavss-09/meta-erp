@@ -41,6 +41,7 @@ pub(crate) fn icon(name: &str) -> String {
         "check" => "<path d=\"M20 6 9 17l-5-5\"/>",
         "send" => "<path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/>",
         "refresh" => "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>",
+        "settings" => "<path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>",
         _ => "<circle cx=\"12\" cy=\"12\" r=\"9\"/>",
     };
     format!(
@@ -80,7 +81,7 @@ fn fmt_value(col: &str, value: &JsonValue) -> String {
 }
 
 /// A toolbar above every table/report: live search + optional CSV export.
-fn toolbar_html(export_url: Option<&str>) -> String {
+pub(crate) fn toolbar_html(export_url: Option<&str>) -> String {
     let export = match export_url {
         Some(url) => format!(
             "<a class=\"btn btn-sm\" href=\"{}\">{} Export CSV</a>",
@@ -189,6 +190,11 @@ pub async fn menu(
         "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/outbox\" hx-target=\"#content\">{}Webhook outbox</a>",
         icon("send")
     ));
+    // Visual Configurator (v1.0, block 1): edit the business model.
+    system.push_str(&format!(
+        "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/configurator\" hx-target=\"#content\">{}Configurator</a>",
+        icon("settings")
+    ));
     system.push_str("</div>");
     out.push_str(&system);
 
@@ -248,6 +254,7 @@ pub async fn menu(
         }));
     }
     commands.push(serde_json::json!({"group": "System", "title": "Webhook Outbox", "hint": "Events", "kind": "nav", "url": "/ui/outbox", "icon": icon("send")}));
+    commands.push(serde_json::json!({"group": "System", "title": "Configurator", "hint": "Edit the business model", "kind": "nav", "url": "/ui/configurator", "icon": icon("settings")}));
     commands.push(serde_json::json!({"group": "Jobs", "title": "Scheduled Jobs", "hint": "Runs", "kind": "nav", "url": "/ui/jobs", "icon": icon("clock")}));
     out.push_str(&format!(
         "<script>window.META_COMMANDS = {};</script>",
@@ -759,6 +766,31 @@ async fn entity_detail_inner(
             esc(id),
             icon("printer")
         ));
+        // v1.0, block 1: create-based-on — one button per document
+        // type that can be created from this one.
+        let schema = state.schema_snapshot();
+        for target in crate::based_on::based_on_targets(&schema, &entity.name) {
+            let label = schema
+                .documents
+                .iter()
+                .find(|d| d.name == target)
+                .map(|d| {
+                    if d.label.is_empty() {
+                        d.name.clone()
+                    } else {
+                        d.label.clone()
+                    }
+                })
+                .unwrap_or_else(|| target.clone());
+            out.push_str(&format!(
+                "<button hx-post=\"/ui/documents/{}/{}/create-based-on/{}\" hx-confirm=\"Create a {} based on this document?\" class=\"btn\">Create {}</button>",
+                esc(&entity.name),
+                esc(id),
+                esc(&target),
+                esc(&label),
+                esc(&label)
+            ));
+        }
         if posted == 0 {
             out.push_str(&add_line_form_html(state, &entity, id).await?);
             out.push_str(&format!(
@@ -1229,6 +1261,13 @@ pub async fn custom_report_fragment(
                 "/api/reports/custom/{}/export.csv",
                 name
             ))));
+            // v1.0, block 1: the same report in the Report Designer
+            // (filters, pivot, chart, saved variants, drill-down).
+            s.push_str(&format!(
+                "<div style=\"margin-bottom: 12px;\"><a class=\"btn btn-sm\" href=\"/ui/reports/designer/{}\">{} Report Designer</a></div>",
+                esc(&name),
+                icon("chart")
+            ));
             s.push_str(
                 "<div class=\"table-wrap\"><table class=\"tbl\">\
                  <thead><tr>",
@@ -1543,8 +1582,9 @@ async fn ref_display_name(state: &ApiState, field: &crate::metadata::FieldDef, v
 pub async fn print_invoice(
     State(state): State<ApiState>,
     Path((doc_name, id)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
-    match print_invoice_inner(&state, &doc_name, &id).await {
+    match print_invoice_inner(&state, &doc_name, &id, params.get("template").map(|s| s.as_str())).await {
         Ok(html) => Html(html),
         Err(e) => Html(format!(
             "<!DOCTYPE html><html><head><title>Error</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><div class=\"content\"><div class=\"alert alert-error\">Error: {}</div></div></body></html>",
@@ -1557,11 +1597,29 @@ async fn print_invoice_inner(
     state: &ApiState,
     doc_name: &str,
     id: &str,
+    template_name: Option<&str>,
 ) -> Result<String, ApiError> {
     use rust_decimal::Decimal;
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), doc_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, doc_name)
         .filter(|e| e.kind == EntityKind::Document)
         .ok_or_else(|| ApiError::not_found(format!("document '{}' not found", doc_name)))?;
+    // v1.0, block 1: a print template from schema.yaml shapes the
+    // page — `?template=` picks one by name, otherwise the first
+    // template declared for this document wins, otherwise the plain
+    // layout (all reference header fields, all line fields).
+    let template = match template_name {
+        Some(name) => Some(
+            schema
+                .find_print_template(name)
+                .ok_or_else(|| ApiError::not_found(format!("print template '{}' not found", name)))?,
+        ),
+        None => schema
+            .print_templates
+            .iter()
+            .find(|t| t.document.eq_ignore_ascii_case(doc_name)),
+    };
+    let title = template.map(|t| t.title.as_str()).unwrap_or("INVOICE");
     let row = db::get_row(&state.pool, &entity, id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
@@ -1581,9 +1639,10 @@ async fn print_invoice_inner(
     );
     // Header.
     s.push_str(&format!(
-        "<div class=\"invoice-head\"><div><div class=\"invoice-title\">INVOICE</div><div class=\"muted small\">{} · {}</div></div>\
+        "<div class=\"invoice-head\"><div><div class=\"invoice-title\">{}</div><div class=\"muted small\">{} · {}</div></div>\
          <div style=\"text-align: right;\"><div style=\"font-weight: 700;\">Meta-ERP</div><div class=\"muted small\">Document <span class=\"hash\">{}</span></div>\
          <div class=\"muted small\">Date <span class=\"num\">{}</span></div><div style=\"margin-top: 6px;\">{}</div></div></div>",
+        esc(title),
         esc(&entity.label),
         esc(&entity.name),
         esc(id),
@@ -1594,32 +1653,64 @@ async fn print_invoice_inner(
             "<span class=\"badge\">Draft</span>"
         }
     ));
-    // Bill-to: every reference header field, resolved to a name.
+    // Bill-to: the template's header fields when it names any
+    // (references resolved to names), else every reference field.
+    let header_field_defs: Vec<&crate::metadata::FieldDef> = match template {
+        Some(t) if !t.header_fields.is_empty() => t
+            .header_fields
+            .iter()
+            .filter_map(|name| entity.fields.iter().find(|f| f.name == *name))
+            .collect(),
+        _ => entity
+            .fields
+            .iter()
+            .filter(|f| f.reference.is_some())
+            .collect(),
+    };
     let mut bill_to = String::new();
-    for field in &entity.fields {
-        if field.reference.is_some() {
-            if let Some(v) = row.get(&field.name) {
-                if !v.is_null() {
-                    let name = ref_display_name(state, field, v).await;
-                    bill_to.push_str(&format!("<dt>{}</dt><dd>{}</dd>", esc(&field.name), name));
-                }
+    for field in &header_field_defs {
+        if let Some(v) = row.get(&field.name) {
+            if !v.is_null() {
+                let value = if field.reference.is_some() {
+                    ref_display_name(state, field, v).await
+                } else if v.is_number() {
+                    format!("<span class=\"num\">{}</span>", esc(&v.to_string()))
+                } else {
+                    esc(&v.to_string())
+                };
+                bill_to.push_str(&format!("<dt>{}</dt><dd>{}</dd>", esc(&field.name), value));
             }
         }
     }
     if !bill_to.is_empty() {
         s.push_str(&format!("<div class=\"card\" style=\"margin-bottom: 20px;\"><dl class=\"kv\">{}</dl></div>", bill_to));
     }
-    // Lines table + exact Decimal total.
+    // Lines table + exact Decimal total. The template's line fields
+    // when it names any, else every line field; the amount column
+    // only appears when both quantity and price are shown.
+    let line_field_defs: Vec<&crate::metadata::FieldDef> = match template {
+        Some(t) if !t.line_fields.is_empty() => t
+            .line_fields
+            .iter()
+            .filter_map(|name| entity.lines.iter().find(|f| f.name == *name))
+            .collect(),
+        _ => entity.lines.iter().collect(),
+    };
+    let show_amount = line_field_defs.iter().any(|f| f.name == "quantity")
+        && line_field_defs.iter().any(|f| f.name == "price");
     let mut total = Decimal::ZERO;
     s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr>");
-    for f in &entity.lines {
+    for f in &line_field_defs {
         let num = matches!(f.field_type, crate::metadata::FieldType::Number | crate::metadata::FieldType::Integer);
         s.push_str(&format!("<th{}>{}</th>", if num { " class=\"num\"" } else { "" }, esc(&f.name)));
     }
-    s.push_str("<th class=\"num\">amount</th></tr></thead><tbody>");
+    if show_amount {
+        s.push_str("<th class=\"num\">amount</th>");
+    }
+    s.push_str("</tr></thead><tbody>");
     for line in &lines {
         s.push_str("<tr>");
-        for f in &entity.lines {
+        for f in &line_field_defs {
             let v = line.get(&f.name).cloned().unwrap_or(JsonValue::Null);
             let cell = if f.reference.is_some() {
                 ref_display_name(state, f, &v).await
@@ -1635,14 +1726,28 @@ async fn print_invoice_inner(
         let price = line.get("price").and_then(db::json_to_decimal).unwrap_or(Decimal::ZERO);
         let amount = qty * price;
         total += amount;
-        s.push_str(&format!("<td class=\"num\">{}</td></tr>", amount));
+        if show_amount {
+            s.push_str(&format!("<td class=\"num\">{}</td>", amount));
+        }
+        s.push_str("</tr>");
     }
+    if show_amount {
+        s.push_str(&format!(
+            "</tbody><tfoot><tr><td colspan=\"{}\">Total</td><td class=\"num\">{}</td></tr></tfoot></table></div>",
+            line_field_defs.len(),
+            total
+        ));
+    } else {
+        s.push_str("</tbody></table></div>");
+    }
+    let footer = template
+        .map(|t| t.footer.as_str())
+        .filter(|f| !f.is_empty())
+        .unwrap_or("Generated by Meta-ERP — exact Decimal totals, no rounding.");
     s.push_str(&format!(
-        "</tbody><tfoot><tr><td colspan=\"{}\">Total</td><td class=\"num\">{}</td></tr></tfoot></table></div>",
-        entity.lines.len(),
-        total
+        "<p class=\"small muted\" style=\"margin-top: 16px;\">{}</p>",
+        esc(footer)
     ));
-    s.push_str("<p class=\"small muted\" style=\"margin-top: 16px;\">Generated by Meta-ERP — exact Decimal totals, no rounding.</p>");
     s.push_str("</div></body></html>");
     Ok(s)
 }

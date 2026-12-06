@@ -268,6 +268,48 @@ CSV** (`GET /api/{entity}/export.csv` — documents flatten to one row
 per line — and `/api/reports/{stock,trial-balance,cogs}/export.csv`,
 `/api/reports/custom/{name}/export.csv`).
 
+## Enterprise platform (v1.0.0 — Block 1)
+
+The first block of the v1.0.0 Enterprise build. **223 end-to-end
+checks** in `smoke-test.sh`, all passing.
+
+**Visual Configurator** — the schema is editable from the browser at
+`/ui/configurator`: add catalogs, documents, enums, fields and print
+templates, or replace the whole schema as YAML — and the change is
+live immediately, no restart (hot-reload via an `RwLock`-guarded
+schema snapshot). `GET /api/configurator/schema` returns the current
+YAML plus the parsed schema; the mutation endpoints live under
+`POST /api/configurator/...` and `DELETE /api/configurator/{kind}/{name}`.
+In RBAC mode the configurator is admin-only.
+
+**Create Based On** — a document can be created from another one:
+`POST /api/documents/purchase_order/{id}/create-based-on/sales_invoice`
+copies the header (via `field_map`, e.g. `client: supplier`) and the
+lines into a fresh draft; the document detail page has a "Create
+Sales Invoice" button for it.
+
+**Multi-organization, multi-currency & WMS** — documents carry an
+`organization` and a `currency`; `base_currency: UZS` is declared in
+`schema.yaml` and the `exchange_rates` register holds the rates, so
+ledger entries are always booked in the base currency (a missing rate
+means 1). Lines carry `batch_no`, `serial_no`, `expiry_date` and
+`bin_location`; FIFO consumption is now **FEFO** (first-expiry,
+first-out), listed at `GET /api/reports/batches?product=&warehouse=&days=`.
+Products declare `units_in_package`, so a box of 12 posts as 12 base
+units at one-twelfth the unit cost.
+
+**Report Designer** — every declarative report opens in the designer
+at `/ui/reports/designer/{name}` (or `GET /api/reports/designer/{name}`):
+filters on declared columns, a pivot table with totals, a uPlot chart,
+drill-down from any row to its document or catalog row, and saved
+filter variants (`GET/POST/DELETE
+/api/reports/designer/{name}/variants`).
+
+**Print templates** — `print_templates` in `schema.yaml` shape the
+invoice page: title, header fields, line fields and footer
+(`?template=` picks one; the first template for the document is the
+default, otherwise the plain layout).
+
 ## Production hardening (v0.3.0)
 
 **SQLite tuning & auto-migration** — on connect the engine sets
@@ -501,6 +543,14 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 | `GET /api/reports/trial-balance` | Per-account debit, credit and balance (balances sum to zero); `?as_of=<ISO8601>` |
 | `GET /api/reports/cogs` | FIFO costing: every sale's revenue, COGS and profit, plus totals |
 | `GET /api/reports/custom/{name}` | A declarative report from schema.yaml (`{report, columns, rows}`) |
+| `GET /api/reports/designer/{name}` | The same report with filters (`?filter_<col>=`), pivot, chart and drill-down |
+| `GET/POST/DELETE /api/reports/designer/{name}/variants[/{id}]` | Saved filter variants for a report |
+| `GET /api/reports/batches` | WMS batches in FEFO order (`?product=&warehouse=&days=`) |
+| `POST /api/documents/{doc}/{id}/create-based-on/{target}` | Create a fresh draft of `target` from this document |
+| `GET /api/configurator/schema` | The current schema.yaml text + parsed schema |
+| `POST /api/configurator/schema` | Replace the whole schema (`{"yaml": ...}`) — validated, saved, hot-reloaded |
+| `POST /api/configurator/catalog\|document\|enum\|field\|template` | Add one schema item (JSON or form) |
+| `DELETE /api/configurator/{kind}/{name}` | Remove a catalog, document, enum or template from the schema |
 | `POST /api/system/repost-from?date=<ISO8601>` | Recompute every posted document from that date on (unpost → post, chronological) |
 | `GET /api/system/verify-integrity` | Recompute the hash chains: `{ok, checked, legacy, broken}` |
 | `GET /api/outbox` | The outbox rows, newest first |
