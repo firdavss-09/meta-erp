@@ -1,0 +1,112 @@
+# Production — ready-made config pack
+#
+# Materials in, finished goods out. One `items` catalog holds both
+# materials and finished goods (kind: material / finished_good) so a
+# single stock register (item x warehouse) covers the whole flow:
+# a goods receipt stocks materials, a bill of materials lists what
+# one unit of a finished good needs, and a production order consumes
+# the materials (FIFO) and produces the finished goods.
+#
+# Run it:
+#   DATABASE_URL=sqlite:production.db PORT=3032 ./meta-erp configs/production/schema.yaml
+#   # then open http://localhost:3032 (boots empty — create via the API, see README.md)
+#
+# Honest limit: a produced finished good opens its FIFO batch at cost
+# 0 (no purchase price line exists for it), so the COGS report shows
+# 0 cost for produced goods. Costing finished goods from their
+# consumed materials is a follow-up, not part of this pack.
+
+enums:
+  - name: item_kind
+    values: [material, finished_good]
+
+catalogs:
+  - name: items
+    label: Items
+    fields:
+      - { name: code, type: string }
+      - { name: name, type: string }
+      - { name: kind, type: enum, enum: item_kind }
+      - { name: unit, type: string }
+      - { name: price, type: number }
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+
+documents:
+  # Materials in. Record the received price in price_history, like
+  # the main goods_receipt — but no ledger (this pack is stock-only).
+  - name: goods_receipt
+    label: Goods Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: string }
+    lines:
+      - { name: item, type: reference, ref: items }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+  # What one unit of a finished good is made of. Record-only:
+  # posting writes no movements.
+  - name: bill_of_materials
+    label: Bill of Materials
+    fields:
+      - { name: product, type: reference, ref: items }
+    lines:
+      - { name: material, type: reference, ref: items }
+      - { name: quantity, type: number }
+  # Make output_quantity units of product: every line consumes its
+  # material from stock (throws on shortage), and the finished goods
+  # are added to stock.
+  - name: production_order
+    label: Production Order
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: product, type: reference, ref: items }
+      - { name: output_quantity, type: number }
+    lines:
+      - { name: material, type: reference, ref: items }
+      - { name: quantity, type: number }
+
+registers:
+  # FIFO costing (step 9.1): receipts open priced batches, production
+  # consumes the oldest batches first (FEFO when expiry dates exist).
+  - name: stock
+    label: Stock Register
+    costing: fifo
+    dimensions:
+      - { name: item, type: reference, ref: items }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }
+
+  # Information register (step 7.2): the price history of each item.
+  # Written by goods_receipt posting (scripts/goods_receipt.rhai).
+  - name: price_history
+    label: Price History
+    type: information
+    periodic: true
+    dimensions:
+      - { name: item, type: reference, ref: items }
+    resources:
+      - { name: price, type: number }
+
+# Declarative reports (step 9.4): the engine generates safe SQL from
+# these — no hand-written queries.
+reports:
+  - name: stock_by_item
+    label: Stock by Item
+    source: stock
+    group_by: [item]
+    metrics:
+      - { field: quantity, agg: sum }
+    pivot_rows: [item]
+    chart: { kind: bar, x: item, y: m_0 }
+    drill_down: items
+    filters: [item]
+  - name: materials_used
+    label: Materials Used
+    source: production_order.lines
+    group_by: [material]
+    metrics:
+      - { field: quantity, agg: sum }

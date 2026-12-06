@@ -1,0 +1,106 @@
+# Accounting — ready-made config pack
+#
+# Double-entry bookkeeping on a simplified BHMS-style chart of
+# accounts (O'zbekiston buxgalteriya hisobining milliy standartlari).
+# Three documents, all QQS-aware (QQS = VAT, 12% in Uzbekistan):
+# a generic journal entry with an explicit VAT split, a sales invoice
+# (output VAT) and a purchase invoice (input VAT). Every posting
+# writes balanced debit/credit rows to the general ledger; the trial
+# balance always sums to zero: GET /api/reports/trial-balance.
+#
+# Run it:
+#   DATABASE_URL=sqlite:accounting.db PORT=3032 ./meta-erp configs/accounting/schema.yaml
+#   # then open http://localhost:3032 (boots empty — create via the API, see README.md)
+#
+# Chart of accounts (simplified BHMS; sub-accounts omitted):
+#   1010 Kassa (Cash)                 4010 Xaridorlar (Receivables)
+#   1110 Bank hisobvarag'i (Bank)     6010 Yetkazib beruvchilar (Payables)
+#   2910 Tovarlar (Goods)             6410 Budjetga to'lovlar (Taxes — QQS lives here)
+#                                     6710 Mehnat haqi (Payroll payable)
+#   9010 Sotishdan daromad (Revenue)  9110 Sotilgan tovarlar tannarxi (COGS)
+
+enums:
+  # Which side of the VAT the journal line carries. "none" = no VAT
+  # in the amount. "output" = VAT charged on a sale (Cr 6410);
+  # "input" = VAT paid on a purchase, recoverable (Dr 6410).
+  - name: vat_kind
+    values: [none, output, input]
+
+catalogs:
+  - name: counterparties
+    label: Counterparties
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+      # INN — the taxpayer identification number (STIR).
+      - { name: tin, type: string }
+
+documents:
+  # A generic journal entry. Each line posts its net amount
+  # (amount - vat_amount) on its own debit/credit accounts, and the
+  # VAT slice on 6410 (see scripts/journal_entry.rhai).
+  - name: journal_entry
+    label: Journal Entry
+    fields:
+      - { name: memo, type: string }
+    lines:
+      - { name: debit_account, type: string }
+      - { name: credit_account, type: string }
+      - { name: amount, type: number }
+      - { name: vat_amount, type: number }
+      - { name: vat_kind, type: enum, enum: vat_kind }
+  # A sale: Dr 4010 / Cr 9010 for the net amount, plus
+  # Dr 4010 / Cr 6410 for the output VAT inside the amount.
+  - name: sales_invoice
+    label: Sales Invoice
+    fields:
+      - { name: client, type: reference, ref: counterparties }
+    lines:
+      - { name: description, type: string }
+      - { name: amount, type: number }
+      - { name: vat_amount, type: number }
+  # A purchase: Dr 2910 / Cr 6010 for the net amount, plus
+  # Dr 6410 / Cr 6010 for the input VAT inside the amount.
+  - name: purchase_invoice
+    label: Purchase Invoice
+    fields:
+      - { name: supplier, type: reference, ref: counterparties }
+    lines:
+      - { name: description, type: string }
+      - { name: amount, type: number }
+      - { name: vat_amount, type: number }
+
+registers:
+  # Double-entry general ledger (step 8.2). Trial balance:
+  # GET /api/reports/trial-balance.
+  - name: general_ledger
+    label: General Ledger
+    type: accounting
+    dimensions:
+      - { name: account, type: string }
+    resources:
+      - { name: debit, type: number }
+      - { name: credit, type: number }
+
+# Chart of accounts (step 8.2): postings address accounts by code.
+# Simplified BHMS — see the header comment for the account meanings.
+chart_of_accounts:
+  - { code: "1010", name: Kassa (Cash) }
+  - { code: "1110", name: Bank hisobvarag'i (Bank current account) }
+  - { code: "2910", name: Tovarlar (Goods) }
+  - { code: "4010", name: Xaridorlar va buyurtmachilar (Receivables) }
+  - { code: "6010", name: Mol yetkazib beruvchilar (Payables) }
+  - { code: "6410", name: Budjetga to'lovlar (Taxes payable, incl. QQS/VAT) }
+  - { code: "6710", name: Mehnat haqi bo'yicha xodimlar (Payroll payable) }
+  - { code: "9010", name: Sotishdan daromad (Sales revenue) }
+  - { code: "9110", name: Sotilgan tovarlar tannarxi (COGS) }
+
+# Declarative report (step 9.4): ledger totals per account.
+reports:
+  - name: ledger_by_account
+    label: Ledger by Account
+    source: general_ledger
+    group_by: [account]
+    metrics:
+      - { field: debit, agg: sum }
+      - { field: credit, agg: sum }

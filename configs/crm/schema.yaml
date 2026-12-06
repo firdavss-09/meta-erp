@@ -1,0 +1,82 @@
+# CRM — ready-made config pack
+#
+# Leads, clients, deals and interactions, with a simple sales funnel
+# report (deals grouped by stage, with total amount and deal count).
+# Deals and interactions are record-only documents: posting writes
+# no stock movements and no ledger rows.
+#
+# Run it:
+#   DATABASE_URL=sqlite:crm.db PORT=3032 ./meta-erp configs/crm/schema.yaml
+#   # then open http://localhost:3032 (boots empty — create via the API, see README.md)
+
+enums:
+  - name: lead_source
+    values: [website, referral, ads, cold_call]
+  - name: lead_status
+    values: [new, contacted, qualified, lost]
+  - name: deal_stage
+    values: [prospect, negotiation, proposal, won, lost]
+  - name: interaction_type
+    values: [call, meeting, email, demo]
+
+catalogs:
+  - name: leads
+    label: Leads
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+      - { name: email, type: string }
+      - { name: source, type: enum, enum: lead_source }
+      - { name: status, type: enum, enum: lead_status }
+  - name: clients
+    label: Clients
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+      - { name: email, type: string }
+
+documents:
+  # A deal belongs to a client (or to the lead it came from, before
+  # the lead becomes a client — leave client empty until then).
+  # Record-only: posting writes no movements.
+  - name: deal
+    label: Deal
+    fields:
+      - { name: client, type: reference, ref: clients }
+      - { name: lead, type: reference, ref: leads }
+      - { name: stage, type: enum, enum: deal_stage }
+      - { name: amount, type: number }
+      - { name: close_date, type: date }
+    lines: []
+  # A touchpoint with a client: call, meeting, email or demo.
+  # Record-only: posting writes no movements.
+  - name: interaction
+    label: Interaction
+    fields:
+      - { name: client, type: reference, ref: clients }
+      - { name: kind, type: enum, enum: interaction_type }
+      - { name: note, type: string }
+    lines: []
+
+# Declarative reports (step 9.4): the engine generates safe SQL from
+# these — no hand-written queries.
+reports:
+  # The sales funnel: one row per stage, total amount + deal count.
+  # GET /api/reports/custom/sales_funnel (or the designer page with
+  # a pivot: GET /api/reports/designer/sales_funnel).
+  - name: sales_funnel
+    label: Sales Funnel
+    source: deal
+    group_by: [stage]
+    metrics:
+      - { field: amount, agg: sum }
+      - { field: "*", agg: count }
+    pivot_rows: [stage]
+    chart: { kind: bar, x: stage, y: m_0 }
+    filters: [stage]
+  - name: interactions_by_type
+    label: Interactions by Type
+    source: interaction
+    group_by: [kind]
+    metrics:
+      - { field: "*", agg: count }
