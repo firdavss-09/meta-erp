@@ -1446,6 +1446,26 @@ check "pack pos-offline: cash sale posts, stock 10 -> 9" \
   bash -c "curl -sf $OBASE/api/reports/stock | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert len(rows)==1 and rows[0]['balance']==9.0, rows\""
 kill $PK_PID 2>/dev/null || true
 
+echo "== v1.0, block 4: OpenAPI + docs + plugin CLI (main server) =="
+check "openapi: GET /api/openapi.json is OpenAPI 3.0.3 with the schema entities" \
+  bash -c "curl -sf $BASE/api/openapi.json | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['openapi']=='3.0.3' and 'products' in d['components']['schemas'] and 'sales_invoice' in d['components']['schemas'] and '/api/products' in d['paths'] and '/api/documents/sales_invoice/{id}/post' in d['paths'], d\""
+check "openapi: docs page is interactive and offline (try-it, no CDN)" \
+  bash -c "curl -sf $BASE/api/docs | grep -q 'data-try-it' && curl -sf $BASE/api/docs | grep -q 'Try it' && ! curl -sf $BASE/api/docs | grep -qi 'unpkg\|jsdelivr\|cdnjs'"
+rm -rf /tmp/plugin-smoke
+mkdir -p /tmp/plugin-smoke && cp schema.yaml /tmp/plugin-smoke/schema.yaml && cp -r scripts /tmp/plugin-smoke/scripts
+check "plugin: list on an empty dir reports no plugins" \
+  bash -c "./target/debug/meta-erp plugin list /tmp/plugin-smoke/schema.yaml | grep -qi 'no plugins installed'"
+check "plugin: install examples/plugin-hello, list shows it" \
+  bash -c "./target/debug/meta-erp plugin install examples/plugin-hello/ /tmp/plugin-smoke/schema.yaml | grep -qi 'hello' && ./target/debug/meta-erp plugin list /tmp/plugin-smoke/schema.yaml | grep -q 'hello'"
+check "plugin: uninstall removes it" \
+  bash -c "./target/debug/meta-erp plugin uninstall hello /tmp/plugin-smoke/schema.yaml && ./target/debug/meta-erp plugin list /tmp/plugin-smoke/schema.yaml | grep -qi 'no plugins installed'"
+check "flutter: mobile app exists (pubspec com.metaerp.app + Director/Warehouse/Sales/Settings screens)" \
+  bash -c "grep -q 'com.metaerp.app' mobile_flutter/android/app/build.gradle.kts && test -f mobile_flutter/lib/screens/dashboard_screen.dart && test -f mobile_flutter/lib/screens/warehouse_screen.dart && test -f mobile_flutter/lib/screens/sales_screen.dart && test -f mobile_flutter/lib/screens/settings_screen.dart"
+check "flutter: offline cache + barcode lookup modules present" \
+  bash -c "test -f mobile_flutter/lib/offline_cache.dart && test -f mobile_flutter/lib/barcode.dart && test -f mobile_flutter/README.md"
+check "flutter: SDK clients exist (python, typescript, dart)" \
+  bash -c "test -f sdk/python/meta_erp/client.py && test -f sdk/typescript/src/index.ts && test -f sdk/dart/lib/meta_erp.dart && test -f docs/sdk.md"
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 test "$FAIL" = 0

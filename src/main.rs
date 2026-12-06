@@ -279,6 +279,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/2fa/disable", post(auth::twofa_disable))
         // Step 1: schema as JSON.
         .route("/api/schema", get(schema_handler))
+        // v1.0, block 4: OpenAPI spec (generated from the live schema)
+        // + the interactive docs page.
+        .route("/api/openapi.json", get(openapi::openapi_json))
+        .route("/api/docs", get(openapi::docs_page))
         // Visual Configurator (v1.0, block 1): schema editing API.
         .route("/api/configurator/schema", get(configurator::get_schema).post(configurator::set_schema))
         .route("/api/configurator/catalog", post(configurator::add_catalog))

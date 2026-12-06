@@ -885,6 +885,13 @@ fn required_permission(
         // v1.0, block 3: anomaly detector — any logged-in user may
         // read it, like the integrity check.
         ["api", "system", "anomalies"] if *method == Method::GET => None,
+        // v1.0, block 4: the OpenAPI spec + docs page are readable by
+        // any logged-in user (they describe the API, they change
+        // nothing). Without these arms the generic ["api", entity]
+        // arm below would map them to synthetic entities
+        // "openapi.json" / "docs" readable only by admin.
+        ["api", "openapi.json"] if *method == Method::GET => None,
+        ["api", "docs"] if *method == Method::GET => None,
         ["api", "registers", name, "latest"] => Some((name.to_string(), "read".to_string())),
         ["api", "audit", entity, _] if *method == Method::GET => {
             Some((entity.to_string(), "read".to_string()))
