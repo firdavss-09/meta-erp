@@ -95,9 +95,15 @@ async fn post_inner(
 
     // 3. Current stock balances (inside the same transaction, so the check
     //    and the writes see one consistent snapshot).
-    let register = crate::metadata::stock_register(schema)
-        .ok_or_else(|| ApiError::internal("no stock register in schema"))?;
-    let balances = load_balances(tx, &register).await?;
+    // Block 3 (config packs): a schema may have no stock register at
+    // all (pure accounting / CRM / payroll packs) — then there are no
+    // balances and the stock map stays empty; a script that returns
+    // movements in such a schema fails below with a clear error.
+    let register = crate::metadata::stock_register(schema);
+    let balances = match &register {
+        Some(reg) => load_balances(tx, reg).await?,
+        None => HashMap::new(),
+    };
 
     // 3b. Information registers (step 7.2): pre-load every row, newest
     //    first, so scripts can call get_latest(register, filter). This
@@ -163,7 +169,7 @@ async fn post_inner(
     // dec(1) anyway. Plain pairs here; the Rhai Map is built inside
     // the eval block.
     let mut pkg_vec: Vec<(String, Decimal)> = vec![];
-    if let Some(cat_name) = &register.item_ref {
+    if let Some(cat_name) = register.as_ref().and_then(|r| r.item_ref.as_ref()) {
         let has_pkg_field = schema
             .catalogs
             .iter()
@@ -199,21 +205,23 @@ async fn post_inner(
     //    so the script can read stock[key] without nil checks.
     //    Step 9.1: balances are Decimals, serialized as JSON numbers.
     let mut stock_obj = serde_json::Map::new();
-    for line in &lines {
-        let product = line
-            .get(&register.item_dim)
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let warehouse = header
-            .get(&register.warehouse_dim)
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let key = format!("{}|{}", product, warehouse);
-        let balance = balances
-            .get(&(product.to_string(), warehouse.to_string()))
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        stock_obj.insert(key, decimal_json(balance));
+    if let Some(reg) = &register {
+        for line in &lines {
+            let product = line
+                .get(&reg.item_dim)
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let warehouse = header
+                .get(&reg.warehouse_dim)
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let key = format!("{}|{}", product, warehouse);
+            let balance = balances
+                .get(&(product.to_string(), warehouse.to_string()))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            stock_obj.insert(key, decimal_json(balance));
+        }
     }
     let mut doc_obj = header.clone();
     if let JsonValue::Object(map) = &mut doc_obj {
@@ -456,6 +464,16 @@ async fn post_inner(
         };
         (movements, pending_info_json, pending_entries_json, pending_events_json)
     };
+    // Block 3: movements need a stock register to land in. A
+    // stock-less schema may still post ledger-only / record-only
+    // documents (empty movement list); a script that returns
+    // movements there is a schema mistake — fail it plainly.
+    if !movements.is_empty() && register.is_none() {
+        return Err(ApiError::bad_request(
+            "document returns stock movements but the schema has no stock register".to_string(),
+        ));
+    }
+
     // (No finiteness check here: a Decimal is always finite — NaN and
     // infinity cannot exist in the decimal world, unlike f64.)
 
@@ -516,27 +534,31 @@ async fn post_inner(
     //    document_type + document_id identify the source document, so an
     //    unpost can delete exactly this document's movements (step 4.1).
     //    The script's `product` key is the register's item-dimension value.
-    for m in &movements {
-        let movement_id = uuid::Uuid::new_v4().to_string();
-        let sql = format!(
-            "INSERT INTO {} (id, document_id, document_type, date, {}, {}, {}) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            register.table(),
-            register.item_dim,
-            register.warehouse_dim,
-            register.resource
-        );
-        let mut query = sqlx::query(&sql)
-            .bind(movement_id)
-            .bind(id)
-            .bind(&entity.name)
-            .bind(&date)
-            .bind(&m.product)
-            .bind(&m.warehouse);
-        // Block 2: the movement quantity lands in the register's
-        // REAL / DOUBLE PRECISION resource column — bind it through
-        // db::bind_decimal (text is rejected on PostgreSQL).
-        query = crate::db::bind_decimal(query, m.quantity);
-        query.execute(&mut **tx).await?;
+    //    (Block 3: skipped when the schema has no stock register — the
+    //    check above already rejected a non-empty list in that case.)
+    if let Some(register) = &register {
+        for m in &movements {
+            let movement_id = uuid::Uuid::new_v4().to_string();
+            let sql = format!(
+                "INSERT INTO {} (id, document_id, document_type, date, {}, {}, {}) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                register.table(),
+                register.item_dim,
+                register.warehouse_dim,
+                register.resource
+            );
+            let mut query = sqlx::query(&sql)
+                .bind(movement_id)
+                .bind(id)
+                .bind(&entity.name)
+                .bind(&date)
+                .bind(&m.product)
+                .bind(&m.warehouse);
+            // Block 2: the movement quantity lands in the register's
+            // REAL / DOUBLE PRECISION resource column — bind it through
+            // db::bind_decimal (text is rejected on PostgreSQL).
+            query = crate::db::bind_decimal(query, m.quantity);
+            query.execute(&mut **tx).await?;
+        }
     }
 
     // 7e. FIFO costing (step 9.1): when the stock register has
@@ -547,68 +569,73 @@ async fn post_inner(
     let mut total_cogs = Decimal::ZERO;
     let mut total_profit = Decimal::ZERO;
     if let Some(fifo_reg) = crate::metadata::fifo_register(schema) {
-        if fifo_reg.name == register.name {
-            let mut used_lines: HashSet<usize> = HashSet::new();
-            // Package factors (v1.0, block 1) for the line-price
-            // match below: product id -> units in one package.
-            let pkg_map: HashMap<String, Decimal> =
-                pkg_vec.iter().cloned().collect();
-            for m in &movements {
-                if m.quantity > Decimal::ZERO {
-                    let unit_cost = match_line_price(
-                        &lines,
-                        &register.item_dim,
-                        &m.product,
-                        &m.quantity,
-                        &mut used_lines,
-                        &pkg_map,
-                    );
-                    fifo::create_batch(
-                        &mut **tx,
-                        &fifo_reg.name,
-                        &m.product,
-                        &m.warehouse,
-                        m.quantity,
-                        unit_cost,
-                        (&entity.name, id),
-                        &date,
-                        m.batch_no.as_deref(),
-                        m.expiry_date.as_deref(),
-                    )
-                    .await?;
-                } else if m.quantity < Decimal::ZERO {
-                    let qty = -m.quantity;
-                    let cogs = fifo::consume_fifo(
-                        tx,
-                        &fifo_reg.name,
-                        &m.product,
-                        &m.warehouse,
-                        qty,
-                        (&entity.name, id),
-                    )
-                    .await?;
-                    let unit_price = match_line_price(
-                        &lines,
-                        &register.item_dim,
-                        &m.product,
-                        &qty,
-                        &mut used_lines,
-                        &pkg_map,
-                    );
-                    let revenue = qty * unit_price;
-                    fifo::record_cogs(
-                        &mut **tx,
-                        (&entity.name, id),
-                        &m.product,
-                        &m.warehouse,
-                        qty,
-                        revenue,
-                        cogs,
-                        &date,
-                    )
-                    .await?;
-                    total_cogs += cogs;
-                    total_profit += revenue - cogs;
+        // Block 3: a FIFO register is an accumulation register with
+        // two dimensions, so stock_register found it too — `register`
+        // is Some whenever this branch runs.
+        if let Some(register) = &register {
+            if fifo_reg.name == register.name {
+                let mut used_lines: HashSet<usize> = HashSet::new();
+                // Package factors (v1.0, block 1) for the line-price
+                // match below: product id -> units in one package.
+                let pkg_map: HashMap<String, Decimal> =
+                    pkg_vec.iter().cloned().collect();
+                for m in &movements {
+                    if m.quantity > Decimal::ZERO {
+                        let unit_cost = match_line_price(
+                            &lines,
+                            &register.item_dim,
+                            &m.product,
+                            &m.quantity,
+                            &mut used_lines,
+                            &pkg_map,
+                        );
+                        fifo::create_batch(
+                            &mut **tx,
+                            &fifo_reg.name,
+                            &m.product,
+                            &m.warehouse,
+                            m.quantity,
+                            unit_cost,
+                            (&entity.name, id),
+                            &date,
+                            m.batch_no.as_deref(),
+                            m.expiry_date.as_deref(),
+                        )
+                        .await?;
+                    } else if m.quantity < Decimal::ZERO {
+                        let qty = -m.quantity;
+                        let cogs = fifo::consume_fifo(
+                            tx,
+                            &fifo_reg.name,
+                            &m.product,
+                            &m.warehouse,
+                            qty,
+                            (&entity.name, id),
+                        )
+                        .await?;
+                        let unit_price = match_line_price(
+                            &lines,
+                            &register.item_dim,
+                            &m.product,
+                            &qty,
+                            &mut used_lines,
+                            &pkg_map,
+                        );
+                        let revenue = qty * unit_price;
+                        fifo::record_cogs(
+                            &mut **tx,
+                            (&entity.name, id),
+                            &m.product,
+                            &m.warehouse,
+                            qty,
+                            revenue,
+                            cogs,
+                            &date,
+                        )
+                        .await?;
+                        total_cogs += cogs;
+                        total_profit += revenue - cogs;
+                    }
                 }
             }
         }
@@ -814,76 +841,80 @@ async fn unpost_inner(
         return Err(ApiError::bad_request("document is not posted"));
     }
 
-    let register = crate::metadata::stock_register(schema)
-        .ok_or_else(|| ApiError::internal("no stock register in schema"))?;
+    // Block 3: a schema may have no stock register (pure accounting /
+    // CRM / payroll packs) — then the document has no movements to
+    // check or delete; only its info/ledger rows are removed below.
+    let register = crate::metadata::stock_register(schema);
+    let mut removed = 0u64;
+    if let Some(register) = &register {
+        // This document's movements, grouped by (item, warehouse).
+        let rows = sqlx::query(&format!(
+            "SELECT {}, {} , SUM({}) AS qty FROM {} \
+             WHERE document_type = $1 AND document_id = $2 GROUP BY {}, {}",
+            register.item_dim,
+            register.warehouse_dim,
+            register.resource,
+            register.table(),
+            register.item_dim,
+            register.warehouse_dim
+        ))
+        .bind(&entity.name)
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let balances = load_balances(tx, &register).await?;
 
-    // This document's movements, grouped by (item, warehouse).
-    let rows = sqlx::query(&format!(
-        "SELECT {}, {} , SUM({}) AS qty FROM {} \
-         WHERE document_type = $1 AND document_id = $2 GROUP BY {}, {}",
-        register.item_dim,
-        register.warehouse_dim,
-        register.resource,
-        register.table(),
-        register.item_dim,
-        register.warehouse_dim
-    ))
-    .bind(&entity.name)
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let balances = load_balances(tx, &register).await?;
-
-    // Protection: removing these movements must not drive stock negative.
-    // (current balance already includes this document's movements.)
-    for row in &rows {
-        let json = db::row_to_json(row);
-        let product = json
-            .get(&register.item_dim)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let warehouse = json
-            .get(&register.warehouse_dim)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let qty = json
-            .get("qty")
-            .and_then(json_to_decimal)
-            .unwrap_or(Decimal::ZERO);
-        let have = balances
-            .get(&(product.clone(), warehouse.clone()))
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        if have - qty < Decimal::ZERO {
-            return Err(ApiError::bad_request(format!(
-                "Unposting would drive stock negative: {} (would be {})",
-                product,
-                have - qty
-            )));
+        // Protection: removing these movements must not drive stock negative.
+        // (current balance already includes this document's movements.)
+        for row in &rows {
+            let json = db::row_to_json(row);
+            let product = json
+                .get(&register.item_dim)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let warehouse = json
+                .get(&register.warehouse_dim)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let qty = json
+                .get("qty")
+                .and_then(json_to_decimal)
+                .unwrap_or(Decimal::ZERO);
+            let have = balances
+                .get(&(product.clone(), warehouse.clone()))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if have - qty < Decimal::ZERO {
+                return Err(ApiError::bad_request(format!(
+                    "Unposting would drive stock negative: {} (would be {})",
+                    product,
+                    have - qty
+                )));
+            }
         }
-    }
 
-    // Step 9.1 — FIFO guard: a receipt whose batches were already
-    // consumed by a later sale cannot be unposted — the sale's COGS
-    // would point at batches that no longer exist.
-    if fifo::batches_consumed(tx, (&entity.name, id)).await? {
-        return Err(ApiError::bad_request(
-            "cannot unpost: this document's batches were already consumed by a later sale",
-        ));
-    }
+        // Step 9.1 — FIFO guard: a receipt whose batches were already
+        // consumed by a later sale cannot be unposted — the sale's COGS
+        // would point at batches that no longer exist.
+        if fifo::batches_consumed(tx, (&entity.name, id)).await? {
+            return Err(ApiError::bad_request(
+                "cannot unpost: this document's batches were already consumed by a later sale",
+            ));
+        }
 
-    // Delete exactly this document's movements.
-    let removed = sqlx::query(&format!(
-        "DELETE FROM {} WHERE document_type = $1 AND document_id = $2",
-        register.table()
-    ))
-    .bind(&entity.name)
-    .bind(id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
+        // Delete exactly this document's movements.
+        removed = sqlx::query(&format!(
+            "DELETE FROM {} WHERE document_type = $1 AND document_id = $2",
+            register.table()
+        ))
+        .bind(&entity.name)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
 
     // Delete this document's rows from every other register too —
     // including information-register rows its posting wrote with
@@ -892,7 +923,7 @@ async fn unpost_inner(
     let mut removed_info = 0u64;
     let mut removed_ledger = 0u64;
     for reg in &schema.registers {
-        if reg.name == register.name {
+        if register.as_ref().is_some_and(|r| r.name == reg.name) {
             continue;
         }
         let n = sqlx::query(&format!(

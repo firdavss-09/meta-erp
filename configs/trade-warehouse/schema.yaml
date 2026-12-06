@@ -1,0 +1,142 @@
+# Trade + Warehouse — ready-made config pack
+#
+# A trading company: products, clients and warehouses; goods receipt
+# (stock in) and sales invoice (stock out) with FIFO costing, price
+# history and a double-entry ledger. This is the pack `--seed` knows:
+# it creates 6 products, 2 warehouses, 3 clients, one posted receipt
+# and one posted invoice (Laptop ends at 8 in Main).
+#
+# Run it:
+#   DATABASE_URL=sqlite:trade.db PORT=3032 ./meta-erp --seed configs/trade-warehouse/schema.yaml
+#   # then open http://localhost:3032
+#
+# Everything (API, UI, MCP tools) is generated from this file — no code
+# changes needed. See AGENTS.md for the schema rules.
+
+enums:
+  - name: payment_method
+    values: [cash, card, transfer]
+
+catalogs:
+  - name: products
+    label: Products
+    fields:
+      - { name: code, type: string }
+      - { name: name, type: string }
+      - { name: price, type: number }
+      # WMS (v1.0, block 1): the unit this product is sold in and how
+      # many base pieces one package holds (box = 12 pcs). Postings
+      # convert line quantities to base pieces via pkg_factor.
+      - { name: unit, type: string }
+      - { name: units_in_package, type: number }
+  - name: clients
+    label: Clients
+    fields:
+      - { name: name, type: string }
+      - { name: phone, type: string }
+  - name: warehouses
+    label: Warehouses
+    fields:
+      - { name: name, type: string }
+
+documents:
+  - name: goods_receipt
+    label: Goods Receipt
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: supplier, type: reference, ref: clients }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+      # WMS (v1.0, block 1): batch/serial tracking, expiry dates and
+      # bin locations ride on every stock line.
+      - { name: batch_no, type: string }
+      - { name: serial_no, type: string }
+      - { name: expiry_date, type: date }
+      - { name: bin_location, type: string }
+  - name: sales_invoice
+    label: Sales Invoice
+    fields:
+      - { name: warehouse, type: reference, ref: warehouses }
+      - { name: client, type: reference, ref: clients }
+      - { name: payment_method, type: enum, enum: payment_method }
+    lines:
+      - { name: product, type: reference, ref: products }
+      - { name: quantity, type: number }
+      - { name: price, type: number }
+      - { name: batch_no, type: string }
+      - { name: serial_no, type: string }
+      - { name: expiry_date, type: date }
+      - { name: bin_location, type: string }
+
+registers:
+  # FIFO costing (step 9.1): every receipt opens a priced batch,
+  # every sale consumes the oldest batches first (COGS + profit:
+  # GET /api/reports/cogs).
+  - name: stock
+    label: Stock Register
+    costing: fifo
+    dimensions:
+      - { name: product, type: reference, ref: products }
+      - { name: warehouse, type: reference, ref: warehouses }
+    resources:
+      - { name: quantity, type: number }
+
+  # Information register (step 7.2): the price history of each product.
+  # Written by goods_receipt posting (scripts/goods_receipt.rhai) and
+  # directly via POST /api/price_history; read via
+  # GET /api/registers/price_history/latest?product=<id>.
+  - name: price_history
+    label: Price History
+    type: information
+    periodic: true
+    dimensions:
+      - { name: product, type: reference, ref: products }
+    resources:
+      - { name: price, type: number }
+
+  # Double-entry general ledger (step 8.2): every posting writes a
+  # debit row and a credit row here (see post_entry in the scripts).
+  # Trial balance: GET /api/reports/trial-balance.
+  - name: general_ledger
+    label: General Ledger
+    type: accounting
+    dimensions:
+      - { name: account, type: string }
+    resources:
+      - { name: debit, type: number }
+      - { name: credit, type: number }
+
+# Base currency for multi-currency postings (v1.0, block 1).
+base_currency: UZS
+
+# Chart of accounts (step 8.2): postings address accounts by code.
+chart_of_accounts:
+  - { code: "1010", name: Cash }
+  - { code: "2910", name: Inventory }
+  - { code: "4010", name: Revenue }
+
+# Declarative reports (step 9.4): the engine generates safe SQL from
+# these — no hand-written queries.
+reports:
+  - name: sales_by_product
+    label: Sales by Product
+    source: sales_invoice.lines
+    group_by: [product]
+    metrics:
+      - { field: quantity, agg: sum }
+      - { field: price, agg: avg }
+    pivot_rows: [product]
+    chart: { kind: bar, x: product, y: m_0 }
+    drill_down: products
+    filters: [product]
+  - name: stock_by_warehouse
+    label: Stock by Warehouse
+    source: stock
+    group_by: [warehouse]
+    metrics:
+      - { field: quantity, agg: sum }
+    pivot_rows: [warehouse]
+    chart: { kind: bar, x: warehouse, y: m_0 }
+    filters: [warehouse]

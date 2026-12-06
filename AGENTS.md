@@ -105,6 +105,16 @@ fields. Never name the parent link `document_id` again (renamed in step
   startup ("Path segments must not start with `:`").
 - **Rhai `Engine`/`Scope` are `!Send`** — evaluate the script inside a
   block that ends before any `.await`, or the handler future is not `Send`.
+- **Movement maps use the literal `product` key** — the engine reads
+  `product` as the stock register's item-dimension value whatever the
+  dimension is named (`part` in service-center, `item` in the
+  production pack). A map keyed by the dimension name fails with
+  "bad movement from script: missing product".
+- **A schema may have no stock register** (Block 3: pure accounting /
+  CRM / payroll packs) — posting a document that returns no movements
+  works (ledger-only / record-only); a script that returns movements
+  in such a schema fails with "document returns stock movements but
+  the schema has no stock register".
   The same applies to `rhai::Map`/`Dynamic`: the `write_info`,
   `post_entry` and `emit_event` queues (which hold `rhai::Map`s /
   `Dynamic`s) are created *inside* the eval block and only plain JSON

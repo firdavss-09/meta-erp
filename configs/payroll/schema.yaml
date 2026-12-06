@@ -1,0 +1,130 @@
+# Payroll — ready-made config pack
+#
+# Employees, departments, timesheets, salaries and vacations.
+# The numbers come from the engine's payroll module (src/payroll.rs):
+# monthly salary pro-rated by worked days, or hourly rate x hours;
+# deductions are PIT 12% flat + INPS 0.1% withheld, employer social
+# tax 12% on top. The Rhai script in scripts/salary.rhai implements
+# the SAME formulas (Rhai cannot call Rust directly) — keep the two
+# in sync; see src/payroll.rs for the cited rates and the caveat that
+# they must be verified against the current Tax Code before
+# production use.
+#
+# Vacation: Uzbekistan Labour Code — minimum 21 calendar days of
+# annual paid leave per year. The pack accrues 2.3 days per month
+# (27.6 days/year, above the 21-day floor); see src/payroll.rs.
+# A posted vacation document deducts its days from the employee's
+# balance in the vacation_balance information register
+# (GET /api/registers/vacation_balance/latest?employee=<id>);
+# a fresh employee starts at the full-year entitlement of 27.6 days
+# unless HR posts an opening balance directly.
+#
+# Run it:
+#   DATABASE_URL=sqlite:payroll.db PORT=3032 ./meta-erp configs/payroll/schema.yaml
+#   # then open http://localhost:3032 (boots empty — create via the API, see README.md)
+
+enums:
+  - name: salary_type
+    values: [monthly, hourly]
+  - name: day_type
+    values: [worked, vacation, sick, absent]
+  - name: earning_type
+    values: [base, bonus, overtime]
+
+catalogs:
+  - name: departments
+    label: Departments
+    fields:
+      - { name: name, type: string }
+  - name: employees
+    label: Employees
+    fields:
+      - { name: name, type: string }
+      - { name: department, type: reference, ref: departments }
+      - { name: position, type: string }
+      - { name: salary_type, type: enum, enum: salary_type }
+      # Monthly salary (salary_type monthly) or hourly rate (hourly).
+      - { name: base_rate, type: number }
+      - { name: hire_date, type: date }
+
+documents:
+  # One line per day: date, hours, and what kind of day it was.
+  # Record-only: posting writes no movements.
+  - name: timesheet
+    label: Timesheet
+    fields:
+      - { name: employee, type: reference, ref: employees }
+      # Period as "2026-12" (month the timesheet covers).
+      - { name: month, type: string }
+    lines:
+      - { name: work_date, type: date }
+      - { name: hours, type: number }
+      - { name: day_type, type: enum, enum: day_type }
+  # One line per earning: base / bonus / overtime amounts. The
+  # amounts are the gross figures (computed from the timesheet with
+  # the formulas in src/payroll.rs); posting books gross
+  # Dr 2010 / Cr 6710, PIT Dr 6710 / Cr 6410, INPS Dr 6710 / Cr 6510
+  # and employer social tax Dr 2010 / Cr 6510.
+  - name: salary
+    label: Salary
+    fields:
+      - { name: employee, type: reference, ref: employees }
+      - { name: month, type: string }
+    lines:
+      - { name: earning_type, type: enum, enum: earning_type }
+      - { name: amount, type: number }
+  # A vacation deducts its days from the employee's balance
+  # (vacation_balance register). Posting writes no stock movements.
+  - name: vacation
+    label: Vacation
+    fields:
+      - { name: employee, type: reference, ref: employees }
+      - { name: start_date, type: date }
+      - { name: end_date, type: date }
+      - { name: days, type: integer }
+    lines: []
+
+registers:
+  # Double-entry general ledger (step 8.2): salary postings land
+  # here. Trial balance: GET /api/reports/trial-balance.
+  - name: general_ledger
+    label: General Ledger
+    type: accounting
+    dimensions:
+      - { name: account, type: string }
+    resources:
+      - { name: debit, type: number }
+      - { name: credit, type: number }
+
+  # Information register (step 7.2): current vacation balance in
+  # days per employee. Written by vacation postings
+  # (scripts/vacation.rhai); read via
+  # GET /api/registers/vacation_balance/latest?employee=<id>.
+  # Also writable directly: POST /api/vacation_balance
+  # {"employee": "<id>", "balance": 27.6}.
+  - name: vacation_balance
+    label: Vacation Balance
+    type: information
+    dimensions:
+      - { name: employee, type: reference, ref: employees }
+    resources:
+      - { name: balance, type: number }
+
+# Chart of accounts (step 8.2): postings address accounts by code.
+# Simplified BHMS — 2010 payroll expense, 6410 PIT payable,
+# 6510 social tax & pension payable, 6710 salaries payable.
+chart_of_accounts:
+  - { code: "1010", name: Kassa (Cash) }
+  - { code: "2010", name: Asosiy ishlab chiqarish (Payroll expense) }
+  - { code: "6410", name: Budjetga to'lovlar (Personal income tax payable) }
+  - { code: "6510", name: Ijtimoiy sug'urta (Social tax & pension payable) }
+  - { code: "6710", name: Mehnat haqi (Salaries payable) }
+
+# Declarative report (step 9.4): salary totals by earning type.
+reports:
+  - name: salary_by_earning
+    label: Salary by Earning Type
+    source: salary.lines
+    group_by: [earning_type]
+    metrics:
+      - { field: amount, agg: sum }
