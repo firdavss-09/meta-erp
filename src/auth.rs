@@ -510,7 +510,7 @@ pub async fn auth_middleware(
 
     // Open mode (no roles in the schema): everything is allowed, and
     // handlers see Auth::Open.
-    if !state.schema.auth_enabled() {
+    if !state.schema_snapshot().auth_enabled() {
         req.extensions_mut().insert(Auth::Open);
         return next.run(req).await;
     }
@@ -540,8 +540,8 @@ pub async fn auth_middleware(
         return auth_required(&path);
     };
     let auth = Auth::User(session);
-    if let Some((entity, action)) = required_permission(&state.schema, &path, &method) {
-        if !auth.can(&state.schema, &entity, &action) {
+    if let Some((entity, action)) = required_permission(&state.schema_snapshot(), &path, &method) {
+        if !auth.can(&state.schema_snapshot(), &entity, &action) {
             return forbidden(&path);
         }
     }

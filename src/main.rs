@@ -151,8 +151,11 @@ async fn main() -> anyhow::Result<()> {
         .to_string();
 
     let state = api::ApiState {
-        schema,
+        // Hot-reloadable schema store (v1.0): the configurator swaps
+        // the Arc inside; handlers snapshot it per request.
+        schema: Arc::new(std::sync::RwLock::new(schema)),
         pool,
+        schema_path: schema_path.clone(),
         scripts_dir,
         sessions: auth::new_sessions(),
         database_path,
@@ -264,20 +267,20 @@ async fn main() -> anyhow::Result<()> {
 
     // Step 8.4: the webhook worker (web mode only, only when the
     // schema subscribes to at least one event).
-    if !state.schema.webhooks.is_empty() {
+    if !state.schema_snapshot().webhooks.is_empty() {
         tracing::info!(
             "Webhooks: {} subscription(s) — outbox worker polling every 5 s",
-            state.schema.webhooks.len()
+            state.schema_snapshot().webhooks.len()
         );
         outbox::spawn_outbox_worker(state.clone());
     }
 
     // Step 7.4: background jobs (web mode only).
-    if !state.schema.jobs.is_empty() {
+    if !state.schema_snapshot().jobs.is_empty() {
         tracing::info!(
             "Scheduled jobs: {}",
             state
-                .schema
+                .schema_snapshot()
                 .jobs
                 .iter()
                 .map(|j| j.name.as_str())
@@ -299,12 +302,12 @@ async fn main() -> anyhow::Result<()> {
 
 async fn schema_handler(State(state): State<api::ApiState>) -> Json<serde_json::Value> {
     Json(json!({
-        "catalogs": state.schema.catalogs,
-        "documents": state.schema.documents,
-        "registers": state.schema.registers,
-        "enums": state.schema.enums,
-        "chart_of_accounts": state.schema.chart_of_accounts,
-        "reports": state.schema.reports,
+        "catalogs": state.schema_snapshot().catalogs,
+        "documents": state.schema_snapshot().documents,
+        "registers": state.schema_snapshot().registers,
+        "enums": state.schema_snapshot().enums,
+        "chart_of_accounts": state.schema_snapshot().chart_of_accounts,
+        "reports": state.schema_snapshot().reports,
     }))
 }
 

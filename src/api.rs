@@ -17,8 +17,15 @@ use crate::values::{coerce_fields, coerce_json, validate_enum_fields, DynValue};
 
 #[derive(Clone)]
 pub struct ApiState {
-    pub schema: Arc<Schema>,
+    /// Live schema, hot-swappable: the Visual Configurator (v1.0)
+    /// rewrites schema.yaml and swaps this without restarting the
+    /// server. Handlers snapshot it with `schema_snapshot()` (a cheap
+    /// Arc clone) and never hold the lock across an `.await`.
+    pub schema: Arc<std::sync::RwLock<Arc<Schema>>>,
     pub pool: SqlitePool,
+    /// Path of the schema.yaml file (v1.0): the Visual Configurator
+    /// saves edits back here before hot-reloading.
+    pub schema_path: String,
     /// Directory holding the posting scripts ({doc}.rhai) — next to schema.yaml.
     pub scripts_dir: std::path::PathBuf,
     /// Server-side sessions (step 7.3): token -> user.
@@ -32,6 +39,21 @@ pub struct ApiState {
     pub plugins: std::sync::Arc<crate::plugins::PluginSet>,
 }
 
+impl ApiState {
+    /// Snapshot the current schema (cheap Arc clone under a read lock).
+    /// Hot-reload swaps the Arc; in-flight requests keep the old one.
+    pub fn schema_snapshot(&self) -> Arc<Schema> {
+        self.schema.read().unwrap().clone()
+    }
+
+    /// Hot-swap the live schema (Visual Configurator, v1.0). The
+    /// caller must have validated the new schema and re-run
+    /// `db::init_from_schema` first, so new tables/columns exist.
+    pub fn reload_schema(&self, new_schema: Schema) {
+        *self.schema.write().unwrap() = Arc::new(new_schema);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Step 2 — dynamic CRUD: GET /api/{entity}, GET /api/{entity}/{id},
 // POST /api/{entity}. No per-entity handlers: everything comes from schema.
@@ -41,7 +63,7 @@ pub async fn list_entities(
     State(state): State<ApiState>,
     Path(entity_name): Path<String>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let rows = db::list_rows(&state.pool, &entity).await?;
     Ok(Json(JsonValue::Array(rows)))
@@ -51,7 +73,7 @@ pub async fn get_entity(
     State(state): State<ApiState>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let mut row = db::get_row(&state.pool, &entity, &id)
         .await?
@@ -79,7 +101,7 @@ pub async fn create_entity(
     Path(entity_name): Path<String>,
     Json(body): Json<JsonValue>,
 ) -> Result<(StatusCode, Json<JsonValue>), ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let obj = body
         .as_object()
@@ -114,7 +136,7 @@ async fn create_in_tx(
         }
         let fields = coerce_fields(&entity.fields, obj, &["id", "date"])
             .map_err(ApiError::bad_request)?;
-        validate_enum_fields(&state.schema, &entity.fields, &fields)
+        validate_enum_fields(&state.schema_snapshot(), &entity.fields, &fields)
             .map_err(ApiError::bad_request)?;
         let id = obj
             .get("id")
@@ -145,7 +167,7 @@ async fn create_in_tx(
     // Coerce header fields by schema type; reject unknown keys.
     let fields = coerce_fields(&entity.fields, obj, &["id", "lines", "date"])
         .map_err(ApiError::bad_request)?;
-    validate_enum_fields(&state.schema, &entity.fields, &fields)
+    validate_enum_fields(&state.schema_snapshot(), &entity.fields, &fields)
         .map_err(ApiError::bad_request)?;
     let mut date: Option<String> = None;
     if entity.kind == EntityKind::Document {
@@ -172,7 +194,7 @@ async fn create_in_tx(
                 .ok_or_else(|| ApiError::bad_request(format!("lines[{}] must be an object", i)))?;
             let line_fields = coerce_fields(&entity.lines, line_obj, &[])
                 .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
-            validate_enum_fields(&state.schema, &entity.lines, &line_fields)
+            validate_enum_fields(&state.schema_snapshot(), &entity.lines, &line_fields)
                 .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
             lines.push(line_fields);
         }
@@ -227,7 +249,7 @@ pub async fn update_entity(
     Path((entity_name, id)): Path<(String, String)>,
     Json(body): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     if entity.kind == EntityKind::Register {
         return Err(ApiError::bad_request(
@@ -270,7 +292,7 @@ pub async fn update_entity(
             return Err(ApiError::bad_request(format!("unknown field '{}'", key)));
         }
     }
-    validate_enum_fields(&state.schema, &entity.fields, &fields)
+    validate_enum_fields(&state.schema_snapshot(), &entity.fields, &fields)
         .map_err(ApiError::bad_request)?;
     // A `lines` array replaces the whole tabular section.
     let mut new_lines: Option<Vec<Vec<(String, DynValue)>>> = None;
@@ -285,7 +307,7 @@ pub async fn update_entity(
                 .ok_or_else(|| ApiError::bad_request(format!("lines[{}] must be an object", i)))?;
             let line_fields = coerce_fields(&entity.lines, line_obj, &[])
                 .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
-            validate_enum_fields(&state.schema, &entity.lines, &line_fields)
+            validate_enum_fields(&state.schema_snapshot(), &entity.lines, &line_fields)
                 .map_err(|e| ApiError::bad_request(format!("lines[{}]: {}", i, e)))?;
             lines.push(line_fields);
         }
@@ -379,7 +401,7 @@ pub async fn delete_entity(
     Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     if entity.kind == EntityKind::Register {
         return Err(ApiError::bad_request(
@@ -442,7 +464,7 @@ pub async fn get_audit(
     State(state): State<ApiState>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let entries = db::audit_entries(&state.pool, &entity.name, &id).await?;
     Ok(Json(json!(entries)))
@@ -459,7 +481,7 @@ pub async fn post_document(
 ) -> Result<Json<JsonValue>, ApiError> {
     let summary = crate::posting::post_document(
         &state.pool,
-        &state.schema,
+        &state.schema_snapshot(),
         &state.scripts_dir,
         &state.plugins,
         &doc_name,
@@ -475,7 +497,7 @@ pub async fn unpost_document(
     Path((doc_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
     let summary =
-        crate::posting::unpost_document(&state.pool, &state.schema, &doc_name, &id).await?;
+        crate::posting::unpost_document(&state.pool, &state.schema_snapshot(), &doc_name, &id).await?;
     Ok(Json(summary))
 }
 
@@ -486,7 +508,7 @@ pub async fn stock_report(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, ApiError> {
     let as_of = crate::system::parse_as_of(params.get("as_of").map(|s| s.as_str()))?;
-    let rows = db::stock_report(&state.pool, &state.schema, as_of.as_deref()).await?;
+    let rows = db::stock_report(&state.pool, &state.schema_snapshot(), as_of.as_deref()).await?;
     Ok(Json(json!(rows)))
 }
 
@@ -499,7 +521,7 @@ pub async fn trial_balance(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, ApiError> {
     let as_of = crate::system::parse_as_of(params.get("as_of").map(|s| s.as_str()))?;
-    let rows = db::trial_balance(&state.pool, &state.schema, as_of.as_deref()).await?;
+    let rows = db::trial_balance(&state.pool, &state.schema_snapshot(), as_of.as_deref()).await?;
     Ok(Json(rows))
 }
 
@@ -517,9 +539,10 @@ pub async fn custom_report(
     State(state): State<ApiState>,
     Path(name): Path<String>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let report = crate::metadata::find_report(&state.schema, &name)
+    let schema = state.schema_snapshot();
+    let report = crate::metadata::find_report(&schema, &name)
         .ok_or_else(|| ApiError::not_found(format!("report '{}' not found", name)))?;
-    let result = db::custom_report(&state.pool, &state.schema, report).await?;
+    let result = db::custom_report(&state.pool, &schema, report).await?;
     Ok(Json(result))
 }
 
@@ -540,7 +563,7 @@ pub async fn repost_from(
     let from = crate::system::parse_as_of(Some(from))?.unwrap_or_default();
     let summary = crate::system::repost_from(
         &state.pool,
-        &state.schema,
+        &state.schema_snapshot(),
         &state.scripts_dir,
         &state.plugins,
         &from,
@@ -554,7 +577,7 @@ pub async fn repost_from(
 pub async fn verify_integrity(
     State(state): State<ApiState>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let report = crate::system::verify_integrity(&state.pool, &state.schema).await?;
+    let report = crate::system::verify_integrity(&state.pool, &state.schema_snapshot()).await?;
     Ok(Json(report))
 }
 
@@ -589,7 +612,8 @@ pub async fn latest_register_row(
     Path(name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let register = crate::metadata::resolve_register(&state.schema, &name)
+    let schema = state.schema_snapshot();
+    let register = crate::metadata::resolve_register(&schema, &name)
         .ok_or_else(|| ApiError::not_found(format!("register '{}' not found", name)))?;
     if register.register_type != RegisterType::Information {
         return Err(ApiError::bad_request(format!(
@@ -626,7 +650,7 @@ pub async fn run_job_now(
     Path(name): Path<String>,
 ) -> Result<Json<JsonValue>, ApiError> {
     let job = state
-        .schema
+        .schema_snapshot()
         .jobs
         .iter()
         .find(|j| j.name.eq_ignore_ascii_case(&name))
@@ -711,7 +735,7 @@ pub async fn export_entity_csv(
     Path(entity_name): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    let entity = crate::metadata::resolve_entity(&state.schema, &entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let rows = db::list_rows(&state.pool, &entity).await?;
     let mut header: Vec<String> = vec!["id".to_string()];
@@ -778,7 +802,7 @@ pub async fn export_stock_csv(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    let rows = db::stock_report(&state.pool, &state.schema, params.get("as_of").map(|s| s.as_str())).await?;
+    let rows = db::stock_report(&state.pool, &state.schema_snapshot(), params.get("as_of").map(|s| s.as_str())).await?;
     let header = vec![
         "product".to_string(),
         "warehouse".to_string(),
@@ -803,7 +827,7 @@ pub async fn export_trial_balance_csv(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    let report = db::trial_balance(&state.pool, &state.schema, params.get("as_of").map(|s| s.as_str())).await?;
+    let report = db::trial_balance(&state.pool, &state.schema_snapshot(), params.get("as_of").map(|s| s.as_str())).await?;
     let accounts = report
         .get("accounts")
         .and_then(|v| v.as_array())
@@ -887,9 +911,10 @@ pub async fn export_custom_report_csv(
     Path(name): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    let report_def = crate::metadata::find_report(&state.schema, &name)
+    let schema = state.schema_snapshot();
+    let report_def = crate::metadata::find_report(&schema, &name)
         .ok_or_else(|| ApiError::not_found(format!("report '{}' not found", name)))?;
-    let report = db::custom_report(&state.pool, &state.schema, report_def).await?;
+    let report = db::custom_report(&state.pool, &schema, report_def).await?;
     let columns = report
         .get("columns")
         .and_then(|v| v.as_array())

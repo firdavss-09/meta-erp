@@ -81,7 +81,7 @@ async fn record_run(
 /// `interval_seconds`, runs the job, records it, and repeats.
 /// The first run happens after one interval, not at startup.
 pub fn spawn_jobs(state: ApiState) {
-    for job in state.schema.jobs.clone() {
+    for job in state.schema_snapshot().jobs.clone() {
         let state = state.clone();
         tokio::spawn(async move {
             loop {
@@ -98,7 +98,7 @@ pub fn spawn_jobs(state: ApiState) {
 /// All jobs in the schema, each with its latest run (or null).
 pub async fn list_jobs(state: &ApiState) -> Result<Vec<JsonValue>, ApiError> {
     let mut out = vec![];
-    for job in &state.schema.jobs {
+    for job in &state.schema_snapshot().jobs {
         let last = sqlx::query(
             "SELECT * FROM _job_runs WHERE job_name = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
         )
@@ -188,9 +188,9 @@ async fn run_script(state: &ApiState, job: &JobDef) -> Result<String, ApiError> 
     })?;
 
     // Load the script's inputs (async, before the sync Rhai block).
-    let (stock_map, totals_map, items) = load_job_data(&state.pool, &state.schema).await?;
+    let (stock_map, totals_map, items) = load_job_data(&state.pool, &state.schema_snapshot()).await?;
     let mut info_data: HashMap<String, Vec<JsonValue>> = HashMap::new();
-    for reg in &state.schema.registers {
+    for reg in &state.schema_snapshot().registers {
         if reg.register_type == RegisterType::Information {
             info_data.insert(reg.name.clone(), db::load_info_rows(&state.pool, reg).await?);
         }

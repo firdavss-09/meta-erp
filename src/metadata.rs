@@ -34,6 +34,83 @@ pub struct Schema {
     /// from these — no hand-written queries, no user SQL.
     #[serde(default)]
     pub reports: Vec<ReportDef>,
+    /// Base currency for multi-currency postings (v1.0, block 1):
+    /// amounts in other currencies are converted to this one with
+    /// the latest `exchange_rates` information register row.
+    /// Absent = single-currency mode (v0.5.0 behavior).
+    #[serde(default)]
+    pub base_currency: Option<String>,
+    /// Print templates (v1.0, block 1): named invoice/receipt
+    /// layouts per document, edited in the Visual Configurator.
+    #[serde(default)]
+    pub print_templates: Vec<PrintTemplateDef>,
+}
+
+/// One print template (v1.0, block 1): which header/line fields a
+/// printed document shows, and the footer text under the table.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct PrintTemplateDef {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    /// Document this template prints (e.g. `sales_invoice`).
+    pub document: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub header_fields: Vec<String>,
+    #[serde(default)]
+    pub line_fields: Vec<String>,
+    #[serde(default)]
+    pub footer: String,
+}
+
+/// One "create based on" rule (v1.0, block 1): a document created
+/// from another one, copying header fields (by name, or via
+/// `field_map`) and, when `copy_lines` is set, the whole tabular
+/// section. Example: sales_invoice based on purchase_order.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct BasedOnRule {
+    /// Source document name (e.g. `purchase_order`).
+    pub from: String,
+    /// Target header field -> source header field. Fields with the
+    /// same name in both documents copy automatically; only
+    /// differently-named fields need an entry here.
+    #[serde(default)]
+    pub field_map: std::collections::HashMap<String, String>,
+    /// Copy the source document's lines into the new document.
+    #[serde(default = "default_true")]
+    pub copy_lines: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One chart for a declarative report (v1.0, block 1, report
+/// designer): rendered with the vendored uPlot on the report page.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ChartDef {
+    /// `bar` | `line` | `pie` (pie renders as a bar chart — uPlot
+    /// has no pie; the kind is kept for future renderers).
+    #[serde(default = "default_chart_kind")]
+    pub kind: ChartKind,
+    /// Group-by column used for the x axis.
+    pub x: String,
+    /// Metric alias used for the y axis (`m_0`, `m_1`, ...).
+    pub y: String,
+}
+
+fn default_chart_kind() -> ChartKind {
+    ChartKind::Bar
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartKind {
+    Bar,
+    Line,
+    Pie,
 }
 
 /// One declarative report (step 9.4, the 1C SKD analog): a source
@@ -41,6 +118,8 @@ pub struct Schema {
 /// the columns to group by, and the metrics to compute per group.
 /// Example: source `sales_invoice.lines`, group_by `[product]`,
 /// metrics `[{field: quantity, agg: sum}]` — units sold per product.
+/// (v1.0, block 1, report designer: optional pivot, chart,
+/// drill-down and filter fields — all validated at startup.)
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ReportDef {
     pub name: String,
@@ -52,6 +131,27 @@ pub struct ReportDef {
     pub group_by: Vec<String>,
     #[serde(default)]
     pub metrics: Vec<MetricDef>,
+    /// Pivot rows (v1.0): when non-empty, the report page renders a
+    /// pivot table with these columns as rows and `pivot_cols` as
+    /// columns; the cell value is `pivot_value` (default: first metric).
+    #[serde(default)]
+    pub pivot_rows: Vec<String>,
+    #[serde(default)]
+    pub pivot_cols: Vec<String>,
+    #[serde(default)]
+    pub pivot_value: Option<MetricDef>,
+    /// Chart for the report page (v1.0): `{kind: bar|line|pie, x, y}`.
+    #[serde(default)]
+    pub chart: Option<ChartDef>,
+    /// Drill-down (v1.0): clicking a row opens this document's page
+    /// (the row must carry a column named after the document's id,
+    /// e.g. a `document` column — otherwise the row is not a link).
+    #[serde(default)]
+    pub drill_down: Option<String>,
+    /// Filterable columns (v1.0): the report page offers a filter
+    /// input per listed column (`?filter_<col>=<value>`).
+    #[serde(default)]
+    pub filters: Vec<String>,
 }
 
 /// One metric of a declarative report: an aggregation over a field.
@@ -124,6 +224,13 @@ impl Schema {
     /// Without `roles:` the system runs in open mode (v0.1.0 behavior).
     pub fn auth_enabled(&self) -> bool {
         !self.roles.is_empty()
+    }
+
+    /// Find a print template by name (case-insensitive, v1.0).
+    pub fn find_print_template(&self, name: &str) -> Option<&PrintTemplateDef> {
+        self.print_templates
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
     }
 
     /// Find a role by name (case-insensitive).
@@ -226,6 +333,10 @@ pub struct DocumentDef {
     /// Tabular part of the document (lines).
     #[serde(default)]
     pub lines: Vec<FieldDef>,
+    /// "Create based on" rules (v1.0, block 1): which documents this
+    /// one can be created from, and how fields map across.
+    #[serde(default)]
+    pub based_on: Vec<BasedOnRule>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -320,7 +431,13 @@ impl FieldType {
 /// A bad schema fails fast at startup, not on the first bad write.
 pub fn load_schema(path: &str) -> anyhow::Result<Schema> {
     let text = std::fs::read_to_string(path)?;
-    let schema: Schema = serde_yaml::from_str(&text)?;
+    parse_schema(&text)
+}
+
+/// Parse + validate schema YAML text (Visual Configurator, v1.0:
+/// the same checks as `load_schema`, without touching the disk).
+pub fn parse_schema(text: &str) -> anyhow::Result<Schema> {
+    let schema: Schema = serde_yaml::from_str(text)?;
     validate_schema(&schema)?;
     Ok(schema)
 }
@@ -447,6 +564,153 @@ fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
             );
         }
     }
+    // Print templates (v1.0, block 1): unique names; the document
+    // must exist; listed fields must exist on the document/lines.
+    let mut seen_templates: HashSet<String> = HashSet::new();
+    for t in &schema.print_templates {
+        if t.name.trim().is_empty() {
+            anyhow::bail!("a print template has an empty name");
+        }
+        if !seen_templates.insert(t.name.to_lowercase()) {
+            anyhow::bail!("duplicate print template '{}'", t.name);
+        }
+        let Some(doc) = schema.documents.iter().find(|d| d.name == t.document) else {
+            anyhow::bail!(
+                "print template '{}': unknown document '{}'",
+                t.name,
+                t.document
+            );
+        };
+        for f in &t.header_fields {
+            if f != "id"
+                && f != "date"
+                && !doc.fields.iter().any(|x| x.name == *f)
+            {
+                anyhow::bail!(
+                    "print template '{}': unknown header field '{}'",
+                    t.name,
+                    f
+                );
+            }
+        }
+        for f in &t.line_fields {
+            if !doc.lines.iter().any(|x| x.name == *f) {
+                anyhow::bail!(
+                    "print template '{}': unknown line field '{}'",
+                    t.name,
+                    f
+                );
+            }
+        }
+    }
+    // "Create based on" rules (v1.0, block 1): the source document
+    // must exist; mapped fields must exist on both sides.
+    for d in &schema.documents {
+        for rule in &d.based_on {
+            let Some(src) = schema.documents.iter().find(|x| x.name == rule.from) else {
+                anyhow::bail!(
+                    "document '{}': based_on refers to unknown document '{}'",
+                    d.name,
+                    rule.from
+                );
+            };
+            for (target, source) in &rule.field_map {
+                if !d.fields.iter().any(|f| f.name == *target) {
+                    anyhow::bail!(
+                        "document '{}': based_on maps unknown target field '{}'",
+                        d.name,
+                        target
+                    );
+                }
+                if !src.fields.iter().any(|f| f.name == *source) {
+                    anyhow::bail!(
+                        "document '{}': based_on maps unknown source field '{}'",
+                        d.name,
+                        source
+                    );
+                }
+            }
+        }
+    }
+    // Report designer extensions (v1.0, block 1): pivot rows/cols and
+    // the chart x must be group_by columns; the chart y must be a
+    // metric alias (m_0, m_1, ...); drill_down must name a document;
+    // filter columns must exist in the source.
+    for report in &schema.reports {
+        let Some((_, fields)) = report_source_fields(schema, &report.source) else {
+            continue; // already rejected above
+        };
+        for col in report.pivot_rows.iter().chain(report.pivot_cols.iter()) {
+            if !report.group_by.iter().any(|g| g == col) {
+                anyhow::bail!(
+                    "report '{}': pivot column '{}' is not a group_by column",
+                    report.name,
+                    col
+                );
+            }
+        }
+        if let Some(pv) = &report.pivot_value {
+            if pv.agg != MetricAgg::Count && pv.field != "*" {
+                let field = fields.iter().find(|f| f.name == pv.field).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "report '{}': unknown pivot metric field '{}'",
+                        report.name,
+                        pv.field
+                    )
+                })?;
+                if field.field_type != FieldType::Number && field.field_type != FieldType::Integer
+                {
+                    anyhow::bail!(
+                        "report '{}': pivot metric '{}' needs a number field",
+                        report.name,
+                        pv.field
+                    );
+                }
+            }
+        }
+        if let Some(chart) = &report.chart {
+            if !report.group_by.iter().any(|g| g == &chart.x) {
+                anyhow::bail!(
+                    "report '{}': chart x '{}' is not a group_by column",
+                    report.name,
+                    chart.x
+                );
+            }
+            let Some(idx) = chart.y.strip_prefix("m_").and_then(|n| n.parse::<usize>().ok())
+            else {
+                anyhow::bail!(
+                    "report '{}': chart y '{}' must be a metric alias (m_0, m_1, ...)",
+                    report.name,
+                    chart.y
+                );
+            };
+            if idx >= report.metrics.len() {
+                anyhow::bail!(
+                    "report '{}': chart y '{}' has no such metric",
+                    report.name,
+                    chart.y
+                );
+            }
+        }
+        if let Some(doc_name) = &report.drill_down {
+            if !schema.documents.iter().any(|d| d.name == *doc_name) {
+                anyhow::bail!(
+                    "report '{}': drill_down refers to unknown document '{}'",
+                    report.name,
+                    doc_name
+                );
+            }
+        }
+        for col in &report.filters {
+            if !fields.iter().any(|f| f.name == *col) {
+                anyhow::bail!(
+                    "report '{}': unknown filter column '{}'",
+                    report.name,
+                    col
+                );
+            }
+        }
+    }
     // Declarative reports (step 9.4): unique names; the source must
     // resolve to a catalog, document, register or a document's lines;
     // every group_by column and metric field must exist there.
@@ -506,6 +770,20 @@ fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Save a schema back to YAML (Visual Configurator, v1.0). The
+/// file is written atomically (temp file + rename) and the previous
+/// version is kept as `<path>.bak`.
+pub fn save_schema(path: &str, schema: &Schema) -> anyhow::Result<()> {
+    let text = serde_yaml::to_string(schema)?;
+    let tmp_path = format!("{}.tmp", path);
+    std::fs::write(&tmp_path, &text)?;
+    if std::path::Path::new(path).exists() {
+        std::fs::copy(path, format!("{}.bak", path))?;
+    }
+    std::fs::rename(&tmp_path, path)?;
     Ok(())
 }
 

@@ -112,7 +112,7 @@ pub async fn menu(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
 ) -> Html<String> {
-    let schema = &state.schema;
+    let schema = &state.schema_snapshot();
     let mut out = String::new();
     out.push_str("<div class=\"brand\" style=\"padding: 2px 8px 14px;\">Meta-ERP<small>Single binary · SQLite · Rust</small></div>");
     out.push_str("<nav>");
@@ -286,7 +286,7 @@ pub async fn entity_fragment(
 }
 
 async fn entity_fragment_inner(state: &ApiState, entity_name: &str) -> Result<String, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let rows = db::list_rows(&state.pool, &entity).await?;
 
@@ -445,10 +445,11 @@ async fn input_html(state: &ApiState, field: &FieldDef, input_name: &str) -> Res
         FieldType::Enum => {
             // Step 7.1: enum fields render as a dropdown of the enum's
             // values (unknown enum falls back to a plain text input).
+            let schema = state.schema_snapshot();
             let values = field
                 .enum_name
                 .as_deref()
-                .and_then(|n| state.schema.find_enum(n))
+                .and_then(|n| schema.find_enum(n))
                 .map(|e| e.values.clone())
                 .unwrap_or_default();
             let mut opts = String::from("<option value=\"\">—</option>");
@@ -476,7 +477,7 @@ async fn reference_options(
     state: &ApiState,
     catalog_name: &str,
 ) -> Result<Vec<(String, String)>, ApiError> {
-    let Some(entity) = crate::metadata::resolve_entity(&state.schema, catalog_name) else {
+    let Some(entity) = crate::metadata::resolve_entity(&state.schema_snapshot(), catalog_name) else {
         return Ok(vec![]);
     };
     let rows = db::list_rows(&state.pool, &entity).await?;
@@ -538,7 +539,7 @@ async fn line_row_inner(
     entity_name: &str,
     index: usize,
 ) -> Result<String, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     if entity.kind != EntityKind::Document {
         return Err(ApiError::bad_request("only documents have lines"));
@@ -619,7 +620,7 @@ async fn create_entity_form_inner(
     form: HashMap<String, String>,
     username: Option<&str>,
 ) -> Result<String, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     // The row, its lines and the audit entry (step 8.3) are written in
     // one transaction, like the API create.
@@ -663,7 +664,7 @@ async fn create_form_in_tx(
                 .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
             fields.push((field.name.clone(), value));
         }
-        crate::values::validate_enum_fields(&state.schema, &entity.fields, &fields)
+        crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.fields, &fields)
             .map_err(ApiError::bad_request)?;
         let id = uuid::Uuid::new_v4().to_string();
         db::insert_register_row(&mut **tx, entity, &id, &fields, None, None).await?;
@@ -681,7 +682,7 @@ async fn create_form_in_tx(
             .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
         fields.push((field.name.clone(), value));
     }
-    crate::values::validate_enum_fields(&state.schema, &entity.fields, &fields)
+    crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.fields, &fields)
         .map_err(ApiError::bad_request)?;
     let id = uuid::Uuid::new_v4().to_string();
     let date = form.get("date").map(|s| s.as_str());
@@ -691,7 +692,7 @@ async fn create_form_in_tx(
     if entity.kind == EntityKind::Document {
         let lines = parse_form_lines(form, entity)?;
         for line_fields in &lines {
-            crate::values::validate_enum_fields(&state.schema, &entity.lines, line_fields)
+            crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.lines, line_fields)
                 .map_err(ApiError::bad_request)?;
         }
         for (i, line_fields) in lines.iter().enumerate() {
@@ -721,7 +722,7 @@ async fn entity_detail_inner(
     entity_name: &str,
     id: &str,
 ) -> Result<String, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let row = db::get_row(&state.pool, &entity, id)
         .await?
@@ -823,7 +824,7 @@ async fn add_line_form_inner(
     form: HashMap<String, String>,
     username: Option<&str>,
 ) -> Result<String, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema, entity_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     if entity.kind != EntityKind::Document {
         return Err(ApiError::bad_request("only documents have lines"));
@@ -835,7 +836,7 @@ async fn add_line_form_inner(
             .map_err(|e| ApiError::bad_request(format!("line field '{}': {}", field.name, e)))?;
         fields.push((field.name.clone(), value));
     }
-    crate::values::validate_enum_fields(&state.schema, &entity.lines, &fields)
+    crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.lines, &fields)
         .map_err(ApiError::bad_request)?;
     // The line and the audit entry (step 8.3) go in one transaction.
     let mut tx = state.pool.begin().await?;
@@ -883,7 +884,7 @@ pub async fn post_document_form(
 ) -> Html<String> {
     match crate::posting::post_document(
         &state.pool,
-        &state.schema,
+        &state.schema_snapshot(),
         &state.scripts_dir,
         &state.plugins,
         &entity_name,
@@ -904,7 +905,7 @@ pub async fn unpost_document_form(
     State(state): State<ApiState>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Html<String> {
-    match crate::posting::unpost_document(&state.pool, &state.schema, &entity_name, &id).await {
+    match crate::posting::unpost_document(&state.pool, &state.schema_snapshot(), &entity_name, &id).await {
         Ok(_) => match entity_detail_inner(&state, &entity_name, &id).await {
             Ok(html) => Html(format!(
                 "{}{}",
@@ -932,7 +933,7 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
     s.push_str("<div class=\"card-grid\">");
     let mut total_docs = 0i64;
     let mut posted_docs = 0i64;
-    for doc in &state.schema.documents {
+    for doc in &state.schema_snapshot().documents {
         let table = format!("document_{}", doc.name);
         let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", table))
             .fetch_one(&state.pool)
@@ -944,13 +945,13 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
         posted_docs += p;
     }
     let mut total_rows = 0i64;
-    for cat in &state.schema.catalogs {
+    for cat in &state.schema_snapshot().catalogs {
         let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM catalog_{}", cat.name))
             .fetch_one(&state.pool)
             .await?;
         total_rows += n;
     }
-    let movements: i64 = match crate::metadata::stock_register(&state.schema) {
+    let movements: i64 = match crate::metadata::stock_register(&state.schema_snapshot()) {
         Some(reg) => sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", reg.table()))
             .fetch_one(&state.pool)
             .await?,
@@ -1005,7 +1006,7 @@ async fn dashboard_inner(state: &ApiState) -> Result<String, ApiError> {
     );
 
     // Stock balance table (compact, with live search).
-    let balances = db::stock_report(&state.pool, &state.schema, None).await?;
+    let balances = db::stock_report(&state.pool, &state.schema_snapshot(), None).await?;
     s.push_str("<h3>Stock balances</h3>");
     if balances.is_empty() {
         s.push_str("<p class=\"small muted\">No stock movements yet — post a goods receipt to see balances here.</p>");
@@ -1201,7 +1202,7 @@ pub async fn custom_report_fragment(
 ) -> Html<String> {
     match crate::api::custom_report(State(state.clone()), Path(name.clone())).await {
         Ok(Json(report)) => {
-            let title = crate::metadata::find_report(&state.schema, &name)
+            let title = crate::metadata::find_report(&state.schema_snapshot(), &name)
                 .map(|r| {
                     if r.label.is_empty() {
                         r.name.clone()
@@ -1356,7 +1357,7 @@ pub async fn run_job_form(
 
 async fn run_job_form_inner(state: &ApiState, name: &str) -> Result<String, ApiError> {
     let job = state
-        .schema
+        .schema_snapshot()
         .jobs
         .iter()
         .find(|j| j.name.eq_ignore_ascii_case(name))
@@ -1425,7 +1426,7 @@ pub async fn cogs_fragment(State(state): State<ApiState>) -> Html<String> {
 /// GET /ui/system/verify — the hash-chain verdict (step 9.3) as a page:
 /// ok → green badge with the row count; broken → the tampered rows.
 pub async fn verify_fragment(State(state): State<ApiState>) -> Html<String> {
-    match crate::system::verify_integrity(&state.pool, &state.schema).await {
+    match crate::system::verify_integrity(&state.pool, &state.schema_snapshot()).await {
         Ok(report) => {
             let ok = report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let checked = report.get("checked").cloned().unwrap_or(JsonValue::Null);
@@ -1523,7 +1524,7 @@ async fn ref_display_name(state: &ApiState, field: &crate::metadata::FieldDef, v
     let Some(ref_name) = field.reference.as_deref() else {
         return esc(id);
     };
-    let Some(entity) = crate::metadata::resolve_entity(&state.schema, ref_name) else {
+    let Some(entity) = crate::metadata::resolve_entity(&state.schema_snapshot(), ref_name) else {
         return esc(id);
     };
     match db::get_row(&state.pool, &entity, id).await {
@@ -1558,7 +1559,7 @@ async fn print_invoice_inner(
     id: &str,
 ) -> Result<String, ApiError> {
     use rust_decimal::Decimal;
-    let entity = crate::metadata::resolve_entity(&state.schema, doc_name)
+    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), doc_name)
         .filter(|e| e.kind == EntityKind::Document)
         .ok_or_else(|| ApiError::not_found(format!("document '{}' not found", doc_name)))?;
     let row = db::get_row(&state.pool, &entity, id)
