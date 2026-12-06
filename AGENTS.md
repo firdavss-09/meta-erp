@@ -536,6 +536,27 @@ so it declares no imports — no host, network or filesystem access.
   `plugins/` directory is intentionally empty in git** — the smoke
   test copies the example plugins into a temp schema instead.
 
+## Plugin manifests + install (v1.0, block 4)
+
+`docs/plugin-manifest.md` is the standard: `plugin.toml` next to the
+`.wasm` (`name` `[a-z0-9-]`, semver `version`, `entrypoint` must be
+`<name>.wasm`, `engine = "meta-erp-plugin-v1"`, `permissions` must be
+`[]` — the ABI has no host imports — `hooks` only `"post"`).
+`meta-erp plugin install <dir|.wasm|URL>` validates the manifest,
+verifies the `.wasm` compiles under wasmi (in a scratch dir, before
+anything is copied), then installs into `plugins/<name>/` next to the
+schema file; `plugin list` / `plugin uninstall` manage them. Install
+also writes a `plugins/<name>.wasm` copy because the startup loader
+only scans top-level `*.wasm` (the load path is untouched in block 4);
+`list` hides the copy and `uninstall` removes both. No `toml` /
+`semver` / `zip` crate is in Cargo.lock, so the manifest parser and
+semver check are hand-rolled and **`.zip` URLs are not supported**
+(unpack by hand, install the directory). Example with a manifest:
+`examples/plugin-hello/` (real `hello.wasm` built from its cdylib
+source). Helpers + unit tests live in `src/plugins.rs`
+(`parse_manifest`, `install_plugin`, `list_installed`,
+`uninstall_plugin`); the CLI branch is in `src/main.rs`.
+
 ## Modern UI (v0.5.0, step 10)
 
 Strict design rules — no gradients, no heavy shadows, no emoji:

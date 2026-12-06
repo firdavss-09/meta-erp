@@ -89,11 +89,22 @@ async fn main() -> anyhow::Result<()> {
     //   meta-erp --seed [schema.yaml]       create demo data if the DB is empty (step 6.1)
     //   meta-erp --db <url> [schema.yaml]   use this database instead of DATABASE_URL (block 2)
     //   meta-erp --mcp-token <tok> --mcp-readonly   MCP auth + read-only mode (block 2)
+    //   meta-erp plugin install <source> [--name <n> --version <v>] [--force] [schema.yaml]
+    //   meta-erp plugin list [schema.yaml]           WASM plugin management (block 4)
+    //   meta-erp plugin uninstall <name> [schema.yaml]
     //   meta-erp --help
     // Env: DATABASE_URL (default: sqlite:data.db), PORT (default: 3000)
     // Step 7.3: when schema.yaml declares roles:, the web UI and the API
     // require a login (/login, or POST /api/login for a Bearer token);
     // without roles: the system runs open, like v0.1.0.
+    // Block 4 (v1.0): the `plugin` subcommand manages WASM plugins
+    // (install / list / uninstall) and needs no schema, database or
+    // server — it only needs the schema path to find `plugins/`.
+    // Dispatch it before the server argument parsing below.
+    if std::env::args().nth(1).as_deref() == Some("plugin") {
+        return plugins::run_plugin_cli(std::env::args().skip(2).collect()).await;
+    }
+
     let mut mcp_mode = false;
     let mut seed_flag = false;
     let mut db_url: Option<String> = None;
@@ -132,6 +143,10 @@ async fn main() -> anyhow::Result<()> {
                 println!("  meta-erp --db <url> [schema.yaml]  use this database (overrides DATABASE_URL)");
                 println!("  meta-erp --mcp-token <tok>         MCP: require params._token on every request");
                 println!("  meta-erp --mcp-readonly            MCP: reject mutating tools");
+                println!("  meta-erp plugin install <source> [--name <n> --version <v>] [--force] [schema.yaml]");
+                println!("  meta-erp plugin list [schema.yaml]");
+                println!("  meta-erp plugin uninstall <name> [schema.yaml]");
+                println!("  (plugin sources: a directory with plugin.toml, a .wasm file, or an http(s) URL to a .wasm)");
                 println!("  DATABASE_URL=sqlite:data.db   (default)");
                 println!("  PORT=3000                     (default)");
                 return Ok(());
@@ -189,10 +204,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Step 9.5: WASM plugins live in plugins/ next to schema.yaml.
     // A bad plugin fails startup loudly (see plugins::PluginSet::load).
-    let plugins_dir = std::path::Path::new(&schema_path)
-        .parent()
-        .map(|p| p.join("plugins"))
-        .unwrap_or_else(|| PathBuf::from("plugins"));
+    // The directory resolution lives in plugins::plugins_dir_for_schema
+    // (shared with the `plugin` install command — one definition).
+    let plugins_dir = crate::plugins::plugins_dir_for_schema(&schema_path);
     let plugins = crate::plugins::PluginSet::load(&plugins_dir)?;
     if !plugins.is_empty() {
         tracing::info!("WASM plugins: {} loaded", plugins.count());

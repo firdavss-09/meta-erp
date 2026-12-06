@@ -1,0 +1,10 @@
+# meta-erp plugin manifest (engine meta-erp-plugin-v1)
+# See docs/plugin-manifest.md for the format.
+name = "hello"
+version = "0.1.0"
+description = "Example plugin: approves every posting, with a note in the post summary"
+author = "meta-erp"
+entrypoint = "hello.wasm"
+engine = "meta-erp-plugin-v1"
+permissions = []
+hooks = ["post"]
