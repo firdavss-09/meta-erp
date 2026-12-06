@@ -5,6 +5,7 @@ mod configurator;
 mod db;
 mod error;
 mod fifo;
+mod import_1c;
 mod jobs;
 mod mcp;
 mod metadata;
@@ -189,6 +190,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/configurator/field", post(configurator::add_field))
         .route("/api/configurator/template", post(configurator::add_template))
         .route("/api/configurator/{kind}/{name}", delete(configurator::delete_item))
+        // v1.0, block 2: 1C exchange import (XML/CSV).
+        .route("/api/import/1c", post(import_1c::import_1c))
         // Step 3: posting + stock report. Step 4.1: unposting.
         .route("/api/reports/stock", get(api::stock_report))
         // Step 10.3: CSV exports.
