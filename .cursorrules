@@ -68,7 +68,14 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
   auto-posted); re-decide is 409. `GET /api/system/anomalies`
   flags unbalanced ledger / zero-total / duplicate / price-outlier
   (heuristics, not proof of fraud).
-- **After every change run `./smoke-test.sh`** — it must pass (304 checks).
+- **Block 4** — Flutter app in `mobile_flutter/` (no on-device run /
+  APK here: no Android SDK on the VM, do not install one). OpenAPI
+  (`GET /api/openapi.json` + offline `GET /api/docs`, any logged-in
+  user). SDKs in `sdk/` (python/typescript/dart, none published).
+  Plugin install: `./meta-erp plugin install <dir|.wasm|URL>`
+  (manifest validated, wasmi compile checked; `.zip` URLs NOT
+  supported — no `zip` crate in the lockfile).
+- **After every change run `./smoke-test.sh`** — it must pass (312 checks).
 - **Writes are audited** — every create/update/delete (API, UI, MCP) writes
   `_audit_log` in the same transaction. PUT needs the `_version` just read
   (stale = 409); posted documents cannot be edited or deleted.

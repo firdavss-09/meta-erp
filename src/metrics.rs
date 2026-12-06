@@ -39,7 +39,7 @@ pub fn db_backend() -> &'static str {
 
 /// GET /health (public, no auth) — liveness for load balancers and
 /// for the smoke test: {"status":"ok","db":"sqlite|postgres",
-/// "version":"0.5.0"}.
+/// "version":"1.0.0"}.
 pub async fn health_handler() -> Json<JsonValue> {
     Json(json!({
         "status": "ok",

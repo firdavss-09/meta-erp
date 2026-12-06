@@ -12,8 +12,8 @@ first try and one that compiles but corrupts stock.
 cargo run                          # web UI on http://localhost:3000 (schema.yaml + sqlite:data.db)
 cargo run examples/retail-shop/schema.yaml   # run a different config (scripts live next to the schema)
 ./meta-erp --mcp                   # MCP server over stdio (JSON-RPC 2.0) for AI clients
-./smoke-test.sh                    # full end-to-end suite (304 checks) — MUST pass after every change
-cargo build --release              # release binary (~10.1 MB)
+./smoke-test.sh                    # full end-to-end suite (312 checks) — MUST pass after every change
+cargo build --release              # release binary (~10.3 MB)
 ```
 
 `DATABASE_URL=sqlite:other.db` overrides the database file.
@@ -38,6 +38,12 @@ cargo build --release              # release binary (~10.1 MB)
 | `examples/uz-enterprise/` | Uzbekistan example config (v1.0, block 3): BHMS chart, QQS 12%, MXIK/IKPU |
 | `configs/` | Six ready config packs (v1.0, block 3): trade-warehouse, accounting, payroll, crm, production, pos-offline |
 | `docs/approval-anomalies.md` | Approval queue + anomaly detector design (v1.0, block 3) |
+| `src/openapi.rs` | OpenAPI 3.0.3 from the live schema (v1.0, block 4): `GET /api/openapi.json` + offline interactive `GET /api/docs` |
+| `sdk/` | SDK clients (v1.0, block 4): `python/` (urllib, zero-dep), `typescript/` (fetch, typed), `dart/` (`dart:io`, zero-dep) — see `docs/sdk.md` |
+| `docs/sdk.md` | SDK overview (v1.0, block 4) |
+| `docs/plugin-manifest.md` | Plugin manifest standard (v1.0, block 4) |
+| `examples/plugin-hello/` | Example plugin with manifest + real `hello.wasm` (v1.0, block 4) |
+| `mobile_flutter/` | Flutter mobile app (v1.0, block 4): `com.metaerp.app` — Director / Warehouse / Sales Agent / Settings |
 | `src/security.rs` | Enterprise security helpers (v1.0, block 2): RLS `apply_row_filter`, FLS `strip_hidden_fields` / `hidden_fields_for`, TOTP primitives |
 | `src/metrics.rs` | Observability (v1.0, block 2): `GET /health` + Prometheus `GET /metrics` |
 | `tests/property_tests.rs` | proptest property tests (v1.0, block 2): FIFO exactness + Decimal invariants |
@@ -1032,3 +1038,43 @@ full-table read by design, not a missing index.
 - **Auth:** propose → (doc, "create"); queue GET → ("approval",
   "read"); approve/reject → ("approval", "decide"); anomalies GET
   → any logged-in user; `/ui/approval` → ("approval", "read").
+
+## Flutter mobile app (v1.0, block 4)
+
+`mobile_flutter/` (Flutter 3.50.2, Dart 3.14.2, package
+`com.metaerp.app`): Director (dashboard: stock, trial balance,
+integrity badge, revenue/COGS/profit), Warehouse (searchable stock
++ scan-by-input barcode lookup + stock-adjust via goods receipt),
+Sales Agent (invoice form from a local cache, offline queue with
+per-item synced/failed state + Sync now), Settings (server URL,
+login, theme). `lib/api_client.dart` is typed on `package:http`;
+`lib/offline_cache.dart` (SharedPreferences JSON cache + queue),
+`lib/barcode.dart` (exact match, trims whitespace; falls back to
+the `code` field — the main schema has no barcode field).
+`flutter analyze` reports no issues; `flutter test` passes 25/25.
+**No on-device run and no APK build on this VM** — no Java/Android
+SDK here (do not install one; APK builds via GitHub Actions) and no
+camera barcode scanning (scan-by-input only). Verify on a machine
+with the Android SDK: `cd mobile_flutter && flutter run` (or
+`flutter build apk --release`); point Settings at the server
+(`http://10.0.2.2:3000` on an emulator, LAN IP on a device).
+
+## OpenAPI + SDKs + plugin install (v1.0, block 4)
+
+- **OpenAPI (`src/openapi.rs`):** `build_openapi(&Schema)` generates
+  OpenAPI 3.0.3 from the live schema snapshot (catalogs, documents +
+  lines, registers, enums, declarative + designer reports) plus the
+  fixed system endpoints. `GET /api/openapi.json` + `GET /api/docs`
+  (hand-rolled HTML + vanilla JS, offline, no CDN, try-it per
+  endpoint with a Bearer token field persisted in localStorage).
+  Auth: both routes map to `None` in `required_permission` (any
+  logged-in user) — without those arms the generic `["api", entity]`
+  arm would treat them as synthetic entities readable only by admin.
+- **SDKs (`sdk/`):** Python (urllib, zero-dep, 9 unit tests),
+  TypeScript (fetch, typed, 7 tests via `tsc && node --test`),
+  Dart (`dart:io` HttpClient, zero-dep, 7 tests). All three were
+  verified live against a dev server. None is published to a
+  registry (PyPI/npm/pub.dev) — copy/path install. See
+  `docs/sdk.md`.
+- **Plugin install:** see "Plugin manifests + install" above
+  (`docs/plugin-manifest.md`, `examples/plugin-hello/`).

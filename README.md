@@ -2,11 +2,11 @@
 
 # meta-erp
 
-### A ~10.1 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
+### A ~10.3 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
-[![Binary](https://img.shields.io/badge/binary-10.1%20MB-blue.svg)](#quickstart)
+[![Binary](https://img.shields.io/badge/binary-10.3%20MB-blue.svg)](#quickstart)
 [![CI](https://github.com/firdavss-09/meta-erp/actions/workflows/ci.yml/badge.svg)](https://github.com/firdavss-09/meta-erp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/firdavss-09/meta-erp)](https://github.com/firdavss-09/meta-erp/releases)
 
@@ -55,7 +55,7 @@ cargo run -- --seed
 |  | 1C:Enterprise | Odoo | Heavy ERPs | **meta-erp** |
 |---|---|---|---|---|
 | Setup | Server + DB + licenses | Server + PostgreSQL + Docker | Weeks of consultants | **One binary, `./meta-erp --seed`** |
-| Size | Hundreds of MB | Hundreds of MB | GBs | **~10.1 MB** |
+| Size | Hundreds of MB | Hundreds of MB | GBs | **~10.3 MB** |
 | License | Proprietary, expensive | Open Core (paid modules) | Proprietary | **MIT** |
 | Business logic | Built-in language | Python modules | Custom code | **YAML metadata + Rhai scripts** |
 | Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file** |
@@ -402,6 +402,51 @@ for accounting errors: unbalanced trial balance, posted zero-total
 documents, duplicate documents, and line prices far from the price
 history. See [`docs/approval-anomalies.md`](docs/approval-anomalies.md).
 
+## Enterprise platform (v1.0.0 — Block 4)
+
+The fourth and final block of the v1.0.0 Enterprise build.
+**312 end-to-end checks** in `smoke-test.sh`, all passing (13 of
+them are live-PostgreSQL checks that run only when `PG_URL` is set
+in the environment; without a Postgres server the suite is 299).
+`Cargo.toml` is now **1.0.0**.
+
+**Flutter mobile app** — `mobile_flutter/` (package
+`com.metaerp.app`, Flutter 3.50.2): Director (stock, trial balance,
+SHA-256 integrity badge, revenue/COGS/profit), Warehouse (searchable
+stock list + scan-by-input barcode lookup with stock-adjust via
+goods receipt), Sales Agent (invoice form from a local cache,
+offline queue with per-item synced/failed state + Sync now), and
+Settings (server URL, login, theme). Same strict design tokens as
+the web UI, zero emoji. `flutter analyze` reports no issues and
+`flutter test` passes 25/25 (verified on this VM); no on-device run
+and no APK build here — no Android SDK on the VM, APK builds via
+GitHub Actions. Barcode scanning is scan-by-input (no camera).
+See [`mobile_flutter/README.md`](mobile_flutter/README.md).
+
+**Developer ecosystem** — `GET /api/openapi.json` serves an OpenAPI
+3.0.3 document generated from the live schema (every catalog,
+document, register, enum and report, plus the fixed system
+endpoints); `GET /api/docs` is an interactive, fully offline
+try-it page (hand-rolled HTML + vanilla JS, no CDN). Both are
+readable by any logged-in user. SDK clients in `sdk/`: Python
+(zero-dependency, urllib), TypeScript (fetch-based, typed) and Dart
+(zero-dependency, `dart:io` — works in Dart CLI and Flutter), each
+with a README and tests; see [`docs/sdk.md`](docs/sdk.md). No SDK
+is published to any registry — copy/path install for now.
+
+**Plugin install** — `./meta-erp plugin install <dir|.wasm|URL>`
+validates a `plugin.toml` manifest, verifies the `.wasm` compiles
+under wasmi, then installs into `plugins/<name>/` next to the
+schema file; `plugin list` / `plugin uninstall` manage them. The
+standard is [`docs/plugin-manifest.md`](docs/plugin-manifest.md)
+(name `[a-z0-9-]`, semver version, `entrypoint` = `<name>.wasm`,
+`engine = "meta-erp-plugin-v1"`, empty `permissions`, only the
+`"post"` hook). `.zip` URLs are not supported (no `zip` crate in
+the lockfile — unpack by hand). Example:
+`examples/plugin-hello/` (real `hello.wasm` built from its cdylib
+source). Install also writes a `plugins/<name>.wasm` copy because
+the startup loader only scans top-level `*.wasm`.
+
 ## Production hardening (v0.3.0)
 
 **SQLite tuning & auto-migration** — on connect the engine sets
@@ -551,7 +596,7 @@ increments `attempts`, records `last_error` and retries with backoff
   cashier/cashier) and `examples/webhook-shop` (sales and receipts
   posted to two webhook URLs).
 - **Demo data** — `--seed` fills an empty database with a small shop.
-- **Tiny** — ~10.1 MB single release binary, no system dependencies.
+- **Tiny** — ~10.3 MB single release binary, no system dependencies.
 
 ## AI & MCP Integration
 
@@ -653,6 +698,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 | `POST /api/payments/payme` | Payme Merchant API webhook (JSON-RPC 2.0, Basic auth) |
 | `POST /api/payments/uzum` | Uzum webhook (HMAC-SHA256 over the raw body) |
 | `GET /api/payments/bank-client` | Bank-Client 1C-format export of the `_payments` ledger (`?from=&to=`) |
+| `GET /api/openapi.json` | OpenAPI 3.0.3 document generated from the live schema |
+| `GET /api/docs` | Interactive API docs page (offline, try-it per endpoint) |
 | `POST /api/system/repost-from?date=<ISO8601>` | Recompute every posted document from that date on (unpost → post, chronological) |
 | `GET /api/system/verify-integrity` | Recompute the hash chains: `{ok, checked, legacy, broken}` |
 | `GET /api/outbox` | The outbox rows, newest first |
@@ -678,8 +725,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (304 checks) — must pass
-cargo build --release        # ~10.1 MB binary
+./smoke-test.sh              # full end-to-end suite (312 checks) — must pass
+cargo build --release        # ~10.3 MB binary
 ```
 
 The rules for adding a new business module (Cash, Payroll, CRM) live in
