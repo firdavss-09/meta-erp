@@ -252,11 +252,24 @@ impl Schema {
 /// One role: a name plus the (entity, action) pairs it may do.
 /// `entity: "*"` means every entity; an action `"*"` means every action.
 /// Actions: read, create, update, delete, post, unpost, run (scheduled jobs).
+///
+/// v1.0, block 2 (security):
+/// - `row_filters`: per entity, `{field: "$user.<attr>"}` — a list
+///   query for this role only returns rows whose field equals the
+///   user's attribute. The only supported attribute is
+///   `$user.organization` (see `security::apply_row_filter`).
+/// - `hidden_fields`: per entity, field names stripped from every row
+///   this role reads (field-level security, see
+///   `security::strip_hidden_fields`).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RoleDef {
     pub name: String,
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub row_filters: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub hidden_fields: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl RoleDef {
@@ -487,6 +500,57 @@ fn validate_schema(schema: &Schema) -> anyhow::Result<()> {
     for role in &schema.roles {
         if !seen_roles.insert(role.name.to_lowercase()) {
             anyhow::bail!("duplicate role '{}'", role.name);
+        }
+        // v1.0, block 2 (security): row_filters / hidden_fields must
+        // name real entities and real header fields, and a row filter
+        // value must be a supported "$user.<attr>" reference (only
+        // "$user.organization" exists today).
+        for (entity_name, filters) in &role.row_filters {
+            let Some(entity) = resolve_entity(schema, entity_name) else {
+                anyhow::bail!(
+                    "role '{}' has a row filter for unknown entity '{}'",
+                    role.name,
+                    entity_name
+                );
+            };
+            for (field, value) in filters {
+                if !entity.fields.iter().any(|f| f.name == *field) {
+                    anyhow::bail!(
+                        "role '{}' row filter for '{}' names unknown field '{}'",
+                        role.name,
+                        entity_name,
+                        field
+                    );
+                }
+                if value != "$user.organization" {
+                    anyhow::bail!(
+                        "role '{}' row filter for '{}.{}' has unsupported value '{}' (only '$user.organization' is supported)",
+                        role.name,
+                        entity_name,
+                        field,
+                        value
+                    );
+                }
+            }
+        }
+        for (entity_name, fields) in &role.hidden_fields {
+            let Some(entity) = resolve_entity(schema, entity_name) else {
+                anyhow::bail!(
+                    "role '{}' hides fields on unknown entity '{}'",
+                    role.name,
+                    entity_name
+                );
+            };
+            for field in fields {
+                if !entity.fields.iter().any(|f| f.name == *field) {
+                    anyhow::bail!(
+                        "role '{}' hides unknown field '{}.{}'",
+                        role.name,
+                        entity_name,
+                        field
+                    );
+                }
+            }
         }
     }
     // Jobs: unique names; a script job must name its script.

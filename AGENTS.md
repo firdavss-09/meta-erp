@@ -12,8 +12,8 @@ first try and one that compiles but corrupts stock.
 cargo run                          # web UI on http://localhost:3000 (schema.yaml + sqlite:data.db)
 cargo run examples/retail-shop/schema.yaml   # run a different config (scripts live next to the schema)
 ./meta-erp --mcp                   # MCP server over stdio (JSON-RPC 2.0) for AI clients
-./smoke-test.sh                    # full end-to-end suite (223 checks) — MUST pass after every change
-cargo build --release              # release binary (~8.4 MB)
+./smoke-test.sh                    # full end-to-end suite (275 checks) — MUST pass after every change
+cargo build --release              # release binary (~9.9 MB)
 ```
 
 `DATABASE_URL=sqlite:other.db` overrides the database file.
@@ -24,7 +24,14 @@ cargo build --release              # release binary (~8.4 MB)
 |---|---|
 | `schema.yaml` | The whole business model: catalogs, documents, registers. Tables are created from it. |
 | `src/metadata.rs` | Schema structs, `resolve_entity` (case-insensitive), `stock_register`, costing + reports |
-| `src/db.rs` | Pool (+ PRAGMAs, step 8.1), `init_from_schema` (+ migrations), generic CRUD, `row_to_json`, `stock_report`, `trial_balance`, `audit_log`, `decimal_json`, `chain_hash`, `custom_report` |
+| `src/db.rs` | Pool (+ PRAGMAs, step 8.1), `init_from_schema` (+ migrations), generic CRUD, `row_to_json`, `stock_report`, `trial_balance`, `audit_log`, `decimal_json`, `chain_hash`, `custom_report` — dual DB since v1.0 block 2 (`sqlx::Any`, `DbKind`, `rowid_expr`, `bind_decimal`, `placeholder`) |
+| `src/import_1c.rs` | 1C exchange import (v1.0, block 2): `POST /api/import/1c`, XML/CSV |
+| `src/security.rs` | Enterprise security helpers (v1.0, block 2): RLS `apply_row_filter`, FLS `strip_hidden_fields` / `hidden_fields_for`, TOTP primitives |
+| `src/metrics.rs` | Observability (v1.0, block 2): `GET /health` + Prometheus `GET /metrics` |
+| `tests/property_tests.rs` | proptest property tests (v1.0, block 2): FIFO exactness + Decimal invariants |
+| `benches/bench-1m.sh` + `benches/bench-1m.py` | The 1M-row benchmark runner (v1.0, block 2); results in `BENCHMARKS.md` |
+| `docs/POSTGRES.md` | How to run against PostgreSQL (v1.0, block 2) |
+| `CONTRIBUTING.md` | Contributor guide (v1.0, block 2) |
 | `src/api.rs` | REST handlers (`ApiState` carries schema + pool + scripts dir + plugins) |
 | `src/ui.rs` | HTMX fragments (menu, tables, forms, dashboard) |
 | `src/posting.rs` | Post/unpost: Rhai script + movements + transaction + safety nets + FIFO + plugins |
@@ -34,8 +41,8 @@ cargo build --release              # release binary (~8.4 MB)
 | `src/configurator.rs` | Visual Configurator (v1.0, block 1): schema mutations + hot-reload, YAML editor |
 | `src/based_on.rs` | Create Based On (v1.0, block 1) + the WMS batches report |
 | `src/report_designer.rs` | Report Designer (v1.0, block 1): filters, pivot, chart, drill-down, saved variants |
-| `src/mcp.rs` | MCP server over stdio (5 tools) |
-| `src/auth.rs` | RBAC (7.3): roles, users, Argon2, `/login`, Bearer tokens, middleware |
+| `src/mcp.rs` | MCP server over stdio (5 tools) — `--mcp-token` / `--mcp-readonly` since v1.0 block 2 |
+| `src/auth.rs` | RBAC (7.3): roles, users, Argon2, `/login`, Bearer tokens, middleware — forced password change + TOTP 2FA + RLS/FLS since v1.0 block 2 |
 | `src/jobs.rs` | Scheduled jobs (7.4): backup + Rhai script jobs, `_job_runs` |
 | `src/outbox.rs` | Webhook outbox (8.4): `emit_event` queue, delivery worker, retries |
 | `src/values.rs` | `DynValue` (`Dec` since 9.1), `coerce_json`/`coerce_str`/`coerce_fields`, `validate_enum_fields`, `dec_from_f64` |
@@ -124,6 +131,18 @@ fields. Never name the parent link `document_id` again (renamed in step
   enabled) — salts are 16 random bytes from a v4 UUID.
 - **`pkill -f` can match your own shell** — kill test servers by port
   (`fuser -k <port>/tcp`).
+- **Never `SELECT *` a user table** — sqlx caches prepared statements
+  per connection, keyed by the SQL text; after a configurator
+  `ALTER TABLE ... ADD COLUMN` a cached `SELECT *` reuses the stale
+  column metadata while the live statement returns one more column,
+  and the SQLite driver panics (`SqliteRow::current`: index out of
+  bounds) in a worker thread. `db::entity_columns` /
+  `db::line_columns` build explicit column lists, so the SQL text
+  changes when the schema does and the statement is freshly prepared.
+  (Paid for on v1.0 block 2: the configurator enum smoke check
+  failed with exactly this panic.) System tables (`_audit_log`,
+  `_batches`, `_job_runs`, `_outbox`, `_cogs`) never change at
+  runtime, so `SELECT *` there is safe.
 - **`PPID` is a readonly bash variable** (the parent process ID) — never
   use it as a PID variable in a script; `PPID=$!` fails silently and a
   later `kill $PPID` SIGTERMs the script's parent (on CI: the runner
@@ -685,3 +704,136 @@ ever reaches SQL):
 - **Auth:** the new routes fall through to "any logged-in user"
   in `auth_middleware` (like the custom reports), so `auth.rs`
   needed no change.
+
+## Dual database — SQLite + PostgreSQL (v1.0, block 2)
+
+The engine runs on either backend through `sqlx::Any` (`db::AnyPool =
+sqlx::Pool<sqlx::any::Any>`, `db::AnyRow`, `db::Tx = Transaction<'_, Any>`).
+Select with `--db <url>` (wins over `DATABASE_URL`; default `sqlite:data.db`).
+
+- **All SQL uses numbered `$1, $2, ...` placeholders.** `sqlx::Any` does
+  NOT translate `?` → `$N` for Postgres — it forwards SQL as-is. SQLite
+  accepts `$N` natively, so one spelling serves both backends. Dynamic
+  SQL (CRUD builders, row filters) must number its placeholders too —
+  `db::placeholder(i)` returns `$i` and is used where a value's type
+  must be pinned (`$N::double precision`, `$N::bigint`).
+- **`rowid` does not exist in Postgres.** Every table created for
+  Postgres carries a `seq BIGSERIAL` column instead; ORDER BY sites use
+  `db::rowid_expr(direction)` (`rowid ASC` / `seq ASC`), never a literal.
+  `_report_variants` has no `seq` (nothing orders it by insertion order).
+  `SELECT *` rows on Postgres also carry the `seq` column — harmless,
+  it rides along in JSON responses.
+- **`sqlx::any::install_default_drivers()` must run before connecting**
+  (in `db::create_pool`; tests that open an Any pool directly must call
+  it too) or the connect panics with "No drivers installed". `AnyPool`
+  is `sqlx::Pool<sqlx::any::Any>` — there is no `sqlx::any::AnyPool`
+  type in sqlx 0.8. `AnyPoolOptions::connect` opens no connection
+  (min_connections=0), so startup probes with `SELECT 1`; the acquire
+  timeout is 10 s, so an unreachable server fails startup in ~10 s
+  with a clear "database … is unreachable" error.
+- **Decimals and NULLs need typed binds on Postgres.** A Decimal bound
+  as text is rejected for float8 columns — `db::bind_decimal` binds
+  f64 on Postgres (identical stored value, reads back via
+  `dec_from_f64`) and exact text on SQLite. NULLs bound as text are
+  rejected for float8/bigint columns — the dynamic CRUD builder uses
+  typed placeholders for those.
+- **Migrations are backend-aware.** `ensure_columns` reads
+  `PRAGMA table_info` on SQLite and `information_schema.columns` on
+  Postgres (with `column_name::text` — the `name` type cannot be
+  decoded by sqlx::Any). `VACUUM INTO` (backup job) is SQLite-only:
+  on Postgres the job records an error ("VACUUM INTO is SQLite-only;
+  use pg_dump") instead of crashing.
+- **Indexes:** `init_from_schema` creates an index per register
+  `(document_type, document_id)` and per `_audit_log`
+  `(entity, entity_id)` — auto, on both backends.
+- **Static assets** are served with `Cache-Control: public, max-age=31536000, immutable`.
+- **How to run against Postgres:** see `docs/POSTGRES.md` (install,
+  user/db, `--db postgres://user:pass@localhost:5432/db`). The smoke
+  test's Postgres section runs only when `PG_URL` is set in the
+  environment (CI has no Postgres server) — `PG_URL=postgres://.../meta_erp ./smoke-test.sh`.
+  The same `PG_URL` is used by the section to create/drop a throwaway
+  `meta_erp_smoke` database; it never touches the named database's data.
+
+## 1C import (v1.0, block 2)
+
+`POST /api/import/1c` — documented in `src/import_1c.rs`. XML or CSV
+(formats: `?format=xml|csv`, Content-Type, or body sniffing — leading
+`<` is XML; anything else is a 400). Three sections in one file
+(`products`, `clients`, `balances`) or `?section=` for one. Products
+dedupe by `code`, clients by `name` (in-payload repeats too); balances
+resolve product by code / warehouse by name (unknown → `errors` entry,
+row skipped, import continues) and become one posted `goods_receipt`
+per (warehouse, supplier) — supplier is `?supplier=`, else the XML
+`<supplier>`, else the first client. The import's own writes run in
+one transaction; each receipt is then posted through the normal posting
+path (its own transaction per receipt — a posting failure deletes that
+draft and fails the request with 400, earlier receipts stay posted).
+Bulk inserts use 500-row multi-row `VALUES` batches. **Axum's `Bytes`
+extractor enforces a 2 MB default body limit** — the handler reads the
+raw `Request` via `axum::body::to_bytes` with an explicit 512 MB cap.
+No audit rows are written for bulk-imported rows (per-row audit would
+defeat the batching). Auth: any logged-in user (RBAC mapping for the
+import route is still open — it falls through like the custom reports).
+
+**Benchmark (measured 2026-12-06, release build, this VM — 4 CPUs,
+7.9 GB RAM): 1,000,000 products imported in 66.73 s (14,986 rows/s);
+100 parallel `GET /api/reports/stock` p50 1.28 s, p95 2.37 s, max 2.40 s.**
+Full numbers in `BENCHMARKS.md`; the runner is `benches/bench-1m.sh`
+(temp server on port 3022, deterministic 1M-row CSV). The ~1.3 s p50
+is the stock report joining the 1M-row products table for names — a
+full-table read by design, not a missing index.
+
+## Enterprise security & observability (v1.0, block 2)
+
+`src/security.rs` + `src/metrics.rs` + `src/auth.rs` (+ `tests/property_tests.rs`).
+
+- **Forced password change:** a freshly created admin gets
+  `must_change_password = 1` (only on creation — an upgrade never
+  resets it). The first login returns `{"must_change_password": true,
+  "token": <limited>}`; the limited token can only call
+  `POST /api/change-password` (anything else is 401) and dies when
+  the password changes. New passwords need ≥ 8 characters.
+  `POST /api/users/{username}/reset-password` (admin only) resets a
+  user's password and re-arms the flag. `GET /ui/change-password`
+  renders the form (a form login with a limited session 303s there).
+- **2FA TOTP (RFC 6238, 6 digits, 30 s steps, ±1 window):**
+  `POST /api/2fa/setup` → `{secret, otpauth_url}` (secret = 20 bytes
+  from /dev/urandom, base32 no padding; fallback two v4 UUIDs —
+  Argon2's OsRng is unavailable, see §5); `POST /api/2fa/verify
+  {code}` enables it (wrong code is 401); login with TOTP enabled
+  and no/wrong `totp_code` is 401 `{"totp_required": true}`;
+  `POST /api/2fa/disable {password}` clears it.
+- **Row-level security:** a role's `row_filters: {<entity>:
+  {<field>: "$user.organization"}}` filters that entity's list AND
+  get-by-id (a filtered-out id is the same 404 as a missing row —
+  no existence leak) AND the entity CSV export. `admin` is never
+  filtered. A user with NULL organization matches nothing (fail
+  closed). Only `$user.organization` is a supported filter value
+  (validated at startup). `organization` is a plain `string` field,
+  not a reference; seeded demo invoices have NULL organization.
+- **Field-level security:** `hidden_fields: {<entity>: [<field>]}` —
+  stripped from list/get rows (`security::strip_hidden_fields`), from
+  UI table headers + detail views, and from CSV exports (the column
+  is dropped from the header entirely — `security::hidden_fields_for`).
+  The UI "Add new" form still renders a hidden field's *name* (no
+  value); a role without `create` cannot submit it anyway.
+- **MCP flags:** `--mcp-token <tok>` (else `MCP_TOKEN`) requires
+  `params._token` on every JSON-RPC request, else error -32001
+  "unauthorized"; `--mcp-readonly` (else `MCP_READONLY=1`) rejects
+  the only mutating tool (`create_and_post_document`) with -32002
+  "read-only mode". MCP mode still has no web auth — it is a trusted
+  local stdio channel.
+- **Observability:** `GET /health` → `{status, db, version}`;
+  `GET /metrics` (public, Prometheus text) →
+  `meta_erp_uptime_seconds`, `meta_erp_info{version}`, 
+  `meta_erp_db_backend{backend}`. There is NO per-request counter
+  (that needs a middleware in main.rs). Uptime reads
+  `/proc/self/stat` on Linux, else seconds since the first scrape.
+- **Property tests:** `tests/property_tests.rs` (proptest, dev-dep) —
+  FIFO consumption is exact / never negative / oldest-first, Decimal
+  round-trip + addition commutes, 0.1 × 3 == 0.3. The test re-declares
+  the engine modules via `#[path]` (binary crate, no lib target) and
+  opens its own `sqlx::Any` pool on `sqlite::memory:` with
+  `max_connections(1)` (every `:memory:` connection is a different
+  empty database) + `install_default_drivers()`. Run with `cargo test`.
+- **CONTRIBUTING.md** is the contributor guide.

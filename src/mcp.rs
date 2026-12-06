@@ -15,6 +15,18 @@
 //!
 //! IMPORTANT: nothing is ever written to stdout except JSON-RPC replies —
 //! logs go to stderr (see main.rs), or the client's parser breaks.
+//!
+//! v1.0, block 2 (security) — token auth + read-only mode:
+//!   - When a token is set, EVERY JSON-RPC request must carry
+//!     `params._token` equal to it, else JSON-RPC error -32001
+//!     "unauthorized" (notifications have no id, so they get no
+//!     reply and are simply ignored when the token is wrong).
+//!   - When read-only mode is on, the mutating tool
+//!     (`create_and_post_document` — the only tool that writes) is
+//!     rejected with JSON-RPC error -32002 "read-only mode".
+//!   - The flags come from the CLI (`--mcp-token <tok>`,
+//!     `--mcp-readonly`, wired in main.rs; env vars MCP_TOKEN /
+//!     MCP_READONLY=1 are the fallback) via `run_mcp_with_flags`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,13 +42,27 @@ use crate::values::{coerce_fields, DynValue};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Run the MCP server until stdin closes.
-pub async fn run_mcp(
+/// Run the MCP server until stdin closes, with explicit security
+/// flags (wired from the CLI in main.rs):
+///   mcp::run_mcp_with_flags(schema, pool, scripts_dir, plugins,
+///                             mcp_token, mcp_readonly).await?;
+/// where `mcp_token: Option<String>` comes from `--mcp-token <tok>`
+/// (else the MCP_TOKEN env var) and `mcp_readonly: bool` from
+/// `--mcp-readonly` (else MCP_READONLY=1).
+pub async fn run_mcp_with_flags(
     schema: Arc<Schema>,
     pool: AnyPool,
     scripts_dir: PathBuf,
     plugins: Arc<crate::plugins::PluginSet>,
+    token: Option<String>,
+    readonly: bool,
 ) -> anyhow::Result<()> {
+    if token.is_some() {
+        eprintln!("MCP: token auth on (params._token required)");
+    }
+    if readonly {
+        eprintln!("MCP: read-only mode on (mutating tools rejected)");
+    }
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
@@ -44,7 +70,9 @@ pub async fn run_mcp(
         if line.is_empty() {
             continue;
         }
-        if let Some(response) = handle_message(&schema, &pool, &scripts_dir, &plugins, line).await {
+        if let Some(response) =
+            handle_message(&schema, &pool, &scripts_dir, &plugins, token.as_deref(), readonly, line).await
+        {
             out.write_all(response.as_bytes()).await?;
             out.write_all(b"\n").await?;
             out.flush().await?;
@@ -59,6 +87,8 @@ async fn handle_message(
     pool: &AnyPool,
     scripts_dir: &PathBuf,
     plugins: &Arc<crate::plugins::PluginSet>,
+    token: Option<&str>,
+    readonly: bool,
     line: &str,
 ) -> Option<String> {
     let msg: JsonValue = match serde_json::from_str(line) {
@@ -72,6 +102,31 @@ async fn handle_message(
     };
     if method.is_empty() {
         return Some(error_response(id, -32600, "Invalid Request: no method"));
+    }
+    // v1.0, block 2: when a token is set, every request must carry
+    // params._token equal to it — otherwise -32001 "unauthorized".
+    if let Some(expected) = token {
+        let supplied = msg
+            .get("params")
+            .and_then(|p| p.get("_token"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        if supplied != expected {
+            return Some(error_response(id, -32001, "unauthorized"));
+        }
+    }
+    // v1.0, block 2: read-only mode rejects the mutating tool with
+    // -32002 "read-only mode". (create_and_post_document is the only
+    // tool that writes; the rest are reads.)
+    if readonly
+        && method == "tools/call"
+        && msg
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            == Some("create_and_post_document")
+    {
+        return Some(error_response(id, -32002, "read-only mode"));
     }
     match method {
         "initialize" => {

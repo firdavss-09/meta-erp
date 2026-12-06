@@ -9,11 +9,13 @@ mod import_1c;
 mod jobs;
 mod mcp;
 mod metadata;
+mod metrics;
 mod outbox;
 mod plugins;
 mod posting;
 mod report_designer;
 mod seed;
+mod security;
 mod system;
 mod ui;
 mod values;
@@ -77,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
     //   meta-erp --mcp [schema.yaml]        MCP server over stdio (step 5.1)
     //   meta-erp --seed [schema.yaml]       create demo data if the DB is empty (step 6.1)
     //   meta-erp --db <url> [schema.yaml]   use this database instead of DATABASE_URL (block 2)
+    //   meta-erp --mcp-token <tok> --mcp-readonly   MCP auth + read-only mode (block 2)
     //   meta-erp --help
     // Env: DATABASE_URL (default: sqlite:data.db), PORT (default: 3000)
     // Step 7.3: when schema.yaml declares roles:, the web UI and the API
@@ -85,6 +88,8 @@ async fn main() -> anyhow::Result<()> {
     let mut mcp_mode = false;
     let mut seed_flag = false;
     let mut db_url: Option<String> = None;
+    let mut mcp_token: Option<String> = None;
+    let mut mcp_readonly = false;
     let mut schema_path = "schema.yaml".to_string();
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -101,12 +106,23 @@ async fn main() -> anyhow::Result<()> {
                     )
                 })?);
             }
+            // Block 2: MCP token auth + read-only mode. Both also
+            // readable from env (MCP_TOKEN, MCP_READONLY=1); the CLI
+            // flag wins when both are given.
+            "--mcp-token" => {
+                mcp_token = Some(args.next().ok_or_else(|| {
+                    anyhow::anyhow!("--mcp-token needs a token value")
+                })?);
+            }
+            "--mcp-readonly" => mcp_readonly = true,
             "--help" | "-h" => {
                 println!("meta-erp — metadata-driven ERP, single binary");
                 println!("  meta-erp [schema.yaml]        web server on http://0.0.0.0:3000");
                 println!("  meta-erp --mcp [schema.yaml]  MCP server over stdio (JSON-RPC 2.0)");
                 println!("  meta-erp --seed [schema.yaml] create demo data if the database is empty");
                 println!("  meta-erp --db <url> [schema.yaml]  use this database (overrides DATABASE_URL)");
+                println!("  meta-erp --mcp-token <tok>         MCP: require params._token on every request");
+                println!("  meta-erp --mcp-readonly            MCP: reject mutating tools");
                 println!("  DATABASE_URL=sqlite:data.db   (default)");
                 println!("  PORT=3000                     (default)");
                 return Ok(());
@@ -181,9 +197,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Step 5.1: MCP mode — stdio JSON-RPC, no web server.
+    // Block 2: --mcp-token / --mcp-readonly (CLI wins over env).
     if mcp_mode {
         tracing::info!("Meta-ERP MCP server on stdio");
-        mcp::run_mcp(schema, pool, scripts_dir, plugins).await?;
+        let token = mcp_token.or_else(|| {
+            std::env::var("MCP_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+        });
+        let readonly = mcp_readonly
+            || std::env::var("MCP_READONLY").map(|v| v == "1").unwrap_or(false);
+        mcp::run_mcp_with_flags(schema, pool, scripts_dir, plugins, token, readonly).await?;
         return Ok(());
     }
 
@@ -213,13 +237,22 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        // Block 2: observability — /health + Prometheus /metrics.
+        .route("/health", get(metrics::health_handler))
+        .route("/metrics", get(metrics::metrics_handler))
         // Step 10.0: static UI assets embedded in the binary (offline).
         .route("/static/{*path}", get(static_handler))
         // Step 7.3: login / logout.
         .route("/login", get(auth::login_page).post(auth::login_form))
         .route("/api/login", post(auth::login_api))
         .route("/logout", post(auth::logout))
+        // Block 2: forced password change + 2FA TOTP.
+        .route("/ui/change-password", get(auth::change_password_page))
+        .route("/api/change-password", post(auth::change_password_api))
+        .route("/api/users/{username}/reset-password", post(auth::reset_password_api))
+        .route("/api/2fa/setup", post(auth::twofa_setup))
+        .route("/api/2fa/verify", post(auth::twofa_verify))
+        .route("/api/2fa/disable", post(auth::twofa_disable))
         // Step 1: schema as JSON.
         .route("/api/schema", get(schema_handler))
         // Visual Configurator (v1.0, block 1): schema editing API.

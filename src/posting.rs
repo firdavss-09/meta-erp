@@ -951,7 +951,11 @@ async fn load_header(
     entity: &EntityDef,
     id: &str,
 ) -> Result<JsonValue, ApiError> {
-    let sql = format!("SELECT * FROM {} WHERE id = $1", entity.table());
+    let sql = format!(
+        "SELECT {} FROM {} WHERE id = $1",
+        db::select_list(&db::entity_columns(entity)),
+        entity.table()
+    );
     let row = sqlx::query(&sql)
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -966,7 +970,8 @@ async fn load_lines(
     id: &str,
 ) -> Result<Vec<JsonValue>, ApiError> {
     let sql = format!(
-        "SELECT * FROM {} WHERE parent_id = $1 ORDER BY line_no",
+        "SELECT {} FROM {} WHERE parent_id = $1 ORDER BY line_no",
+        db::select_list(&db::line_columns(entity)),
         entity.lines_table()
     );
     let rows = sqlx::query(&sql)

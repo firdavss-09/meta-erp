@@ -284,15 +284,20 @@ fn group_html(_schema: &Schema, title: &str, icon_name: &str, items: &[(String, 
 /// GET /ui/{entity} — table of rows + add form (auto-generated from schema).
 pub async fn entity_fragment(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
 ) -> Html<String> {
-    match entity_fragment_inner(&state, &entity_name).await {
+    match entity_fragment_inner(&state, &entity_name, auth.role()).await {
         Ok(html) => Html(html),
         Err(e) => err_html(&e.message),
     }
 }
 
-async fn entity_fragment_inner(state: &ApiState, entity_name: &str) -> Result<String, ApiError> {
+async fn entity_fragment_inner(
+    state: &ApiState,
+    entity_name: &str,
+    role: Option<&str>,
+) -> Result<String, ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let rows = db::list_rows(&state.pool, &entity).await?;
@@ -301,7 +306,7 @@ async fn entity_fragment_inner(state: &ApiState, entity_name: &str) -> Result<St
         "<h1 class=\"page-title\">{}</h1>",
         esc(&entity.label)
     );
-    out.push_str(&table_html(state, &entity, &rows, true, true));
+    out.push_str(&table_html(state, &entity, &rows, true, true, role));
 
     if entity.kind == EntityKind::Register {
         if entity.register_type == crate::metadata::RegisterType::Information {
@@ -326,7 +331,23 @@ async fn entity_fragment_inner(state: &ApiState, entity_name: &str) -> Result<St
 
 /// Render a rows table. `link_id` makes the id column open the detail view.
 /// `with_toolbar` adds the live-search input + Export CSV button (v0.5.0).
-fn table_html(_state: &ApiState, entity: &EntityDef, rows: &[JsonValue], link_id: bool, with_toolbar: bool) -> String {
+/// v1.0, block 2 (FLS): `role` is the viewer's role; hidden fields for
+/// that role are stripped from a copy of every row before rendering,
+/// so a restricted role never sees the values — not even in the HTML.
+fn table_html(
+    state: &ApiState,
+    entity: &EntityDef,
+    rows: &[JsonValue],
+    link_id: bool,
+    with_toolbar: bool,
+    role: Option<&str>,
+) -> String {
+    let schema = state.schema_snapshot();
+    let mut rows: Vec<JsonValue> = rows.to_vec();
+    for row in &mut rows {
+        crate::security::strip_hidden_fields(&schema, role, &entity.name, row);
+    }
+    let rows = &rows;
     let mut cols: Vec<String> = vec!["id".to_string()];
     if entity.kind == EntityKind::Document {
         cols.push("date".to_string());
@@ -338,6 +359,15 @@ fn table_html(_state: &ApiState, entity: &EntityDef, rows: &[JsonValue], link_id
     }
     for f in &entity.fields {
         cols.push(f.name.clone());
+    }
+    // v1.0, block 2 (FLS): hidden columns do not even get a header —
+    // the role must not learn the field exists from this table.
+    if let Some(role_name) = role {
+        if let Some(role_def) = schema.find_role(role_name) {
+            if let Some(hidden) = role_def.hidden_fields.get(&entity.name) {
+                cols.retain(|c| !hidden.iter().any(|h| h == c));
+            }
+        }
     }
 
     let mut s = String::from("<div class=\"search-scope\">");
@@ -615,7 +645,7 @@ pub async fn create_entity_form(
     Path(entity_name): Path<String>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
-    match create_entity_form_inner(&state, &entity_name, form, auth.username()).await {
+    match create_entity_form_inner(&state, &entity_name, form, auth.username(), auth.role()).await {
         Ok(html) => Html(html),
         Err(e) => err_html(&e.message),
     }
@@ -626,6 +656,7 @@ async fn create_entity_form_inner(
     entity_name: &str,
     form: HashMap<String, String>,
     username: Option<&str>,
+    role: Option<&str>,
 ) -> Result<String, ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
@@ -644,9 +675,9 @@ async fn create_entity_form_inner(
         }
     };
     if entity.kind == EntityKind::Document {
-        entity_detail_inner(state, &entity_name, &id).await
+        entity_detail_inner(state, &entity_name, &id, role).await
     } else {
-        entity_fragment_inner(state, &entity_name).await
+        entity_fragment_inner(state, &entity_name, role).await
     }
 }
 
@@ -716,9 +747,10 @@ async fn create_form_in_tx(
 /// GET /ui/{entity}/{id} — detail view (documents: header + lines + add-line form).
 pub async fn entity_detail(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Html<String> {
-    match entity_detail_inner(&state, &entity_name, &id).await {
+    match entity_detail_inner(&state, &entity_name, &id, auth.role()).await {
         Ok(html) => Html(html),
         Err(e) => err_html(&e.message),
     }
@@ -728,12 +760,17 @@ async fn entity_detail_inner(
     state: &ApiState,
     entity_name: &str,
     id: &str,
+    role: Option<&str>,
 ) -> Result<String, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
-    let row = db::get_row(&state.pool, &entity, id)
+    let mut row = db::get_row(&state.pool, &entity, id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+    // v1.0, block 2 (FLS): strip hidden fields before the key-value
+    // view renders them.
+    crate::security::strip_hidden_fields(&schema, role, &entity.name, &mut row);
 
     let mut out = format!(
         "<h1 class=\"page-title\">{} — {}</h1>",
@@ -759,7 +796,7 @@ async fn entity_detail_inner(
         out.push_str("<h3>Lines</h3>");
         let mut line_entity = entity.clone();
         line_entity.fields = entity.lines.clone();
-        out.push_str(&table_html(state, &line_entity, &lines, false, false));
+        out.push_str(&table_html(state, &line_entity, &lines, false, false, role));
         out.push_str(&format!(
             "<div class=\"form-actions\"><a class=\"btn\" href=\"/ui/documents/{}/{}/print\" target=\"_blank\">{} Print invoice</a>",
             esc(&entity.name),
@@ -768,7 +805,6 @@ async fn entity_detail_inner(
         ));
         // v1.0, block 1: create-based-on — one button per document
         // type that can be created from this one.
-        let schema = state.schema_snapshot();
         for target in crate::based_on::based_on_targets(&schema, &entity.name) {
             let label = schema
                 .documents
@@ -843,7 +879,7 @@ pub async fn add_line_form(
     Path((entity_name, id)): Path<(String, String)>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
-    match add_line_form_inner(&state, &entity_name, &id, form, auth.username()).await {
+    match add_line_form_inner(&state, &entity_name, &id, form, auth.username(), auth.role()).await {
         Ok(html) => Html(html),
         Err(e) => err_html(&e.message),
     }
@@ -855,6 +891,7 @@ async fn add_line_form_inner(
     id: &str,
     form: HashMap<String, String>,
     username: Option<&str>,
+    role: Option<&str>,
 ) -> Result<String, ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
@@ -906,12 +943,13 @@ async fn add_line_form_inner(
             return Err(e);
         }
     }
-    entity_detail_inner(state, &entity_name, id).await
+    entity_detail_inner(state, &entity_name, id, role).await
 }
 
 /// POST /ui/{entity}/{id}/post — post the document, refresh the detail view.
 pub async fn post_document_form(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Html<String> {
     match crate::posting::post_document(
@@ -924,7 +962,7 @@ pub async fn post_document_form(
     )
     .await
     {
-        Ok(_) => match entity_detail_inner(&state, &entity_name, &id).await {
+        Ok(_) => match entity_detail_inner(&state, &entity_name, &id, auth.role()).await {
             Ok(html) => Html(format!("{}{}", ok_html("Document posted successfully."), html)),
             Err(e) => err_html(&e.message),
         },
@@ -935,10 +973,11 @@ pub async fn post_document_form(
 /// POST /ui/{entity}/{id}/unpost — unpost the document, refresh the detail view.
 pub async fn unpost_document_form(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Html<String> {
     match crate::posting::unpost_document(&state.pool, &state.schema_snapshot(), &entity_name, &id).await {
-        Ok(_) => match entity_detail_inner(&state, &entity_name, &id).await {
+        Ok(_) => match entity_detail_inner(&state, &entity_name, &id, auth.role()).await {
             Ok(html) => Html(format!(
                 "{}{}",
                 ok_html("Document unposted. Its register movements were deleted."),

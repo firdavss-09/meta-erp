@@ -360,6 +360,27 @@ pub async fn init_from_schema(pool: &AnyPool, schema: &Schema) -> anyhow::Result
     )
     .execute(pool)
     .await?;
+    // v1.0, block 2 (security): forced password change on first login
+    // (admin only, set at creation), TOTP 2FA, and the user's
+    // organization for row-level security. Old databases gain the
+    // columns with safe defaults: no forced change, no 2FA, no org.
+    ensure_columns(
+        pool,
+        "_users",
+        &[
+            (
+                "must_change_password",
+                "must_change_password INTEGER NOT NULL DEFAULT 0".to_string(),
+            ),
+            ("totp_secret", "totp_secret TEXT".to_string()),
+            (
+                "totp_enabled",
+                "totp_enabled INTEGER NOT NULL DEFAULT 0".to_string(),
+            ),
+            ("organization", "organization TEXT".to_string()),
+        ],
+    )
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _job_runs (
            id TEXT PRIMARY KEY,
@@ -960,8 +981,83 @@ pub fn row_to_json(row: &AnyRow) -> JsonValue {
 }
 
 /// List all rows of an entity table.
+/// Explicit column list for an entity's table, quoted for the SELECT
+/// list. Used by every `SELECT` over a user table (list/get/lines/
+/// latest) instead of `SELECT *`.
+///
+/// Why (paid for on v1.0 block 2): sqlx caches prepared statements
+/// per connection, keyed by the SQL text. `SELECT *` has the same
+/// text before and after a configurator `ALTER TABLE ... ADD COLUMN`,
+/// so a connection that prepared it earlier reuses the stale
+/// 3-column metadata while the live statement returns 4 columns —
+/// and the SQLite driver panics (`SqliteRow::current`: index out of
+/// bounds) in a worker thread, breaking that connection. With
+/// explicit columns the SQL text changes when the schema does, so the
+/// cache misses and the statement is freshly prepared. Registers
+/// never change at runtime (the configurator cannot add one), but
+/// they get the same treatment — the list also drops the Postgres
+/// `seq` column from JSON responses (it was noise there).
+/// Column order follows the CREATE TABLE order (id first, then the
+/// declared fields), so `row_to_json` output is unchanged.
+pub fn entity_columns(entity: &EntityDef) -> Vec<String> {
+    let mut cols: Vec<String> = vec!["id".to_string()];
+    match entity.kind {
+        EntityKind::Catalog => {
+            cols.extend(entity.fields.iter().map(|f| f.name.clone()));
+            cols.push("_version".to_string());
+        }
+        EntityKind::Document => {
+            cols.push("date".to_string());
+            cols.push("posted".to_string());
+            cols.extend(entity.fields.iter().map(|f| f.name.clone()));
+            cols.push("_version".to_string());
+        }
+        EntityKind::Register => {
+            // EntityDef.fields for a register is dimensions +
+            // resources (see metadata::resolve_entity).
+            cols.extend(entity.fields.iter().map(|f| f.name.clone()));
+            cols.push("document_type".to_string());
+            cols.push("document_id".to_string());
+            cols.push("date".to_string());
+            if entity.register_type == crate::metadata::RegisterType::Accounting {
+                cols.push("memo".to_string());
+                cols.push("prev_hash".to_string());
+                cols.push("row_hash".to_string());
+            }
+        }
+    }
+    cols
+}
+
+/// Column list for a document's lines table: id, parent link,
+/// line number, then the line fields.
+pub fn line_columns(doc: &EntityDef) -> Vec<String> {
+    let mut cols: Vec<String> = vec![
+        "id".to_string(),
+        "parent_id".to_string(),
+        "line_no".to_string(),
+    ];
+    cols.extend(doc.lines.iter().map(|f| f.name.clone()));
+    cols
+}
+
+/// `"col1", "col2", ...` — quoted identifiers for a SELECT list.
+/// Column names come from the validated schema, so quoting is
+/// belt-and-braces (a field named `date` stays a column, not a
+/// keyword, on both backends).
+pub fn select_list(cols: &[String]) -> String {
+    cols.iter()
+        .map(|c| format!("\"{}\"", c))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub async fn list_rows(pool: &AnyPool, entity: &EntityDef) -> Result<Vec<JsonValue>, ApiError> {
-    let sql = format!("SELECT * FROM {}", entity.table());
+    let sql = format!(
+        "SELECT {} FROM {}",
+        select_list(&entity_columns(entity)),
+        entity.table()
+    );
     let rows = sqlx::query(&sql).fetch_all(pool).await?;
     Ok(rows.iter().map(row_to_json).collect())
 }
@@ -976,7 +1072,11 @@ pub async fn get_row<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
-    let sql = format!("SELECT * FROM {} WHERE id = $1", entity.table());
+    let sql = format!(
+        "SELECT {} FROM {} WHERE id = $1",
+        select_list(&entity_columns(entity)),
+        entity.table()
+    );
     let row = sqlx::query(&sql).bind(id).fetch_optional(executor).await?;
     Ok(row.map(|r| row_to_json(&r)))
 }
@@ -992,7 +1092,8 @@ where
     E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
     let sql = format!(
-        "SELECT * FROM {} WHERE parent_id = $1 ORDER BY line_no",
+        "SELECT {} FROM {} WHERE parent_id = $1 ORDER BY line_no",
+        select_list(&line_columns(doc)),
         doc.lines_table()
     );
     let rows = sqlx::query(&sql)
@@ -1654,7 +1755,18 @@ pub async fn latest_info_row(
     filters: &std::collections::HashMap<String, String>,
 ) -> Result<Option<JsonValue>, ApiError> {
     let table = format!("register_{}", register.name);
-    let mut sql = format!("SELECT * FROM {}", table);
+    let mut cols: Vec<String> = vec!["id".to_string()];
+    cols.extend(register.dimensions.iter().map(|f| f.name.clone()));
+    cols.extend(register.resources.iter().map(|f| f.name.clone()));
+    cols.push("document_type".to_string());
+    cols.push("document_id".to_string());
+    cols.push("date".to_string());
+    if register.register_type == crate::metadata::RegisterType::Accounting {
+        cols.push("memo".to_string());
+        cols.push("prev_hash".to_string());
+        cols.push("row_hash".to_string());
+    }
+    let mut sql = format!("SELECT {} FROM {}", select_list(&cols), table);
     let mut clauses: Vec<String> = vec![];
     let mut values: Vec<String> = vec![];
     for dim in &register.dimensions {
@@ -1691,8 +1803,20 @@ pub async fn load_info_rows<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::any::Any>,
 {
+    let mut cols: Vec<String> = vec!["id".to_string()];
+    cols.extend(register.dimensions.iter().map(|f| f.name.clone()));
+    cols.extend(register.resources.iter().map(|f| f.name.clone()));
+    cols.push("document_type".to_string());
+    cols.push("document_id".to_string());
+    cols.push("date".to_string());
+    if register.register_type == crate::metadata::RegisterType::Accounting {
+        cols.push("memo".to_string());
+        cols.push("prev_hash".to_string());
+        cols.push("row_hash".to_string());
+    }
     let rows = sqlx::query(&format!(
-        "SELECT * FROM register_{} ORDER BY date DESC, {}",
+        "SELECT {} FROM register_{} ORDER BY date DESC, {}",
+        select_list(&cols),
         register.name,
         rowid_expr("DESC")
     ))

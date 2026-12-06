@@ -61,23 +61,86 @@ impl ApiState {
 
 pub async fn list_entities(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
-    let rows = db::list_rows(&state.pool, &entity).await?;
+    // v1.0, block 2 (security): row-level security — a role with a
+    // row filter on this entity only lists its own rows (an extra
+    // WHERE condition, not a post-filter); field-level security —
+    // hidden fields are stripped from every row before it leaves.
+    let mut rows = match crate::security::apply_row_filter(
+        &schema,
+        auth.role().unwrap_or(""),
+        &entity.name,
+        auth.organization(),
+    ) {
+        Some((column, value)) => list_rows_filtered(&state.pool, &entity, &column, &value).await?,
+        None => db::list_rows(&state.pool, &entity).await?,
+    };
+    for row in &mut rows {
+        crate::security::strip_hidden_fields(&schema, auth.role(), &entity.name, row);
+    }
     Ok(Json(JsonValue::Array(rows)))
+}
+
+/// List rows with one extra WHERE condition (`"column" = value`).
+/// The column comes from a schema-validated row filter (see
+/// metadata::validate_schema), so it is a trusted identifier and
+/// quoting it is safe; the value is always a bound parameter.
+async fn list_rows_filtered(
+    pool: &AnyPool,
+    entity: &crate::metadata::EntityDef,
+    column: &str,
+    value: &str,
+) -> Result<Vec<JsonValue>, ApiError> {
+    let sql = format!(
+        "SELECT {} FROM {} WHERE \"{}\" = $1",
+        db::select_list(&db::entity_columns(entity)),
+        entity.table(),
+        column
+    );
+    let rows = sqlx::query(&sql).bind(value).fetch_all(pool).await?;
+    Ok(rows.iter().map(db::row_to_json).collect())
 }
 
 pub async fn get_entity(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let mut row = db::get_row(&state.pool, &entity, &id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+    // v1.0, block 2 (security): the row filter applies to get-by-id
+    // too — a user who guesses an id outside their organization gets
+    // the same 404 as a missing row (no existence leak). The filter
+    // value is the user's organization; NULL never matches.
+    if let Some((column, expected)) = crate::security::apply_row_filter(
+        &schema,
+        auth.role().unwrap_or(""),
+        &entity.name,
+        auth.organization(),
+    ) {
+        let visible = row
+            .get(&column)
+            .and_then(|v| v.as_str())
+            .map(|s| s == expected)
+            .unwrap_or(false);
+        if !visible {
+            return Err(ApiError::not_found(format!(
+                "{} '{}' not found",
+                entity.name, id
+            )));
+        }
+    }
+    // Hidden fields are stripped from the row.
+    crate::security::strip_hidden_fields(&schema, auth.role(), &entity.name, &mut row);
     if entity.kind == EntityKind::Document {
         let lines = db::get_lines(&state.pool, &entity, &id).await?;
         if let JsonValue::Object(map) = &mut row {
@@ -730,14 +793,31 @@ fn csv_response(
 
 /// GET /api/{entity}/export.csv — all rows of one entity. Documents are
 /// flattened: one CSV row per line, header fields repeated.
+/// v1.0, block 2 (security, coordinator integration): the same row
+/// filter and field strip as the JSON list apply here — hidden columns
+/// are dropped from the header, not just emptied.
 pub async fn export_entity_csv(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
-    let rows = db::list_rows(&state.pool, &entity).await?;
+    let mut rows = match crate::security::apply_row_filter(
+        &schema,
+        auth.role().unwrap_or(""),
+        &entity.name,
+        auth.organization(),
+    ) {
+        Some((column, value)) => list_rows_filtered(&state.pool, &entity, &column, &value).await?,
+        None => db::list_rows(&state.pool, &entity).await?,
+    };
+    for row in &mut rows {
+        crate::security::strip_hidden_fields(&schema, auth.role(), &entity.name, row);
+    }
+    let hidden = crate::security::hidden_fields_for(&schema, auth.role(), &entity.name);
     let mut header: Vec<String> = vec!["id".to_string()];
     if entity.kind == EntityKind::Document {
         header.push("date".to_string());
@@ -748,7 +828,9 @@ pub async fn export_entity_csv(
         header.push("date".to_string());
     }
     for f in &entity.fields {
-        header.push(f.name.clone());
+        if !hidden.contains(&f.name) {
+            header.push(f.name.clone());
+        }
     }
     let mut line_header: Vec<String> = vec![];
     if entity.kind == EntityKind::Document {

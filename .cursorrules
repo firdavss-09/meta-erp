@@ -26,7 +26,28 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
 - **SQL values are always bound parameters**, never interpolated.
 - **Lines tables use `parent_id`** (FK to the document), never `document_id`.
 - **In `--mcp` mode stdout is pure JSON-RPC** — log only to stderr.
-- **After every change run `./smoke-test.sh`** — it must pass (223 checks).
+- **Dual DB (`sqlx::Any`)** — all SQL uses `$1, $2, ...` placeholders
+  (`?` is NOT translated for Postgres). `rowid` does not exist on
+  Postgres — use `db::rowid_expr()` (`seq BIGSERIAL` there). Decimals
+  go through `db::bind_decimal` (f64 on Postgres, text on SQLite);
+  dynamic CRUD pins float8/bigint NULLs with typed placeholders
+  (`$N::double precision` / `$N::bigint`). Call
+  `sqlx::any::install_default_drivers()` before opening an Any pool.
+  `VACUUM INTO` is SQLite-only (backup job errors cleanly on Postgres).
+- **Security (v1.0, block 2)** — fresh admin must change the password
+  (limited token, `POST /api/change-password`, min 8 chars); TOTP 2FA
+  via `/api/2fa/*` (RFC 6238, ±1 step). RLS (`row_filters` on
+  `$user.organization`) applies to list, get-by-id (404) and CSV
+  export; FLS (`hidden_fields`) strips list/get/UI/CSV. MCP:
+  `--mcp-token` (error -32001) and `--mcp-readonly` (error -32002).
+- **1C import** — `POST /api/import/1c` (XML/CSV, `?format=` /
+  `?section=`); products dedupe by `code`, clients by `name`;
+  balances become one posted receipt per (warehouse, supplier).
+  The handler reads the raw request body (Axum's `Bytes` limit is
+  2 MB) with a 512 MB cap.
+- **Property tests** — `tests/property_tests.rs` (proptest): FIFO +
+  Decimal invariants; run with `cargo test`.
+- **After every change run `./smoke-test.sh`** — it must pass (275 checks).
 - **Writes are audited** — every create/update/delete (API, UI, MCP) writes
   `_audit_log` in the same transaction. PUT needs the `_version` just read
   (stale = 409); posted documents cannot be edited or deleted.

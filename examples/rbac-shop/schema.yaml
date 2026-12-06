@@ -24,6 +24,9 @@ catalogs:
       - { name: code, type: string }
       - { name: name, type: string }
       - { name: price, type: number }
+      # v1.0, block 2 (FLS): cost_price is hidden from the cashier
+      # role (see hidden_fields below) — admin still sees it.
+      - { name: cost_price, type: number }
 
   - name: clients
     label: Clients
@@ -42,6 +45,11 @@ documents:
     fields:
       - { name: warehouse, type: reference, ref: warehouses }
       - { name: supplier, type: reference, ref: clients }
+      # v1.0, block 2 (RLS): the organization that owns this
+      # document (plain string, e.g. "HQ" / "Branch-1" — there is no
+      # organizations catalog; the value is compared against the
+      # user's _users.organization by the cashier row filter below).
+      - { name: organization, type: string }
     lines:
       - { name: product, type: reference, ref: products }
       - { name: quantity, type: number }
@@ -52,6 +60,8 @@ documents:
     fields:
       - { name: warehouse, type: reference, ref: warehouses }
       - { name: client, type: reference, ref: clients }
+      # v1.0, block 2 (RLS): see goods_receipt above.
+      - { name: organization, type: string }
     lines:
       - { name: product, type: reference, ref: products }
       - { name: quantity, type: number }
@@ -73,7 +83,23 @@ roles:
   - name: cashier
     permissions:
       - { entity: products, actions: [read] }
-      - { entity: sales_invoice, actions: [create, post] }
+      # v1.0, block 2: cashier needs read on sales_invoice so the
+      # row filter below has something to filter (create + post alone
+      # never list anything). Goods receipt stays unreadable (403).
+      - { entity: sales_invoice, actions: [create, post, read] }
+    # v1.0, block 2 (RLS + FLS): a cashier only lists documents of
+    # their own organization (their _users.organization is
+    # "Branch-1"), and never sees a product's cost_price.
+    # Seeded demo invoices have NULL organization, so a cashier's
+    # filtered list is empty until invoices are created with an
+    # explicit organization — NULL != 'Branch-1' is correct.
+    row_filters:
+      sales_invoice:
+        organization: "$user.organization"
+      goods_receipt:
+        organization: "$user.organization"
+    hidden_fields:
+      products: [cost_price]
 
 jobs:
   - name: backup

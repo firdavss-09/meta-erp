@@ -671,12 +671,32 @@ check "unauthenticated GET / redirects to /login" \
   bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' $RBASE/)\" = 303"
 check "wrong password is 401" \
   bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"nope\"}')\" = 401"
-ADMIN_TOK=$(curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin"}' | jget "['token']")
+# v1.0, block 2 (security): the freshly created admin must change the
+# password at first login — login returns a LIMITED token, which can
+# only change the password; the old password then stops working.
+check "fresh admin login returns must_change_password + limited token" \
+  bash -c "curl -s -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"admin\"}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d.get('must_change_password') is True and len(d['token'])==36, d\""
+ADMIN_LIM_TOK=$(curl -s -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin"}' | jget "['token']")
+check "limited token cannot list products (401 password change required)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $ADMIN_LIM_TOK\" $RBASE/api/products)\" = 401"
+check "limited token cannot open the dashboard page (401)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $ADMIN_LIM_TOK\" $RBASE/ui/menu)\" = 401"
+check "limited token changes the admin password" \
+  bash -c "curl -sf -X POST -H \"Authorization: Bearer $ADMIN_LIM_TOK\" -H 'Content-Type: application/json' -d '{\"old_password\":\"admin\",\"new_password\":\"admin-2026!\"}' $RBASE/api/change-password | python3 -c \"import sys,json; assert json.load(sys.stdin)=={'ok': True}\""
+check "limited token is dead after the password change (401)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $ADMIN_LIM_TOK\" $RBASE/api/products)\" = 401"
+check "old admin password no longer works" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"admin\"}')\" = 401"
+ADMIN_TOK=$(curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin-2026!"}' | jget "['token']")
 CASH_TOK=$(curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"cashier","password":"cashier"}' | jget "['token']")
 check "admin login returns a token with role admin" \
-  bash -c "curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"admin\"}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['role']=='admin' and len(d['token'])==36, d\""
+  bash -c "curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"admin-2026!\"}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['role']=='admin' and len(d['token'])==36, d\""
 check "admin reads 6 products (seeded)" \
   bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/products | python3 -c \"import sys,json; assert len(json.load(sys.stdin))==6\""
+check "cashier product list has no cost_price (FLS)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/products | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert rows and all('cost_price' not in r for r in rows), rows\""
+check "admin product list has cost_price (FLS)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/products | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert rows and all('cost_price' in r for r in rows), rows\""
 check "cashier reads products (200)" \
   bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/products)\" = 200"
 check "cashier GET goods_receipt is 403" \
@@ -690,13 +710,41 @@ check "cashier GET /api/jobs is 403" \
 RPROD=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/products | jget "[0]['id']")
 RWH=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/warehouses | jget "[0]['id']")
 RCLIENT=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/clients | jget "[1]['id']")
+check "admin reads one product with cost_price by id (FLS)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/products/$RPROD | python3 -c \"import sys,json; assert 'cost_price' in json.load(sys.stdin)\""
+check "cashier reads one product by id without cost_price (FLS)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/products/$RPROD | python3 -c \"import sys,json; assert 'cost_price' not in json.load(sys.stdin)\""
 RINV=$(curl -sf -H "Authorization: Bearer $CASH_TOK" -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":1,\"price\":1500}]}" $RBASE/api/sales_invoice | jget "['id']")
 check "cashier creates a sales invoice (201)" \
   bash -c "test -n '$RINV'"
 check "cashier posts the sales invoice" \
   bash -c "curl -sf -X POST -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/documents/sales_invoice/$RINV/post | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted'] is True\""
-ADMIN_COOKIE=$(curl -s -i -X POST $RBASE/login --data-urlencode "username=admin" --data-urlencode "password=admin" | grep -i '^set-cookie:' | sed 's/^[^:]*: //i; s/;.*//' | tr -d '\r')
+# v1.0, block 2 (RLS): admin creates one HQ invoice and one Branch-1
+# invoice; the cashier (organization Branch-1) lists only Branch-1.
+# The cashier's own invoice (RINV, created above with no organization
+# -> NULL) is correctly invisible to the cashier too: NULL != 'Branch-1'.
+HQ_INV=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"organization\":\"HQ\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":1,\"price\":1500}]}" $RBASE/api/sales_invoice | jget "['id']")
+B1_INV=$(curl -sf -H "Authorization: Bearer $ADMIN_TOK" -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"organization\":\"Branch-1\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":1,\"price\":1500}]}" $RBASE/api/sales_invoice | jget "['id']")
+check "cashier sales_invoice list excludes HQ invoice, includes Branch-1" \
+  bash -c "curl -sf -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/sales_invoice | python3 -c \"import sys,json; ids={r['id'] for r in json.load(sys.stdin)}; assert '$B1_INV' in ids and '$HQ_INV' not in ids and '$RINV' not in ids, ids\""
+check "admin sales_invoice list sees both invoices" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/sales_invoice | python3 -c \"import sys,json; ids={r['id'] for r in json.load(sys.stdin)}; assert '$B1_INV' in ids and '$HQ_INV' in ids, ids\""
+check "cashier get-by-id of the HQ invoice is 404 (RLS)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/sales_invoice/$HQ_INV)\" = 404"
+check "cashier get-by-id of the Branch-1 invoice works (RLS)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/sales_invoice/$B1_INV | python3 -c \"import sys,json; assert json.load(sys.stdin)['id']=='$B1_INV'\""
+ADMIN_COOKIE=$(curl -s -i -X POST $RBASE/login --data-urlencode "username=admin" --data-urlencode "password=admin-2026!" | grep -i '^set-cookie:' | sed 's/^[^:]*: //i; s/;.*//' | tr -d '\r')
 CASH_COOKIE=$(curl -s -i -X POST $RBASE/login --data-urlencode "username=cashier" --data-urlencode "password=cashier" | grep -i '^set-cookie:' | sed 's/^[^:]*: //i; s/;.*//' | tr -d '\r')
+check "cashier UI product table hides the cost_price column (FLS)" \
+  bash -c "! curl -sf -H \"Cookie: $CASH_COOKIE\" $RBASE/ui/products | grep -q '<th>cost_price</th>'"
+check "admin UI product table shows the cost_price column (FLS)" \
+  bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/products | grep -q '<th>cost_price</th>'"
+check "GET /ui/change-password renders the form" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/ui/change-password | grep -q 'Change your password'"
+check "cashier products CSV export has no cost_price column (FLS)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/products/export.csv | head -1 | grep -qv cost_price"
+check "admin products CSV export has the cost_price column (FLS)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/products/export.csv | head -1 | grep -q cost_price"
 check "cookie login works: admin opens /ui/jobs" \
   bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'low_stock_check'"
 check "cashier menu shows Products but hides Goods Receipt" \
@@ -733,6 +781,97 @@ check "UI Jobs page shows the run history" \
   bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'Run history' && curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'LOW: Laptop'"
 check "main server Jobs page lists backup + low_stock_check (open mode)" \
   bash -c "curl -sf $BASE/ui/jobs | grep -q backup && curl -sf $BASE/ui/jobs | grep -q low_stock_check"
+# v1.0, block 2 (security): change-password guards + admin reset.
+check "change with wrong current password is 401" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer $ADMIN_TOK\" -H 'Content-Type: application/json' -d '{\"old_password\":\"nope\",\"new_password\":\"admin-2026!\"}' $RBASE/api/change-password)\" = 401"
+check "too-short new password is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer $ADMIN_TOK\" -H 'Content-Type: application/json' -d '{\"old_password\":\"admin-2026!\",\"new_password\":\"short\"}' $RBASE/api/change-password)\" = 400"
+check "cashier cannot reset a password (403)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer $CASH_TOK\" -H 'Content-Type: application/json' -d '{\"new_password\":\"cashier-2026!\"}' $RBASE/api/users/admin/reset-password)\" = 403"
+check "admin resets the cashier password" \
+  bash -c "curl -sf -X POST -H \"Authorization: Bearer $ADMIN_TOK\" -H 'Content-Type: application/json' -d '{\"new_password\":\"cashier-2026!\"}' $RBASE/api/users/cashier/reset-password | python3 -c \"import sys,json; assert json.load(sys.stdin)=={'ok': True}\""
+check "reset cashier login returns must_change_password" \
+  bash -c "curl -s -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{\"username\":\"cashier\",\"password\":\"cashier-2026!\"}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d.get('must_change_password') is True, d\""
+# The cashier changes the reset password to a fresh one of their own
+# (min 8 chars — the original "cashier" is 7 chars and cannot be
+# restored through the change endpoint, which enforces the minimum).
+# Nothing after this block needs the literal "cashier" password: the
+# RBAC server is killed right after, so leaving the cashier on a
+# fresh password is fine.
+CASH_LIM_TOK=$(curl -s -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"cashier","password":"cashier-2026!"}' | jget "['token']")
+curl -sf -X POST -H "Authorization: Bearer $CASH_LIM_TOK" -H 'Content-Type: application/json' -d '{"old_password":"cashier-2026!","new_password":"cashier-2027!"}' $RBASE/api/change-password > /dev/null
+CASH_TOK=$(curl -sf -X POST $RBASE/api/login -H 'Content-Type: application/json' -d '{"username":"cashier","password":"cashier-2027!"}' | jget "['token']")
+check "cashier is back to a working login" \
+  bash -c "test -n '$CASH_TOK'"
+# v1.0, block 2 (TOTP): setup -> verify -> login without code (401
+# totp_required) -> login with code (200) -> disable -> plain login
+# works again. Computed with hashlib/hmac in Python (RFC 6238,
+# 30 s steps, 6 digits, ±1 step window, like the server).
+cat > /tmp/totp_check.py <<'PYEOF'
+#!/usr/bin/env python3
+import base64
+import hashlib
+import hmac
+import json
+import struct
+import sys
+import time
+import urllib.request
+
+BASE, TOKEN, PASSWORD = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def call(method, path, token=None, body=None):
+    req = urllib.request.Request(
+        BASE + path,
+        method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json", **(
+            {"Authorization": f"Bearer {token}"} if token else {})},
+    )
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def totp_codes(secret_b32):
+    key = base64.b32decode(secret_b32)
+    now = int(time.time())
+    codes = []
+    for offset in (-30, 0, 30):
+        counter = (now + offset) // 30
+        digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+        off = digest[-1] & 0x0F
+        code = (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1_000_000
+        codes.append(f"{code:06d}")
+    return codes
+
+
+status, setup = call("POST", "/api/2fa/setup", TOKEN)
+assert status == 200 and setup["secret"], (status, setup)
+assert setup["otpauth_url"].startswith("otpauth://totp/meta-erp:admin?secret="), setup
+code = totp_codes(setup["secret"])[1]
+status, verify = call("POST", "/api/2fa/verify", TOKEN, {"code": "000000"})
+assert status == 401, (status, verify)
+status, verify = call("POST", "/api/2fa/verify", TOKEN, {"code": code})
+assert status == 200 and verify == {"ok": True}, (status, verify)
+status, no_code = call("POST", "/api/login", None,
+                       {"username": "admin", "password": PASSWORD})
+assert status == 401 and no_code.get("totp_required") is True, (status, no_code)
+status, with_code = call("POST", "/api/login", None,
+                         {"username": "admin", "password": PASSWORD, "totp_code": code})
+assert status == 200 and with_code["role"] == "admin", (status, with_code)
+status, disable = call("POST", "/api/2fa/disable", TOKEN, {"password": PASSWORD})
+assert status == 200 and disable == {"ok": True}, (status, disable)
+status, plain = call("POST", "/api/login", None,
+                     {"username": "admin", "password": PASSWORD})
+assert status == 200 and "token" in plain, (status, plain)
+print("TOTP flow OK")
+PYEOF
+check "TOTP setup -> verify -> login gate -> disable (Python snippet)" \
+  bash -c "python3 /tmp/totp_check.py $RBASE $ADMIN_TOK 'admin-2026!'"
 kill $RBAC_PID 2>/dev/null || true
 rm -rf backups
 
@@ -933,6 +1072,150 @@ check "print: unknown template is an error page" \
 PREC2=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1200}]}" | jget "['id']")
 check "print: a document with no template keeps the plain INVOICE layout" \
   bash -c "curl -sf $BASE/ui/documents/goods_receipt/$PREC2/print | grep -q INVOICE && curl -sf $BASE/ui/documents/goods_receipt/$PREC2/print | grep -q 'Generated by Meta-ERP'"
+
+echo "== v1.0, block 2: health + metrics + MCP flags (main server) =="
+check "GET /health returns status ok + sqlite backend + version" \
+  bash -c "curl -sf $BASE/health | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['status']=='ok' and d['db']=='sqlite' and d['version'], d\""
+check "GET /metrics returns Prometheus text with uptime + backend" \
+  bash -c "curl -sf $BASE/metrics | grep -q 'meta_erp_uptime_seconds' && curl -sf $BASE/metrics | grep -q 'meta_erp_db_backend{backend=\"sqlite\"}' && curl -sf $BASE/metrics | grep -q 'meta_erp_info{version='"
+check "unreachable Postgres fails startup fast with a clear error" \
+  bash -c "timeout 20 ./target/debug/meta-erp --db postgres://meta_erp:meta_erp@localhost:59999/meta_erp > /tmp/pg-unreachable.log 2>&1; test \$? != 0 && grep -qi 'unreachable\|failed to connect' /tmp/pg-unreachable.log"
+# v1.0, block 2 (MCP flags): token auth (-32001) + read-only (-32002).
+# The mutating call carries VALID arguments on purpose: if read-only
+# mode were broken it would write — the -32002 assertion is the proof.
+cat > /tmp/mcp_flags_check.py <<'PYEOF'
+import json, os, subprocess
+reqs = [
+  {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+  {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_token": "wrong"}},
+  {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {"_token": "smoke-secret"}},
+  {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"_token": "smoke-secret", "name": "create_and_post_document", "arguments": {"doc": "sales_invoice", "fields": {"warehouse": os.environ["WH"], "client": os.environ["CLIENT"]}, "lines": [{"product": os.environ["MOUSE"], "quantity": 1, "price": 40}]}}},
+  {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"_token": "smoke-secret", "name": "get_stock_balance", "arguments": {}}},
+]
+inp = "\n".join(json.dumps(r) for r in reqs) + "\n"
+out = subprocess.run(["./target/debug/meta-erp", "--mcp", "--mcp-token", "smoke-secret", "--mcp-readonly"], input=inp, capture_output=True, text=True, timeout=30)
+lines = [json.loads(l) for l in out.stdout.strip().split("\n")]
+by_id = {r["id"]: r for r in lines}
+assert by_id[1]["error"]["code"] == -32001, by_id[1]
+assert by_id[2]["error"]["code"] == -32001, by_id[2]
+assert "tools" in by_id[3]["result"], by_id[3]
+assert by_id[4]["error"]["code"] == -32002, by_id[4]
+assert "result" in by_id[5], by_id[5]
+print("mcp flags ok:", len(lines), "replies")
+PYEOF
+check "MCP --mcp-token + --mcp-readonly: auth + write rejection" \
+  bash -c "MOUSE='$MOUSE' WH='$WH' CLIENT='$CLIENT' python3 /tmp/mcp_flags_check.py"
+
+echo "== v1.0, block 2: 1C import (XML/CSV) =="
+rm -rf /tmp/import-test /tmp/import-test.db
+mkdir -p /tmp/import-test/scripts
+cp schema.yaml /tmp/import-test/schema.yaml
+cp scripts/*.rhai /tmp/import-test/scripts/
+DATABASE_URL=sqlite:/tmp/import-test.db PORT=3024 ./target/debug/meta-erp /tmp/import-test/schema.yaml > /tmp/import-test.log 2>&1 &
+IMPORT_PID=$!
+sleep 3
+IBASE=http://localhost:3024
+IWH=$(curl -sf -X POST $IBASE/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Main"}' | jget "['id']")
+cat > /tmp/import-1c.xml <<'XEOF'
+<exchange>
+  <supplier name="ACME Corp"/>
+  <products>
+    <product code="P-001" name="Laptop" price="1200" unit="pcs"/>
+    <product><code>P-002</code><name>Mouse</name><price>25</price><unit>pcs</unit></product>
+  </products>
+  <clients>
+    <client name="ACME Corp" phone="+998901234567"/>
+    <client name="Globex Ltd" phone="+998902222222"/>
+  </clients>
+  <balances>
+    <balance product="P-001" warehouse="Main" quantity="10" price="100"/>
+    <balance product="P-002" warehouse="Main" quantity="50" price="20"/>
+  </balances>
+</exchange>
+XEOF
+check "1C XML import: 2 products, 2 clients, 2 balances" \
+  bash -c "curl -sf -X POST -H 'Content-Type: application/xml' --data-binary @/tmp/import-1c.xml $IBASE/api/import/1c | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['imported']=={'products':2,'clients':2,'balances':2} and not d['errors'], d\""
+check "1C XML import: stock Laptop 10, Mouse 50" \
+  bash -c "curl -sf $IBASE/api/reports/stock | python3 -c \"import sys,json; by={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert by=={'Laptop':10.0,'Mouse':50.0}, by\""
+cat > /tmp/import-1c.csv <<'XEOF'
+products
+code,name,price,unit
+P-003,Keyboard,45,pcs
+clients
+name,phone
+Initech LLC,+998903333333
+balances
+product,warehouse,quantity,price
+P-003,Main,30,40
+XEOF
+check "1C CSV import: 1 product, 1 client, 1 balance" \
+  bash -c "curl -sf -X POST -H 'Content-Type: text/csv' --data-binary @/tmp/import-1c.csv $IBASE/api/import/1c | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['imported']=={'products':1,'clients':1,'balances':1} and not d['errors'], d\""
+check "1C CSV import: stock Keyboard 30" \
+  bash -c "curl -sf $IBASE/api/reports/stock | python3 -c \"import sys,json; by={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert by['Keyboard']==30.0, by\""
+check "1C duplicate XML re-import is skipped, balances re-post (stock doubles)" \
+  bash -c "curl -sf -X POST -H 'Content-Type: application/xml' --data-binary @/tmp/import-1c.xml $IBASE/api/import/1c | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['imported']['products']==0 and d['skipped']['products']==2 and d['skipped']['clients']==2, d\" && curl -sf $IBASE/api/reports/stock | python3 -c \"import sys,json; by={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert by['Laptop']==20.0 and by['Mouse']==100.0, by\""
+check "1C malformed XML is 400" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/xml' --data-binary '<exchange><products>' $IBASE/api/import/1c)\" = 400"
+check "1C unknown product balance is an errors entry, import still 200" \
+  bash -c "printf 'balances\nproduct,warehouse,quantity,price\nP-999,Main,5,10\n' > /tmp/import-1c-bad.csv && curl -sf -X POST -H 'Content-Type: text/csv' --data-binary @/tmp/import-1c-bad.csv $IBASE/api/import/1c | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['imported']['balances']==0 and len(d['errors'])==1 and 'P-999' in d['errors'][0]['error'], d\""
+check "1C ?section=products CSV imports one section only" \
+  bash -c "printf 'code,name,price,unit\nP-004,Webcam,60,pcs\n' > /tmp/import-1c-sec.csv && curl -sf -X POST -H 'Content-Type: text/csv' --data-binary @/tmp/import-1c-sec.csv '$IBASE/api/import/1c?section=products' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['imported']=={'products':1,'clients':0,'balances':0}, d\""
+check "1C unknown format is 400" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary '{}' '$IBASE/api/import/1c?format=json')\" = 400"
+kill $IMPORT_PID 2>/dev/null || true
+
+echo "== v1.0, block 2: PostgreSQL dual database =="
+# The live-Postgres checks run only when PG_URL points at a running
+# server (e.g. PG_URL=postgres://meta_erp:meta_erp@localhost:5432/meta_erp);
+# CI has no Postgres, so the section is skipped there — the
+# unreachable-server check above still runs everywhere.
+if [ -n "${PG_URL:-}" ] && command -v psql > /dev/null 2>&1; then
+  echo "PostgreSQL smoke run against $PG_URL"
+  PG_SMOKE_URL="${PG_URL%/*}/meta_erp_smoke"
+  psql -w "$PG_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS meta_erp_smoke" -c "CREATE DATABASE meta_erp_smoke" > /dev/null
+  PORT=3025 ./target/debug/meta-erp --db "$PG_SMOKE_URL" --seed schema.yaml > /tmp/pg-test.log 2>&1 &
+  PG_PID=$!
+  sleep 3
+  PGBASE=http://localhost:3025
+  check "PG /health reports the postgres backend" \
+    bash -c "curl -sf $PGBASE/health | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['status']=='ok' and d['db']=='postgres', d\""
+  check "PG seed balances: Laptop 8" \
+    bash -c "curl -sf $PGBASE/api/reports/stock | python3 -c \"import sys,json; by={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert by['Laptop']==8.0, by\""
+  PGPROD=$(curl -sf -X POST $PGBASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-PG","name":"PG Widget","price":10}' | jget "['id']")
+  PGVER=$(curl -sf $PGBASE/api/products/$PGPROD | jget "['_version']")
+  check "PG CRUD: create, read, OCC update, delete" \
+    bash -c "curl -sf $PGBASE/api/products/$PGPROD | grep -q 'PG Widget' && curl -sf -X PUT $PGBASE/api/products/$PGPROD -H 'Content-Type: application/json' -d '{\"price\":11,\"_version\":$PGVER}' | python3 -c \"import sys,json; assert json.load(sys.stdin)['price']==11\" && curl -sf -X DELETE $PGBASE/api/products/$PGPROD | python3 -c \"import sys,json; assert json.load(sys.stdin)['deleted'] is True\" && test \"\$(curl -s -o /dev/null -w '%{http_code}' $PGBASE/api/products/$PGPROD)\" = 404"
+  PGLAP=$(curl -sf $PGBASE/api/products | python3 -c "import sys,json; print([r for r in json.load(sys.stdin) if r['code']=='P-001'][0]['id'])")
+  PGWH=$(curl -sf $PGBASE/api/warehouses | python3 -c "import sys,json; print([r for r in json.load(sys.stdin) if r['name']=='Main'][0]['id'])")
+  PGACME=$(curl -sf $PGBASE/api/clients | python3 -c "import sys,json; print([r for r in json.load(sys.stdin) if r['name']=='ACME Corp'][0]['id'])")
+  PGGLOBEX=$(curl -sf $PGBASE/api/clients | python3 -c "import sys,json; print([r for r in json.load(sys.stdin) if r['name']=='Globex Ltd'][0]['id'])")
+  PGREC=$(curl -sf -X POST $PGBASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$PGWH\",\"supplier\":\"$PGACME\",\"date\":\"2026-01-10T00:00:00Z\",\"lines\":[{\"product\":\"$PGLAP\",\"quantity\":10,\"price\":100}]}" | jget "['id']")
+  PGSALE=$(curl -sf -X POST $PGBASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$PGWH\",\"client\":\"$PGGLOBEX\",\"date\":\"2026-01-15T00:00:00Z\",\"lines\":[{\"product\":\"$PGLAP\",\"quantity\":4,\"price\":1500}]}" | jget "['id']")
+  check "PG receipt posts (dated 2026-01-10)" \
+    bash -c "curl -sf -X POST $PGBASE/api/documents/goods_receipt/$PGREC/post | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted'] is True\""
+  check "PG sale posts (dated 2026-01-15)" \
+    bash -c "curl -sf -X POST $PGBASE/api/documents/sales_invoice/$PGSALE/post | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted'] is True\""
+  check "PG stock after receipt + sale is 14 (8 seed + 10 - 4)" \
+    bash -c "curl -sf $PGBASE/api/reports/stock | python3 -c \"import sys,json; by={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert by['Laptop']==14.0, by\""
+  check "PG stock?as_of=2026-01-12 is 10 (receipt only; seed is dated today)" \
+    bash -c "curl -sf '$PGBASE/api/reports/stock?as_of=2026-01-12' | python3 -c \"import sys,json; by={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert by=={'Laptop':10.0}, by\""
+  check "PG trial balance sums to zero" \
+    bash -c "curl -sf $PGBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['total_debit']==d['total_credit'] and d['total_balance']==0.0 and d['total_debit']>0, d\""
+  check "PG COGS has the sale at revenue 6000" \
+    bash -c "curl -sf $PGBASE/api/reports/cogs | python3 -c \"import sys,json; d=json.load(sys.stdin); rows=[r for r in d['rows'] if r['document_id']=='$PGSALE']; assert len(rows)==1 and rows[0]['revenue']==6000.0, d\""
+  check "PG repost-from reposts all 4 documents, stock stays 14" \
+    bash -c "curl -sf -X POST '$PGBASE/api/system/repost-from?date=2026-01-01' | python3 -c \"import sys,json; assert json.load(sys.stdin)['reposted']==4\" && curl -sf $PGBASE/api/reports/stock | python3 -c \"import sys,json; by={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert by['Laptop']==14.0, by\""
+  check "PG verify-integrity is ok" \
+    bash -c "curl -sf $PGBASE/api/system/verify-integrity | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['ok'] is True and d['checked']>0 and d['broken']==[], d\""
+  check "PG backup job reports the SQLite-only error" \
+    bash -c "curl -sf -X POST $PGBASE/api/jobs/backup/run | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['status']=='error' and 'VACUUM INTO is SQLite-only' in d['output'], d\""
+  check "PG static assets carry immutable cache headers" \
+    bash -c "curl -sI $PGBASE/static/app.css | grep -qi 'cache-control:.*immutable'"
+  kill $PG_PID 2>/dev/null || true
+  psql -w "$PG_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS meta_erp_smoke" > /dev/null
+else
+  echo "PostgreSQL live checks skipped (set PG_URL to a running server to enable them)"
+fi
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

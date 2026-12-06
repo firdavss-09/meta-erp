@@ -15,6 +15,26 @@
 //! admin, cashier / cashier) are created at startup when their roles
 //! exist in the schema — change the passwords after the first login.
 //!
+//! v1.0, block 2 (security):
+//! - Forced admin password change: a freshly created admin row gets
+//!   `must_change_password = 1`. Such a login returns 200
+//!   `{"must_change_password": true, "token": <limited>}` instead of
+//!   a normal token; the limited session may only call
+//!   `POST /api/change-password`, open `GET /ui/change-password` or
+//!   `POST /logout` — everything else is 401 "password change
+//!   required". Existing databases keep `must_change_password = 0`
+//!   (the migration default), so already-running installs are not
+//!   locked out by the upgrade.
+//! - TOTP 2FA (`totp-lite`, RFC 6238, 6 digits, 30 s steps, ±1 step
+//!   window): `POST /api/2fa/setup` returns a base32 secret +
+//!   otpauth:// URL, `POST /api/2fa/verify` enables it, `POST
+//!   /api/2fa/disable` removes it. A login for a 2FA user without a
+//!   valid `totp_code` is 401 `{"error": "totp required",
+//!   "totp_required": true}`.
+//! - `Session` also carries the user's `organization` (for
+//!   row-level security — see `security::apply_row_filter`) and the
+//!   `must_change` flag itself.
+//!
 //! The MCP server (stdio, local) does not use auth: it is a trusted
 //! local channel, like the `sqlite3` CLI on the same machine.
 
@@ -24,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::{
-    extract::{Form, State},
+    extract::{Form, Path, State},
     http::{header, HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     Json,
@@ -35,12 +55,19 @@ use crate::db::AnyPool;
 use crate::api::ApiState;
 use crate::error::ApiError;
 use crate::metadata::Schema;
+use crate::security;
 
 /// One logged-in user.
 #[derive(Debug, Clone)]
 pub struct Session {
     pub username: String,
     pub role: String,
+    /// A limited session: the user must change their password before
+    /// doing anything else (see the middleware below).
+    pub must_change: bool,
+    /// The user's organization, for row-level security. None when the
+    /// column is NULL (pre-existing users, open mode).
+    pub organization: Option<String>,
 }
 
 /// What the middleware established for this request.
@@ -66,6 +93,23 @@ impl Auth {
         match self {
             Auth::Open => None,
             Auth::User(s) => Some(&s.username),
+        }
+    }
+
+    /// The logged-in user's role (None in open mode).
+    pub fn role(&self) -> Option<&str> {
+        match self {
+            Auth::Open => None,
+            Auth::User(s) => Some(&s.role),
+        }
+    }
+
+    /// The logged-in user's organization (None in open mode, or when
+    /// the `_users.organization` column is NULL).
+    pub fn organization(&self) -> Option<&str> {
+        match self {
+            Auth::Open => None,
+            Auth::User(s) => s.organization.as_deref(),
         }
     }
 }
@@ -104,53 +148,88 @@ fn verify_password(hash: &str, password: &str) -> bool {
 }
 
 /// Create a user if the username does not exist yet (idempotent).
+/// Returns true when the row was freshly created, false when the
+/// username already existed (nothing was changed — an upgrade must
+/// never reset an existing user's password, flag or organization).
 pub async fn ensure_user(
     pool: &AnyPool,
     username: &str,
     password: &str,
     role: &str,
-) -> Result<(), ApiError> {
+    organization: Option<&str>,
+) -> Result<bool, ApiError> {
     let hash = hash_password(password)?;
     // Block 2: INSERT OR IGNORE is SQLite-only; PostgreSQL needs
     // ON CONFLICT DO NOTHING (username is UNIQUE in both).
     let sql = match crate::db::backend() {
         crate::db::DbKind::Sqlite => {
-            "INSERT OR IGNORE INTO _users (id, username, password_hash, role) VALUES ($1, $2, $3, $4)"
+            "INSERT OR IGNORE INTO _users (id, username, password_hash, role, organization) VALUES ($1, $2, $3, $4, $5)"
         }
         crate::db::DbKind::Postgres => {
-            "INSERT INTO _users (id, username, password_hash, role) VALUES ($1, $2, $3, $4) ON CONFLICT (username) DO NOTHING"
+            "INSERT INTO _users (id, username, password_hash, role, organization) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (username) DO NOTHING"
         }
     };
-    sqlx::query(sql)
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(username)
-    .bind(hash)
-    .bind(role)
-    .execute(pool)
-    .await?;
-    Ok(())
+    let result = sqlx::query(sql)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(username)
+        .bind(hash)
+        .bind(role)
+        .bind(organization)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Default users for the roles the schema defines: admin/admin and
 /// cashier/cashier. Called at startup (and therefore on `--seed` runs
 /// too). A role that the schema does not define gets no user.
+///
+/// v1.0, block 2: a freshly created admin gets
+/// `must_change_password = 1` (an existing admin row is untouched —
+/// the flag is only set on creation, never on upgrade), and the two
+/// users are seeded with organizations (admin "HQ", cashier
+/// "Branch-1") so row-level security has something to filter on.
+/// The organizations are harmless on schemas without row_filters:
+/// the column is only consulted when a role defines one.
 pub async fn ensure_default_users(pool: &AnyPool, schema: &Schema) -> Result<(), ApiError> {
-    for (username, role) in [("admin", "admin"), ("cashier", "cashier")] {
+    for (username, role, organization) in [
+        ("admin", "admin", "HQ"),
+        ("cashier", "cashier", "Branch-1"),
+    ] {
         if schema.find_role(role).is_some() {
-            ensure_user(pool, username, username, role).await?;
+            let created = ensure_user(pool, username, username, role, Some(organization)).await?;
+            if created && username == "admin" {
+                sqlx::query(
+                    "UPDATE _users SET must_change_password = 1 WHERE username = $1",
+                )
+                .bind(username)
+                .execute(pool)
+                .await?;
+            }
         }
     }
     Ok(())
 }
 
-/// Check a username + password against `_users`. Some(Session) on success.
+/// What a successful password check yields: the session to store,
+/// plus whether TOTP is enabled for this user (the caller then
+/// decides whether a `totp_code` is still required).
+pub struct VerifiedUser {
+    pub session: Session,
+    pub totp_enabled: bool,
+    pub totp_secret: Option<String>,
+}
+
+/// Check a username + password against `_users`.
+/// Some(VerifiedUser) on a password match (TOTP is checked by the
+/// caller, not here — a password match alone is not a login).
 pub async fn verify_login(
     pool: &AnyPool,
     username: &str,
     password: &str,
-) -> Result<Option<Session>, ApiError> {
+) -> Result<Option<VerifiedUser>, ApiError> {
     let row = sqlx::query(
-        "SELECT username, password_hash, role FROM _users WHERE username = $1",
+        "SELECT username, password_hash, role, must_change_password, totp_enabled, totp_secret, organization FROM _users WHERE username = $1",
     )
     .bind(username)
     .fetch_optional(pool)
@@ -162,13 +241,32 @@ pub async fn verify_login(
     let db_user: String = row.try_get("username").unwrap_or_default();
     let hash: String = row.try_get("password_hash").unwrap_or_default();
     let role: String = row.try_get("role").unwrap_or_default();
+    let must_change: i64 = row.try_get("must_change_password").unwrap_or(0);
+    let totp_enabled: i64 = row.try_get("totp_enabled").unwrap_or(0);
+    let totp_secret: Option<String> = row.try_get("totp_secret").ok().flatten();
+    let organization: Option<String> = row.try_get("organization").ok().flatten();
     if verify_password(&hash, password) {
-        Ok(Some(Session {
-            username: db_user,
-            role,
+        Ok(Some(VerifiedUser {
+            session: Session {
+                username: db_user,
+                role,
+                must_change: must_change != 0,
+                organization,
+            },
+            totp_enabled: totp_enabled != 0,
+            totp_secret,
         }))
     } else {
         Ok(None)
+    }
+}
+
+/// Drop every session belonging to a user (used after a password
+/// change / reset: the old tokens must stop working at once, and a
+/// limited session must not survive the change that resolves it).
+fn drop_user_sessions(state: &ApiState, username: &str) {
+    if let Ok(mut sessions) = state.sessions.lock() {
+        sessions.retain(|_, s| s.username != username);
     }
 }
 
@@ -228,6 +326,8 @@ fn login_html(error: Option<&str>) -> String {
          <input type=\"text\" name=\"username\" autofocus required></label>\
          <label class=\"field\" style=\"margin-top: 12px;\"><span>Password</span>\
          <input type=\"password\" name=\"password\" required></label>\
+         <label class=\"field\" style=\"margin-top: 12px;\"><span>Two-factor code (if enabled)</span>\
+         <input type=\"text\" name=\"totp_code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" placeholder=\"123456\"></label>\
          <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">Log in</button></div>\
          </form></div></body></html>"
     )
@@ -238,27 +338,64 @@ pub async fn login_page() -> Html<String> {
     Html(login_html(None))
 }
 
+/// Store a session and build the 302 response that carries it as a
+/// cookie. Used by the form login (both the normal and the
+/// must-change redirect).
+fn login_redirect_response(token: &str, target: &str) -> Response {
+    let mut response = Redirect::to(target).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie(token)
+            .parse()
+            .unwrap_or_else(|_| header::HeaderValue::from_static("")),
+    );
+    response
+}
+
 /// POST /login (form) — verify, set the session cookie, go to `/`.
+/// A user who must change their password gets a LIMITED session and
+/// is sent to `/ui/change-password` instead; a 2FA user must also
+/// supply a valid `totp_code` in the form.
 pub async fn login_form(
     State(state): State<ApiState>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let username = form.get("username").map(|s| s.as_str()).unwrap_or("");
     let password = form.get("password").map(|s| s.as_str()).unwrap_or("");
+    let totp_code = form.get("totp_code").map(|s| s.as_str()).unwrap_or("");
     match verify_login(&state.pool, username, password).await {
-        Ok(Some(session)) => {
+        Ok(Some(verified)) => {
+            // Forced password change comes first: the limited session
+            // may only open the change-password page (TOTP is set up
+            // after the password, so it is not gated here).
+            if verified.session.must_change {
+                let token = new_token();
+                if let Ok(mut sessions) = state.sessions.lock() {
+                    sessions.insert(token.clone(), verified.session);
+                }
+                return login_redirect_response(&token, "/ui/change-password");
+            }
+            if verified.totp_enabled {
+                let ok = verified
+                    .totp_secret
+                    .as_deref()
+                    .map(|s| security::totp_code_valid(s, totp_code))
+                    .unwrap_or(false);
+                if !ok {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Html(login_html(Some(
+                            "Two-factor code required or invalid.",
+                        ))),
+                    )
+                        .into_response();
+                }
+            }
             let token = new_token();
             if let Ok(mut sessions) = state.sessions.lock() {
-                sessions.insert(token.clone(), session);
+                sessions.insert(token.clone(), verified.session);
             }
-            let mut response = Redirect::to("/").into_response();
-            response.headers_mut().insert(
-                header::SET_COOKIE,
-                session_cookie(&token)
-                    .parse()
-                    .unwrap_or_else(|_| header::HeaderValue::from_static("")),
-            );
-            response
+            login_redirect_response(&token, "/")
         }
         Ok(None) => (
             StatusCode::UNAUTHORIZED,
@@ -273,11 +410,18 @@ pub async fn login_form(
     }
 }
 
-/// POST /api/login — JSON {username, password} -> {token, username, role}.
+/// POST /api/login — JSON {username, password[, totp_code]}.
+/// Normal login -> {token, username, role}. A user who must change
+/// their password gets 200 {"must_change_password": true, "token":
+/// <limited>} instead — no normal token is issued. A 2FA user
+/// without a valid totp_code gets 401 {"error": "totp required",
+/// "totp_required": true}. (Returns a plain Response rather than
+/// Result<Json, ApiError> because the TOTP 401 carries the extra
+/// `totp_required` flag, which ApiError cannot express.)
 pub async fn login_api(
     State(state): State<ApiState>,
     Json(body): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Response {
     let username = body
         .get("username")
         .and_then(|v| v.as_str())
@@ -286,22 +430,66 @@ pub async fn login_api(
         .get("password")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    match verify_login(&state.pool, username, password).await? {
-        Some(session) => {
+    let totp_code = body
+        .get("totp_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let verified = match verify_login(&state.pool, username, password).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match verified {
+        Some(verified) => {
+            if verified.session.must_change {
+                let token = new_token();
+                if let Ok(mut sessions) = state.sessions.lock() {
+                    sessions.insert(token.clone(), verified.session);
+                }
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "must_change_password": true,
+                        "token": token,
+                    })),
+                )
+                    .into_response();
+            }
+            if verified.totp_enabled {
+                let ok = verified
+                    .totp_secret
+                    .as_deref()
+                    .map(|s| security::totp_code_valid(s, totp_code))
+                    .unwrap_or(false);
+                if !ok {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "error": "totp required",
+                            "totp_required": true,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
             let token = new_token();
             if let Ok(mut sessions) = state.sessions.lock() {
-                sessions.insert(token.clone(), session.clone());
+                sessions.insert(token.clone(), verified.session.clone());
             }
-            Ok(Json(json!({
-                "token": token,
-                "username": session.username,
-                "role": session.role,
-            })))
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "token": token,
+                    "username": verified.session.username,
+                    "role": verified.session.role,
+                })),
+            )
+                .into_response()
         }
-        None => Err(ApiError {
-            status: StatusCode::UNAUTHORIZED,
-            message: "invalid username or password".to_string(),
-        }),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid username or password" })),
+        )
+            .into_response(),
     }
 }
 
@@ -323,6 +511,285 @@ pub async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Respon
 }
 
 // ---------------------------------------------------------------------------
+// v1.0, block 2 — forced password change + TOTP 2FA + admin reset.
+// Route lines for the coordinator (main.rs, auth routes block):
+//   .route("/ui/change-password", get(auth::change_password_page))
+//   .route("/api/change-password", post(auth::change_password_api))
+//   .route("/api/users/{username}/reset-password", post(auth::reset_password_api))
+//   .route("/api/2fa/setup", post(auth::twofa_setup))
+//   .route("/api/2fa/verify", post(auth::twofa_verify))
+//   .route("/api/2fa/disable", post(auth::twofa_disable))
+// ---------------------------------------------------------------------------
+
+/// Minimum new-password length for change + reset (an 8-character
+/// floor; Argon2 does the rest).
+const MIN_PASSWORD_LEN: usize = 8;
+
+/// GET /ui/change-password — the forced-change form. The middleware
+/// lets a LIMITED session open this page (and nothing else); the
+/// form POSTs JSON to /api/change-password and sends the user back
+/// to /login on success, where they sign in with the new password.
+pub async fn change_password_page() -> Html<String> {
+    Html(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Change password — meta-erp</title>\
+         <link rel=\"stylesheet\" href=\"/static/app.css\"></head>\
+         <body style=\"display: flex; align-items: center; justify-content: center; min-height: 100vh;\">\
+         <div class=\"card\" style=\"width: 100%; max-width: 360px;\">\
+         <h1 style=\"font-size: 20px; font-weight: 700; margin: 0 0 4px;\">Change your password</h1>\
+         <p class=\"small muted\" style=\"margin: 0 0 20px;\">Your administrator requires a new password before you can continue. At least 8 characters.</p>\
+         <p class=\"alert alert-error\" id=\"err\" style=\"display: none;\"></p>\
+         <form id=\"pw-form\">\
+         <label class=\"field\"><span>Current password</span>\
+         <input type=\"password\" name=\"old_password\" autofocus required></label>\
+         <label class=\"field\" style=\"margin-top: 12px;\"><span>New password</span>\
+         <input type=\"password\" name=\"new_password\" required></label>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">Change password</button></div>\
+         </form>\
+         <script>\
+         document.getElementById('pw-form').addEventListener('submit', async (e) => {\
+           e.preventDefault();\
+           const f = new FormData(e.target);\
+           const r = await fetch('/api/change-password', { method: 'POST', headers: {'Content-Type': 'application/json'},\
+             body: JSON.stringify({ old_password: f.get('old_password'), new_password: f.get('new_password') }) });\
+           if (r.ok) { window.location = '/login'; }\
+           else { const d = await r.json().catch(() => ({})); const el = document.getElementById('err');\
+             el.textContent = d.error || 'Change failed.'; el.style.display = 'block'; }\
+         });\
+         </script></div></body></html>"
+            .to_string(),
+    )
+}
+
+/// POST /api/change-password {old_password, new_password} — works
+/// with a LIMITED or a normal session. Verifies the current
+/// password, requires >= 8 characters for the new one, Argon2-hashes
+/// it, clears `must_change_password`, and drops every session of
+/// the user (the caller signs in again with the new password).
+pub async fn change_password_api(
+    State(state): State<ApiState>,
+    axum::extract::Extension(auth): axum::extract::Extension<Auth>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(username) = auth.username().map(|s| s.to_string()) else {
+        return Err(ApiError::bad_request(
+            "password change is unavailable in open mode (no users exist)",
+        ));
+    };
+    let old_password = body
+        .get("old_password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let new_password = body
+        .get("new_password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if new_password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(ApiError::bad_request(
+            "new password must be at least 8 characters",
+        ));
+    }
+    let row = sqlx::query("SELECT password_hash FROM _users WHERE username = $1")
+        .bind(&username)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found(format!("user '{}' not found", username)));
+    };
+    use sqlx::Row;
+    let hash: String = row.try_get("password_hash").unwrap_or_default();
+    if !verify_password(&hash, old_password) {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "current password is incorrect".to_string(),
+        });
+    }
+    let new_hash = hash_password(new_password)?;
+    sqlx::query(
+        "UPDATE _users SET password_hash = $1, must_change_password = 0 WHERE username = $2",
+    )
+    .bind(new_hash)
+    .bind(&username)
+    .execute(&state.pool)
+    .await?;
+    drop_user_sessions(&state, &username);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /api/users/{username}/reset-password {new_password} — admin
+/// only (the middleware maps it to ("users", "reset"), which only
+/// admin `*`/`*` has; the check below is belt and braces). Sets the
+/// hash and forces a change at next login
+/// (`must_change_password = 1`), and drops the user's sessions.
+pub async fn reset_password_api(
+    State(state): State<ApiState>,
+    axum::extract::Extension(auth): axum::extract::Extension<Auth>,
+    Path(username): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !auth.can(&state.schema_snapshot(), "users", "reset") {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: "forbidden: this role cannot do that".to_string(),
+        });
+    }
+    let new_password = body
+        .get("new_password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if new_password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(ApiError::bad_request(
+            "new password must be at least 8 characters",
+        ));
+    }
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT username FROM _users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&state.pool)
+            .await?;
+    if exists.is_none() {
+        return Err(ApiError::not_found(format!("user '{}' not found", username)));
+    }
+    let new_hash = hash_password(new_password)?;
+    sqlx::query(
+        "UPDATE _users SET password_hash = $1, must_change_password = 1 WHERE username = $2",
+    )
+    .bind(new_hash)
+    .bind(&username)
+    .execute(&state.pool)
+    .await?;
+    drop_user_sessions(&state, &username);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 20 random bytes for a TOTP secret. Choice of entropy source:
+/// `/dev/urandom` first (always present on the Linux hosts this
+/// binary runs on); if it cannot be read, fall back to two v4 UUIDs
+/// (32 random bytes, first 20 used) — the same source the Argon2
+/// salt code uses, because `OsRng` is unavailable in this codebase
+/// (rand_core `getrandom` feature not enabled, see AGENTS.md).
+fn generate_totp_secret() -> String {
+    let mut bytes = [0u8; 20];
+    let read = (|| -> std::io::Result<()> {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)
+    })();
+    if read.is_err() {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        bytes[..16].copy_from_slice(a.as_bytes());
+        bytes[16..].copy_from_slice(&b.as_bytes()[..4]);
+    }
+    security::base32_encode(&bytes)
+}
+
+/// POST /api/2fa/setup (authenticated) — generate a fresh secret,
+/// store it, return it with the otpauth:// URL for the authenticator
+/// app. Does NOT enable 2FA yet: `POST /api/2fa/verify` with a code
+/// from the new secret does that. Re-running setup replaces the
+/// secret (verify again before relying on it).
+pub async fn twofa_setup(
+    State(state): State<ApiState>,
+    axum::extract::Extension(auth): axum::extract::Extension<Auth>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(username) = auth.username().map(|s| s.to_string()) else {
+        return Err(ApiError::bad_request(
+            "two-factor setup is unavailable in open mode (no users exist)",
+        ));
+    };
+    let secret = generate_totp_secret();
+    let result = sqlx::query("UPDATE _users SET totp_secret = $1 WHERE username = $2")
+        .bind(&secret)
+        .bind(&username)
+        .execute(&state.pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::not_found(format!("user '{}' not found", username)));
+    }
+    Ok(Json(json!({
+        "secret": secret,
+        "otpauth_url": format!(
+            "otpauth://totp/meta-erp:{}?secret={}&issuer=meta-erp",
+            username, secret
+        ),
+    })))
+}
+
+/// POST /api/2fa/verify {code} — verify a code against the stored
+/// secret (±1 step window); on success set `totp_enabled = 1`.
+pub async fn twofa_verify(
+    State(state): State<ApiState>,
+    axum::extract::Extension(auth): axum::extract::Extension<Auth>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(username) = auth.username().map(|s| s.to_string()) else {
+        return Err(ApiError::bad_request(
+            "two-factor verify is unavailable in open mode (no users exist)",
+        ));
+    };
+    let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let secret: Option<Option<String>> =
+        sqlx::query_scalar("SELECT totp_secret FROM _users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some(Some(secret)) = secret else {
+        return Err(ApiError::bad_request(
+            "two-factor authentication is not set up — call /api/2fa/setup first",
+        ));
+    };
+    if !security::totp_code_valid(&secret, code) {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "invalid totp code".to_string(),
+        });
+    }
+    sqlx::query("UPDATE _users SET totp_enabled = 1 WHERE username = $1")
+        .bind(&username)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /api/2fa/disable {password} — verify the password, then
+/// clear the secret and the flag. A wrong password is 401.
+pub async fn twofa_disable(
+    State(state): State<ApiState>,
+    axum::extract::Extension(auth): axum::extract::Extension<Auth>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(username) = auth.username().map(|s| s.to_string()) else {
+        return Err(ApiError::bad_request(
+            "two-factor disable is unavailable in open mode (no users exist)",
+        ));
+    };
+    let password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let row = sqlx::query("SELECT password_hash FROM _users WHERE username = $1")
+        .bind(&username)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found(format!("user '{}' not found", username)));
+    };
+    use sqlx::Row;
+    let hash: String = row.try_get("password_hash").unwrap_or_default();
+    if !verify_password(&hash, password) {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "invalid username or password".to_string(),
+        });
+    }
+    sqlx::query("UPDATE _users SET totp_secret = NULL, totp_enabled = 0 WHERE username = $1")
+        .bind(&username)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
 // The middleware: one place where every /api/* and /ui/* request is
 // authenticated and authorized.
 // ---------------------------------------------------------------------------
@@ -338,6 +805,19 @@ fn required_permission(
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
         ["api", "schema"] => None,
+        // v1.0, block 2 (security): password change + 2FA are "any
+        // logged-in user" (the handlers enforce ownership via the
+        // session); the reset endpoint is admin-only ("users",
+        // "reset" — only admin `*`/`*` has it). The change-password
+        // page is open to any logged-in user — the middleware's
+        // limited-session gate (below) is what keeps a must-change
+        // user from wandering elsewhere.
+        ["api", "change-password"] if *method == Method::POST => None,
+        ["api", "2fa", _] => None,
+        ["api", "users", _, "reset-password"] if *method == Method::POST => {
+            Some(("users".to_string(), "reset".to_string()))
+        }
+        ["ui", "change-password"] => None,
         // Visual Configurator (v1.0, block 1): editing the business
         // model is admin-only — entity "configurator", read/update.
         // (In open mode — no roles: — everything is allowed anyway.)
@@ -542,7 +1022,10 @@ pub async fn auth_middleware(
     // Public paths: health, the login form + its submit, the API login,
     // and logout. They need no session. /static/* is public too: the
     // login page itself loads app.css from there (step 10.0).
+    // /metrics is public as well (v1.0, block 2 — Prometheus scrapes
+    // it without credentials, like /health).
     if path == "/health"
+        || path == "/metrics"
         || path == "/login"
         || path == "/api/login"
         || path == "/logout"
@@ -572,6 +1055,11 @@ pub async fn auth_middleware(
     if path == "/" {
         return match session {
             Some(s) => {
+                // A limited session never sees the app shell — it goes
+                // straight to the change-password page.
+                if s.must_change {
+                    return Redirect::to("/ui/change-password").into_response();
+                }
                 req.extensions_mut().insert(Auth::User(s));
                 next.run(req).await
             }
@@ -582,6 +1070,34 @@ pub async fn auth_middleware(
     let Some(session) = session else {
         return auth_required(&path);
     };
+    // v1.0, block 2: a LIMITED session (must_change_password) may
+    // only change its password, open the change-password page, or
+    // log out. Everything else is 401 "password change required"
+    // (JSON for /api, an HTML page with a link for /ui) until the
+    // password is changed — the change handler drops the session, so
+    // the user signs in again with the new password afterwards.
+    if session.must_change {
+        let allowed = (method == Method::POST && path == "/api/change-password")
+            || (method == Method::GET && path == "/ui/change-password")
+            || (method == Method::POST && path == "/logout");
+        if !allowed {
+            if path.starts_with("/api/") {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "password change required" })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::UNAUTHORIZED,
+                Html(
+                    "<p class=\"p-4 text-sm\">You must change your password first. Please <a class=\"text-blue-600 underline\" href=\"/ui/change-password\">change your password</a>.</p>"
+                        .to_string(),
+                ),
+            )
+                .into_response();
+        }
+    }
     let auth = Auth::User(session);
     if let Some((entity, action)) = required_permission(&state.schema_snapshot(), &path, &method) {
         if !auth.can(&state.schema_snapshot(), &entity, &action) {

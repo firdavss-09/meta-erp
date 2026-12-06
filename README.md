@@ -310,6 +310,47 @@ invoice page: title, header fields, line fields and footer
 (`?template=` picks one; the first template for the document is the
 default, otherwise the plain layout).
 
+## Enterprise platform (v1.0.0 — Block 2)
+
+The second block of the v1.0.0 Enterprise build. **275 end-to-end
+checks** in `smoke-test.sh`, all passing (13 of them are
+live-PostgreSQL checks that run only when `PG_URL` is set in the
+environment; without a Postgres server the suite is 262).
+
+**Dual database: SQLite + PostgreSQL** — one engine, two backends,
+via `sqlx::Any`. Start with `--db postgres://user:pass@localhost:5432/db`
+(or `DATABASE_URL`); the default stays `sqlite:data.db`. All SQL uses
+numbered `$1…$N` placeholders (PostgreSQL requires them; SQLite
+accepts them). Postgres tables carry a `seq BIGSERIAL` column instead
+of `rowid`, and startup creates per-register and audit indexes
+automatically. Static assets are served with immutable cache headers.
+See [`docs/POSTGRES.md`](docs/POSTGRES.md) for the setup. The backup
+job is SQLite-only — on Postgres it records a clean error telling
+you to use `pg_dump`.
+
+**1C import** — `POST /api/import/1c` takes 1C exchange data as XML
+or CSV (products, counterparties, balances) and posts the balances as
+real goods receipts, so stock, FIFO and the ledger are written exactly
+as for hand-entered documents. Duplicates are skipped and counted;
+unknown products or warehouses land in `errors` without aborting the
+import. **Measured benchmark (this VM, release build): 1,000,000
+products in 66.73 s (14,986 rows/s); 100 parallel stock-report
+requests p50 1.28 s, p95 2.37 s.** Full numbers in
+[`BENCHMARKS.md`](BENCHMARKS.md); the runner is `benches/bench-1m.sh`.
+
+**Enterprise security & observability** — a freshly created admin
+must change the password at first login (limited token,
+`POST /api/change-password`, min 8 chars; admins can reset any user
+with `POST /api/users/{username}/reset-password`); TOTP two-factor
+auth (`/api/2fa/setup|verify|disable`); row-level security
+(`row_filters` on `$user.organization` — list, get-by-id and CSV
+export) and field-level security (`hidden_fields` — e.g. hide
+`cost_price` from cashiers) declared per role in `schema.yaml`; MCP
+token auth (`--mcp-token`) and read-only mode (`--mcp-readonly`);
+`GET /health` and Prometheus `GET /metrics`. Property tests
+(`cargo test`, proptest) cover FIFO exactness and Decimal invariants.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## Production hardening (v0.3.0)
 
 **SQLite tuning & auto-migration** — on connect the engine sets
@@ -551,13 +592,21 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 | `POST /api/configurator/schema` | Replace the whole schema (`{"yaml": ...}`) — validated, saved, hot-reloaded |
 | `POST /api/configurator/catalog\|document\|enum\|field\|template` | Add one schema item (JSON or form) |
 | `DELETE /api/configurator/{kind}/{name}` | Remove a catalog, document, enum or template from the schema |
+| `POST /api/import/1c` | 1C exchange import (XML/CSV: catalogs, counterparties, balances) — `?format=xml\|csv`, `?section=products\|clients\|balances`, `?supplier=` |
 | `POST /api/system/repost-from?date=<ISO8601>` | Recompute every posted document from that date on (unpost → post, chronological) |
 | `GET /api/system/verify-integrity` | Recompute the hash chains: `{ok, checked, legacy, broken}` |
 | `GET /api/outbox` | The outbox rows, newest first |
 | `POST /api/outbox/deliver` | Run one webhook delivery pass now (`{delivered, failed, pending}`) |
 | `GET /api/registers/{name}/latest?{dimension}={value}` | Newest record of an information register for the filter |
 | `GET /api/schema` | The loaded metadata as JSON |
-| `POST /api/login` | Log in: `{"username", "password"}` → `{token, username, role}` |
+| `POST /api/login` | Log in: `{"username", "password"}` → `{token, username, role}` (a fresh admin's first login returns `must_change_password: true` + a limited token; TOTP users need `totp_code`) |
+| `POST /api/change-password` | Change your own password (`{"old_password", "new_password"}` — min 8 chars); the only call a limited first-login token may make |
+| `POST /api/users/{username}/reset-password` | Admin resets a user's password (re-arms the forced password change) |
+| `POST /api/2fa/setup` | Start TOTP 2FA → `{secret, otpauth_url}` |
+| `POST /api/2fa/verify` | Enable TOTP with a code (`{"code"}`) |
+| `POST /api/2fa/disable` | Disable TOTP (`{"password"}`) |
+| `GET /health` | `{status, db, version}` |
+| `GET /metrics` | Prometheus text: `meta_erp_uptime_seconds`, `meta_erp_info{version}`, `meta_erp_db_backend{backend}` |
 | `GET /api/jobs` | Scheduled jobs with each job's latest run |
 | `POST /api/jobs/{name}/run` | Run a job now (200 with `{job, status, output, run}`) |
 | `GET /ui/dashboard` | Dashboard (counts + stock cards) |
@@ -569,8 +618,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (185 checks) — must pass
-cargo build --release        # ~8.6 MB binary
+./smoke-test.sh              # full end-to-end suite (275 checks) — must pass
+cargo build --release        # ~9.9 MB binary
 ```
 
 The rules for adding a new business module (Cash, Payroll, CRM) live in
