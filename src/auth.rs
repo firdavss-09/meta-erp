@@ -870,6 +870,9 @@ fn required_permission(
         // nothing without the underlying post/unpost permissions).
         ["api", "system", "repost-from"] if *method == Method::POST => None,
         ["api", "system", "verify-integrity"] if *method == Method::GET => None,
+        // v1.0, block 3: anomaly detector — any logged-in user may
+        // read it, like the integrity check.
+        ["api", "system", "anomalies"] if *method == Method::GET => None,
         ["api", "registers", name, "latest"] => Some((name.to_string(), "read".to_string())),
         ["api", "audit", entity, _] if *method == Method::GET => {
             Some((entity.to_string(), "read".to_string()))
@@ -897,6 +900,24 @@ fn required_permission(
             if *method == Method::POST =>
         {
             Some((target.to_string(), "create".to_string()))
+        }
+        // v1.0, block 3: proposing needs the document's create
+        // permission (the payload is validated like a create, just
+        // not written until approval).
+        ["api", "documents", doc, "propose"] if *method == Method::POST => {
+            Some((doc.to_string(), "create".to_string()))
+        }
+        // v1.0, block 3: AI approval queue — reviewing needs the
+        // synthetic "approval" read; deciding needs "approval"
+        // decide (admin-only unless a role grants it).
+        ["api", "approval", "queue"] if *method == Method::GET => {
+            Some(("approval".to_string(), "read".to_string()))
+        }
+        ["api", "approval", _, "approve"] if *method == Method::POST => {
+            Some(("approval".to_string(), "decide".to_string()))
+        }
+        ["api", "approval", _, "reject"] if *method == Method::POST => {
+            Some(("approval".to_string(), "decide".to_string()))
         }
         ["api", "reports", "batches"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
@@ -928,6 +949,11 @@ fn required_permission(
         // Step 10.2 + 10.3: integrity page, outbox, print invoice.
         ["ui", "system", "verify"] => None,
         ["ui", "outbox"] => None,
+        // v1.0, block 3: approval queue page (covered by the generic
+        // ["ui", entity] arm below too, but listed for clarity).
+        ["ui", "approval"] if *method == Method::GET => {
+            Some(("approval".to_string(), "read".to_string()))
+        }
         ["ui", "documents", doc, _, "print"] if *method == Method::GET => {
             Some((doc.to_string(), "read".to_string()))
         }

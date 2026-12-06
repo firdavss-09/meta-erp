@@ -1,4 +1,6 @@
+mod anomaly;
 mod api;
+mod approval;
 mod auth;
 mod based_on;
 mod configurator;
@@ -304,6 +306,12 @@ async fn main() -> anyhow::Result<()> {
         // Step 9.2: chronological re-posting. Step 9.3: integrity check.
         .route("/api/system/repost-from", post(api::repost_from))
         .route("/api/system/verify-integrity", get(api::verify_integrity))
+        // v1.0, block 3: AI approval queue + anomaly detector.
+        .route("/api/documents/{doc}/propose", post(approval::propose_document))
+        .route("/api/approval/queue", get(approval::list_queue))
+        .route("/api/approval/{id}/approve", post(approval::approve_queue))
+        .route("/api/approval/{id}/reject", post(approval::reject_queue))
+        .route("/api/system/anomalies", get(anomaly::anomalies))
         // Step 8.4: the transactional outbox.
         .route("/api/outbox", get(api::list_outbox))
         .route("/api/outbox/deliver", post(api::deliver_outbox_now))
@@ -352,6 +360,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/ui/system/verify", get(ui::verify_fragment))
         .route("/ui/outbox", get(ui::outbox_fragment))
+        // v1.0, block 3: AI approval queue page.
+        .route("/ui/approval", get(ui::approval_fragment))
         .route(
             "/ui/documents/{doc}/{id}/print",
             get(ui::print_invoice),

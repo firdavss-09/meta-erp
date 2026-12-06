@@ -1217,6 +1217,33 @@ else
   echo "PostgreSQL live checks skipped (set PG_URL to a running server to enable them)"
 fi
 
+echo "== v1.0, block 3: AI approval queue + anomaly detector (main server) =="
+APP_SALE_COUNT_BEFORE=$(curl -sf $BASE/api/sales_invoice | python3 -c "import sys,json; print(len(json.load(sys.stdin)))")
+check "approval: propose a valid invoice -> 201 pending, nothing written" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/propose -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$MOUSE\",\"quantity\":1,\"price\":40}]}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['status']=='pending' and d['queue_id'], d\" && test \"\$(curl -sf $BASE/api/sales_invoice | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))')\" = \"$APP_SALE_COUNT_BEFORE\""
+APP_QID=$(curl -sf $BASE/api/approval/queue | python3 -c "import sys,json; print([r for r in json.load(sys.stdin) if r['status']=='pending'][0]['id'])")
+check "approval: propose with a bad enum is 400" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/documents/sales_invoice/propose -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"payment_method\":\"gold\",\"lines\":[{\"product\":\"$MOUSE\",\"quantity\":1,\"price\":40}]}')\" = 400"
+check "approval: approve creates the document as a draft" \
+  bash -c "curl -sf -X POST $BASE/api/approval/$APP_QID/approve | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['posted'] == 0, d\""
+check "approval: re-approve is 409" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/approval/$APP_QID/approve)\" = 409"
+check "approval: propose a second invoice, reject it, nothing written" \
+  bash -c "curl -sf -X POST $BASE/api/documents/sales_invoice/propose -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$MOUSE\",\"quantity\":1,\"price\":40}]}' > /dev/null && test \"\$(curl -sf $BASE/api/sales_invoice | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))')\" = \"$((APP_SALE_COUNT_BEFORE + 1))\""
+APP_QID2=$(curl -sf $BASE/api/approval/queue | python3 -c "import sys,json; print([r for r in json.load(sys.stdin) if r['status']=='pending'][0]['id'])")
+check "approval: reject marks rejected, re-reject is 409" \
+  bash -c "curl -sf -X POST $BASE/api/approval/$APP_QID2/reject -H 'Content-Type: application/json' -d '{\"reason\":\"price looks wrong\"}' | python3 -c \"import sys,json; assert json.load(sys.stdin)['status']=='rejected'\" && test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/approval/$APP_QID2/reject -H 'Content-Type: application/json' -d '{}')\" = 409"
+check "approval: queue lists both decided rows" \
+  bash -c "curl -sf $BASE/api/approval/queue | python3 -c \"import sys,json; rows=json.load(sys.stdin); by={r['id']: r['status'] for r in rows}; assert by['$APP_QID']=='approved' and by['$APP_QID2']=='rejected', by\""
+check "approval: UI page loads with the queue" \
+  bash -c "curl -sf $BASE/ui/approval | grep -qi 'approval'"
+APP_ZERO=$(curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$MOUSE\",\"quantity\":1,\"price\":0}]}" | jget "['id']")
+curl -sf -X POST $BASE/api/documents/sales_invoice/$APP_ZERO/post > /dev/null
+check "anomalies: a posted zero-total invoice is flagged" \
+  bash -c "curl -sf $BASE/api/system/anomalies | python3 -c \"import sys,json; d=json.load(sys.stdin); assert any(a['kind']=='zero_total' and a.get('document')=='sales_invoice:$APP_ZERO' for a in d['anomalies']), d\""
+check "anomalies: endpoint returns checked + anomalies array" \
+  bash -c "curl -sf $BASE/api/system/anomalies | python3 -c \"import sys,json; d=json.load(sys.stdin); assert isinstance(d['checked'], int) and isinstance(d['anomalies'], list), d\""
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 test "$FAIL" = 0
