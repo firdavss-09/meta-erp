@@ -1,0 +1,7 @@
+description: "Dart client for the meta-erp REST API — zero-dependency (dart:io HttpClient)."
+environment:
+  sdk: ^3.0.0
+name: meta_erp
+version: 1.0.0
+dev_dependencies:
+  test: ^1.32.0
