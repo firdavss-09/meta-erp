@@ -15,6 +15,7 @@ mod jobs;
 mod mcp;
 mod metadata;
 mod metrics;
+mod openapi;
 mod outbox;
 mod payroll;
 mod plugins;
