@@ -61,23 +61,63 @@ impl ApiState {
 
 pub async fn list_entities(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
-    let rows = db::list_rows(&state.pool, &entity).await?;
+    // v1.0, block 2 (security): row-level security — a role with a
+    // row filter on this entity only lists its own rows (an extra
+    // WHERE condition, not a post-filter); field-level security —
+    // hidden fields are stripped from every row before it leaves.
+    let mut rows = match crate::auth::security::apply_row_filter(
+        &schema,
+        auth.role().unwrap_or(""),
+        &entity.name,
+        auth.organization(),
+    ) {
+        Some((column, value)) => list_rows_filtered(&state.pool, &entity, &column, &value).await?,
+        None => db::list_rows(&state.pool, &entity).await?,
+    };
+    for row in &mut rows {
+        crate::auth::security::strip_hidden_fields(&schema, auth.role(), &entity.name, row);
+    }
     Ok(Json(JsonValue::Array(rows)))
+}
+
+/// List rows with one extra WHERE condition (`"column" = value`).
+/// The column comes from a schema-validated row filter (see
+/// metadata::validate_schema), so it is a trusted identifier and
+/// quoting it is safe; the value is always a bound parameter.
+async fn list_rows_filtered(
+    pool: &SqlitePool,
+    entity: &crate::metadata::EntityDef,
+    column: &str,
+    value: &str,
+) -> Result<Vec<JsonValue>, ApiError> {
+    let sql = format!("SELECT * FROM {} WHERE \"{}\" = ?", entity.table(), column);
+    let rows = sqlx::query(&sql).bind(value).fetch_all(pool).await?;
+    Ok(rows.iter().map(db::row_to_json).collect())
 }
 
 pub async fn get_entity(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
     let mut row = db::get_row(&state.pool, &entity, &id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+    // v1.0, block 2 (security): hidden fields are stripped from the
+    // row. NOTE — the row filter is NOT applied to get-by-id (only
+    // to lists, per the block-2 scope): a user who guesses an id can
+    // read a row outside their organization. Deliberate, documented
+    // gap — see security.rs.
+    crate::auth::security::strip_hidden_fields(&schema, auth.role(), &entity.name, &mut row);
     if entity.kind == EntityKind::Document {
         let lines = db::get_lines(&state.pool, &entity, &id).await?;
         if let JsonValue::Object(map) = &mut row {

@@ -236,6 +236,27 @@ pub async fn init_from_schema(pool: &SqlitePool, schema: &Schema) -> anyhow::Res
     )
     .execute(pool)
     .await?;
+    // v1.0, block 2 (security): forced password change on first login
+    // (admin only, set at creation), TOTP 2FA, and the user's
+    // organization for row-level security. Old databases gain the
+    // columns with safe defaults: no forced change, no 2FA, no org.
+    ensure_columns(
+        pool,
+        "_users",
+        &[
+            (
+                "must_change_password",
+                "must_change_password INTEGER NOT NULL DEFAULT 0".to_string(),
+            ),
+            ("totp_secret", "totp_secret TEXT".to_string()),
+            (
+                "totp_enabled",
+                "totp_enabled INTEGER NOT NULL DEFAULT 0".to_string(),
+            ),
+            ("organization", "organization TEXT".to_string()),
+        ],
+    )
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _job_runs (
            id TEXT PRIMARY KEY,
