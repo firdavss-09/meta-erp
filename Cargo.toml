@@ -61,6 +61,19 @@ sha2 = "0.10"
 # interpreter — plugins run sandboxed, with a fuel limit per call.
 wasmi = "2"
 
+# 1C import (v1.0, block 2): XML (1C's native exchange format) and CSV.
+quick-xml = "0.38"
+csv = "1"
+
+# 2FA TOTP (v1.0, block 2): RFC 6238 one-time codes for login.
+# totp-lite is pure Rust (HMAC-SHA1); the secret is shown to the user
+# as an otpauth:// URL — no QR-code dependency.
+totp-lite = "2"
+
+[dev-dependencies]
+# Property tests (v1.0, block 2): FIFO costing + Decimal invariants.
+proptest = "1"
+
 [profile.release]
 # Small single binary (~20 MB target)
 opt-level = "z"
