@@ -190,6 +190,14 @@ pub async fn menu(
         "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/outbox\" hx-target=\"#content\">{}Webhook outbox</a>",
         icon("send")
     ));
+    // v1.0, block 3: AI approval queue — only shown to roles that
+    // may read it (open mode: everyone).
+    if auth.can(schema, "approval", "read") {
+        system.push_str(&format!(
+            "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/approval\" hx-target=\"#content\">{}Approval queue</a>",
+            icon("check")
+        ));
+    }
     // Visual Configurator (v1.0, block 1): edit the business model.
     system.push_str(&format!(
         "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/configurator\" hx-target=\"#content\">{}Configurator</a>",
@@ -254,6 +262,7 @@ pub async fn menu(
         }));
     }
     commands.push(serde_json::json!({"group": "System", "title": "Webhook Outbox", "hint": "Events", "kind": "nav", "url": "/ui/outbox", "icon": icon("send")}));
+    commands.push(serde_json::json!({"group": "System", "title": "Approval Queue", "hint": "AI proposals", "kind": "nav", "url": "/ui/approval", "icon": icon("check")}));
     commands.push(serde_json::json!({"group": "System", "title": "Configurator", "hint": "Edit the business model", "kind": "nav", "url": "/ui/configurator", "icon": icon("settings")}));
     commands.push(serde_json::json!({"group": "Jobs", "title": "Scheduled Jobs", "hint": "Runs", "kind": "nav", "url": "/ui/jobs", "icon": icon("clock")}));
     out.push_str(&format!(
@@ -1592,6 +1601,105 @@ pub async fn outbox_fragment(State(state): State<ApiState>) -> Html<String> {
         }
         Err(e) => err_html(&e.message),
     }
+}
+
+/// GET /ui/approval — the AI approval queue (v1.0, block 3):
+/// every AI-proposed document, pending and decided, with Approve /
+/// Reject buttons for the pending ones. The buttons POST JSON to
+/// the API endpoints (`/api/approval/{id}/approve|reject`) and
+/// refresh this fragment with htmx.ajax — the same pattern the
+/// report designer uses for its JSON API calls (stock htmx posts
+/// form-encoded bodies, which the JSON API does not accept).
+pub async fn approval_fragment(State(state): State<ApiState>) -> Html<String> {
+    match approval_inner(&state).await {
+        Ok(html) => Html(html),
+        Err(e) => err_html(&e.message),
+    }
+}
+
+async fn approval_inner(state: &ApiState) -> Result<String, ApiError> {
+    let rows = crate::approval::list_queue_rows(&state.pool).await?;
+    let mut s = String::from("<h1 class=\"page-title\">AI approval queue</h1><p class=\"page-sub\">Documents proposed by AI wait here until a human approves them — nothing reaches the database before approval, and an approved document is created as a draft, never auto-posted.</p><div class=\"search-scope\">");
+    s.push_str(&toolbar_html(None));
+    s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Document</th><th>Proposed by</th><th>Status</th><th>Proposed</th><th>Payload</th><th>Decision</th></tr></thead><tbody>");
+    if rows.is_empty() {
+        s.push_str("<tr class=\"empty-row\"><td colspan=\"6\">Queue is empty — an AI client proposes documents via POST /api/documents/{doc}/propose.</td></tr>");
+    }
+    for row in &rows {
+        let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let doc = row.get("document").and_then(|v| v.as_str()).unwrap_or("?");
+        let by = row.get("proposed_by").and_then(|v| v.as_str()).unwrap_or("—");
+        let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+        let created = row.get("created_at").and_then(|v| v.as_str()).unwrap_or("?");
+        let payload = row.get("payload").cloned().unwrap_or(JsonValue::Null);
+        let payload_text = serde_json::to_string(&payload).unwrap_or_default();
+        let payload_short = if payload_text.len() > 160 {
+            format!("{}…", &payload_text[..160])
+        } else {
+            payload_text
+        };
+        let badge = match status {
+            "pending" => "<span class=\"badge badge-warning\">pending</span>",
+            "approved" => "<span class=\"badge badge-success\">approved</span>",
+            _ => "<span class=\"badge badge-danger\">rejected</span>",
+        };
+        let decision = match status {
+            "pending" => format!(
+                "<div style=\"display: flex; gap: 6px; align-items: center; flex-wrap: wrap;\">\
+                 <button class=\"btn btn-sm btn-primary\" type=\"button\" onclick=\"metaApproveQueue('{}');\">{} Approve</button>\
+                 <input type=\"text\" id=\"reject-reason-{}\" placeholder=\"Rejection reason\" autocomplete=\"off\" style=\"max-width: 180px;\">\
+                 <button class=\"btn btn-sm\" type=\"button\" onclick=\"metaRejectQueue('{}');\">Reject</button>\
+                 </div>",
+                esc(id),
+                icon("check"),
+                esc(id),
+                esc(id)
+            ),
+            _ => {
+                let reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let decided = row.get("decided_at").and_then(|v| v.as_str()).unwrap_or("");
+                if reason.is_empty() {
+                    esc(decided)
+                } else {
+                    format!("{} — {}", esc(decided), esc(reason))
+                }
+            }
+        };
+        s.push_str(&format!(
+            "<tr><td style=\"font-weight: 600;\">{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"small hash\" style=\"max-width: 320px; overflow-wrap: anywhere;\">{}</td><td>{}</td></tr>",
+            esc(doc), esc(by), badge, esc(created), esc(&payload_short), decision
+        ));
+    }
+    s.push_str("</tbody></table></div></div>");
+    s.push_str("<p id=\"approval-status\" class=\"small muted\"></p>");
+    s.push_str(
+        "<script>\
+         window.metaApproveQueue = function (id) {\
+           var status = document.getElementById('approval-status');\
+           fetch('/api/approval/' + encodeURIComponent(id) + '/approve', { method: 'POST' })\
+             .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })\
+             .then(function (res) {\
+               if (!res.ok) { if (status) status.textContent = 'Approve failed: ' + (res.d.error || 'unknown error'); return; }\
+               htmx.ajax('GET', '/ui/approval', { target: '#content', swap: 'innerHTML' });\
+             });\
+         };\
+         window.metaRejectQueue = function (id) {\
+           var status = document.getElementById('approval-status');\
+           var el = document.getElementById('reject-reason-' + id);\
+           var reason = el ? el.value.trim() : '';\
+           fetch('/api/approval/' + encodeURIComponent(id) + '/reject', {\
+             method: 'POST', headers: { 'Content-Type': 'application/json' },\
+             body: JSON.stringify({ reason: reason })\
+           })\
+             .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })\
+             .then(function (res) {\
+               if (!res.ok) { if (status) status.textContent = 'Reject failed: ' + (res.d.error || 'unknown error'); return; }\
+               htmx.ajax('GET', '/ui/approval', { target: '#content', swap: 'innerHTML' });\
+             });\
+         };\
+         </script>",
+    );
+    Ok(s)
 }
 
 /// Resolve a reference-field value (an id) to its display name.

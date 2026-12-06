@@ -184,7 +184,11 @@ pub async fn create_entity(
     }
 }
 
-async fn create_in_tx(
+/// The shared insert path for a create (v1.0, block 3): the AI
+/// Approval Queue's approve step calls this directly, so an approved
+/// proposal is inserted by exactly the same code as an API create
+/// (same coerce + enum validation, same lines, same audit row).
+pub(crate) async fn create_in_tx(
     state: &ApiState,
     tx: &mut db::Tx<'_>,
     entity: &crate::metadata::EntityDef,
