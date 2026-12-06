@@ -2,11 +2,11 @@
 
 # meta-erp
 
-### A ~8.6 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
+### A ~10.1 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
-[![Binary](https://img.shields.io/badge/binary-4.5%20MB-blue.svg)](#quickstart)
+[![Binary](https://img.shields.io/badge/binary-10.1%20MB-blue.svg)](#quickstart)
 [![CI](https://github.com/firdavss-09/meta-erp/actions/workflows/ci.yml/badge.svg)](https://github.com/firdavss-09/meta-erp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/firdavss-09/meta-erp)](https://github.com/firdavss-09/meta-erp/releases)
 
@@ -55,7 +55,7 @@ cargo run -- --seed
 |  | 1C:Enterprise | Odoo | Heavy ERPs | **meta-erp** |
 |---|---|---|---|---|
 | Setup | Server + DB + licenses | Server + PostgreSQL + Docker | Weeks of consultants | **One binary, `./meta-erp --seed`** |
-| Size | Hundreds of MB | Hundreds of MB | GBs | **~8.6 MB** |
+| Size | Hundreds of MB | Hundreds of MB | GBs | **~10.1 MB** |
 | License | Proprietary, expensive | Open Core (paid modules) | Proprietary | **MIT** |
 | Business logic | Built-in language | Python modules | Custom code | **YAML metadata + Rhai scripts** |
 | Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file** |
@@ -351,6 +351,57 @@ token auth (`--mcp-token`) and read-only mode (`--mcp-readonly`);
 (`cargo test`, proptest) cover FIFO exactness and Decimal invariants.
 See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+## Enterprise platform (v1.0.0 — Block 3)
+
+The third block of the v1.0.0 Enterprise build. **304 end-to-end
+checks** in `smoke-test.sh`, all passing (13 of them are
+live-PostgreSQL checks that run only when `PG_URL` is set in the
+environment; without a Postgres server the suite is 291).
+
+**Uzbekistan localization** — `examples/uz-enterprise/` is a complete
+Uzbek trading company: BHMS chart of accounts, products with MXIK/IKPU
+and marking codes, clients with STIR/MFO/bank account, and QQS (VAT)
+12% booked by the posting scripts (sale: Dr 1010 / Cr 4010 net +
+Dr 1010 / Cr 6410 QQS; receipt: Dr 2910 / Cr 6010 net + Dr 4410 /
+Cr 6010 input QQS). ESF documents are generated as Faktura.uz JSON
+and soliq.uz XML (`src/esf.rs`) with an unsigned E-imzo detached
+PKCS#7 block — real signing needs the signer's ERI key via the
+E-imzo plugin/DSS and cannot be done server-side. Payment webhooks
+are public (the provider signature is the auth): Click MD5
+(`POST /api/payments/click`), Payme JSON-RPC 2.0 with Basic auth
+(`POST /api/payments/payme`), Uzum HMAC-SHA256
+(`POST /api/payments/uzum`), all recorded in a `_payments` ledger;
+`GET /api/payments/bank-client` exports the ledger in 1CClientBankExchange
+format, and `src/bank_client.rs` parses that format back. The UI is
+translated into Uzbek Latin, Uzbek Cyrillic, Russian and English
+(`locales/*.json`, 45 keys each) with a language selector in the
+shell that sets a `lang` cookie.
+
+**Ready config packs** — `configs/` ships six runnable business
+configs, each with `schema.yaml` + `scripts/` + `README.md`:
+Trade+Warehouse, Accounting (BHMS-style chart, QQS-aware invoices),
+Payroll (timesheet, salary with PIT 12% + INPS 0.1% + employer
+social tax 12%, vacation with 2.3 days/month accrual), CRM (leads,
+deals, sales funnel), Production (BOM + production orders) and
+Offline POS (barcode products, cash sales, 40-column text receipts
+via `src/receipt.rs`). Payroll math lives in `src/payroll.rs`
+(pure Decimal functions + unit tests); the Rhai salary script mirrors
+the same formulas. Posting a document that returns no movements now
+works in schemas without a stock register (ledger-only / record-only
+documents); movement maps use the literal `product` key whatever the
+stock dimension is named.
+
+**AI Approval Queue & anomaly detector** — AI-created documents are
+proposed first, not written: `POST /api/documents/{doc}/propose`
+validates the payload exactly like a create (same errors, zero rows
+written) and queues it; `GET /api/approval/queue` lists pending and
+decided proposals; `POST /api/approval/{id}/approve` writes the
+document as a draft, `POST /api/approval/{id}/reject` discards it
+(re-deciding is 409). `GET /api/system/anomalies` scans the ledger
+for accounting errors: unbalanced trial balance, posted zero-total
+documents, duplicate documents, and line prices far from the price
+history. See [`docs/approval-anomalies.md`](docs/approval-anomalies.md).
+
 ## Production hardening (v0.3.0)
 
 **SQLite tuning & auto-migration** — on connect the engine sets
@@ -500,7 +551,7 @@ increments `attempts`, records `last_error` and retries with backoff
   cashier/cashier) and `examples/webhook-shop` (sales and receipts
   posted to two webhook URLs).
 - **Demo data** — `--seed` fills an empty database with a small shop.
-- **Tiny** — ~8.6 MB single release binary, no system dependencies.
+- **Tiny** — ~10.1 MB single release binary, no system dependencies.
 
 ## AI & MCP Integration
 
@@ -593,6 +644,15 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 | `POST /api/configurator/catalog\|document\|enum\|field\|template` | Add one schema item (JSON or form) |
 | `DELETE /api/configurator/{kind}/{name}` | Remove a catalog, document, enum or template from the schema |
 | `POST /api/import/1c` | 1C exchange import (XML/CSV: catalogs, counterparties, balances) — `?format=xml\|csv`, `?section=products\|clients\|balances`, `?supplier=` |
+| `POST /api/documents/{doc}/propose` | Propose an AI-created document for approval (validated, nothing written) — `{queue_id, status: "pending"}` |
+| `GET /api/approval/queue` | The approval queue, pending + decided, newest first |
+| `POST /api/approval/{id}/approve` | Approve: writes the document as a draft (201) |
+| `POST /api/approval/{id}/reject` | Reject with an optional `{reason}` (nothing written) |
+| `GET /api/system/anomalies` | Accounting-error detector: `{checked, anomalies: [{kind, severity, document?, detail}]}` |
+| `POST /api/payments/click` | Click SHOP API webhook (MD5 signature) — prepare + complete |
+| `POST /api/payments/payme` | Payme Merchant API webhook (JSON-RPC 2.0, Basic auth) |
+| `POST /api/payments/uzum` | Uzum webhook (HMAC-SHA256 over the raw body) |
+| `GET /api/payments/bank-client` | Bank-Client 1C-format export of the `_payments` ledger (`?from=&to=`) |
 | `POST /api/system/repost-from?date=<ISO8601>` | Recompute every posted document from that date on (unpost → post, chronological) |
 | `GET /api/system/verify-integrity` | Recompute the hash chains: `{ok, checked, legacy, broken}` |
 | `GET /api/outbox` | The outbox rows, newest first |
@@ -618,8 +678,8 @@ See [`examples/README.md`](examples/README.md) for the full walkthroughs.
 cargo run                    # web UI on http://localhost:3000
 cargo run -- --seed          # ...with demo data
 ./meta-erp --mcp             # MCP server over stdio
-./smoke-test.sh              # full end-to-end suite (275 checks) — must pass
-cargo build --release        # ~9.9 MB binary
+./smoke-test.sh              # full end-to-end suite (304 checks) — must pass
+cargo build --release        # ~10.1 MB binary
 ```
 
 The rules for adding a new business module (Cash, Payroll, CRM) live in

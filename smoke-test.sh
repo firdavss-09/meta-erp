@@ -371,7 +371,7 @@ check "trial balance is back to the seed values after unpost" \
 check "UI trial balance page shows the accounts and totals" \
   bash -c "curl -sf $LBASE/ui/reports/trial-balance | grep -q '1010' && curl -sf $LBASE/ui/reports/trial-balance | grep -q 'Cash' && curl -sf $LBASE/ui/reports/trial-balance | grep -q 'Total'"
 check "UI menu has a Trial balance link" \
-  bash -c "curl -sf $LBASE/ui/menu | grep -q 'Trial balance'"
+  bash -c "curl -sf $LBASE/ui/menu | grep -q 'ui/reports/trial-balance'"
 kill $LEDGER_PID 2>/dev/null || true
 # post_entry validation: a temp config whose sales script uses a bad
 # account, then a bad amount. The server re-reads the script on every
@@ -758,7 +758,7 @@ check "v1.0: cashier cannot use the configurator (403, admin-only)" \
 check "v1.0: admin reads the configurator schema" \
   bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/configurator/schema | python3 -c \"import sys,json; d=json.load(sys.stdin); assert 'yaml' in d and d['schema']['catalogs'], d\""
 check "GET /login shows the login page" \
-  bash -c "curl -sf $RBASE/login | grep -q 'Sign in to continue'"
+  bash -c "curl -sf $RBASE/login | grep -q 'action=\"/login\"' && curl -sf $RBASE/login | grep -q 'name=\"password\"'"
 
 echo "== step 7.4: scheduled jobs =="
 check "admin GET /api/jobs lists backup + low_stock_check" \
@@ -884,11 +884,11 @@ check "app.css serves the strict palette (white + #2563EB accent)" \
 check "vendored uPlot JS + CSS serve offline" \
   bash -c "curl -sf $BASE/static/vendor/uplot.min.js | grep -q 'uPlot' && curl -sf $BASE/static/vendor/uplot.min.css | grep -q '.uplot'"
 check "sidebar groups + SVG icons, zero emoji" \
-  bash -c "curl -sf $BASE/ui/menu | grep -q 'System &amp; Integrity' && curl -sf $BASE/ui/menu | grep -q 'stroke-width=\"1.5\"' && ! curl -sf $BASE/ui/menu | grep -q '📊' && ! curl -sf $BASE/ui/menu | grep -q '🚀'"
+  bash -c "curl -sf $BASE/ui/menu | grep -q 'ui/system/verify' && curl -sf $BASE/ui/menu | grep -q 'stroke-width=\"1.5\"' && ! curl -sf $BASE/ui/menu | grep -q '📊' && ! curl -sf $BASE/ui/menu | grep -q '🚀'"
 check "command palette: overlay + Ctrl+K + command list" \
   bash -c "curl -sf $BASE/ | grep -q 'palette-overlay' && curl -sf $BASE/ | grep -q 'Ctrl K' && curl -sf $BASE/ui/menu | grep -q 'META_COMMANDS' && curl -sf $BASE/ui/menu | grep -q 'Verify Integrity'"
 check "dashboard has charts + integrity badge" \
-  bash -c "curl -sf $BASE/ui/dashboard | grep -q 'chart-stock' && curl -sf $BASE/ui/dashboard | grep -q 'chart-cogs' && curl -sf $BASE/ui/dashboard | grep -q 'Verify Ledger Integrity' && curl -sf $BASE/ui/dashboard | grep -q '__metaInitDashboard'"
+  bash -c "curl -sf $BASE/ui/dashboard | grep -q 'chart-stock' && curl -sf $BASE/ui/dashboard | grep -q 'chart-cogs' && curl -sf $BASE/ui/dashboard | grep -q 'api/system/verify-integrity' && curl -sf $BASE/ui/dashboard | grep -q '__metaInitDashboard'"
 check "integrity page shows the SHA-256 verdict" \
   bash -c "curl -sf $BASE/ui/system/verify | grep -q 'SHA-256 Chain Verified'"
 check "COGS report page renders FIFO rows" \
@@ -1302,6 +1302,8 @@ if mode == "click":
     assert code == 200 and d.get("error") == 0, (code, d)
     print("click ok")
 elif mode == "payme":
+    import time
+    now_ms = int(time.time() * 1000)
     def call(body, auth=True):
         h = {"Content-Type": "application/json"}
         if auth: h["Authorization"] = "Basic " + base64.b64encode(b"Paycom:testkey").decode()
@@ -1316,11 +1318,11 @@ elif mode == "payme":
                     "params": {"account": {"order_id": sale}, "amount": 26880}}, auth=False)
     assert code == 401, (code, d)
     code, d = call({"jsonrpc": "2.0", "id": 4, "method": "CreateTransaction",
-                    "params": {"id": "payme-tx-1", "time": 1765000000000,
+                    "params": {"id": "payme-tx-1", "time": now_ms,
                                "account": {"order_id": sale}, "amount": 26880}})
     assert code == 200 and d.get("result", {}).get("state") == 1, (code, d)
     code, d = call({"jsonrpc": "2.0", "id": 5, "method": "PerformTransaction",
-                    "params": {"id": "payme-tx-1", "time": 1765000001000}})
+                    "params": {"id": "payme-tx-1", "time": now_ms + 1000}})
     assert code == 200 and d.get("result", {}).get("state") == 2, (code, d)
     print("payme ok")
 elif mode == "uzum":
@@ -1347,6 +1349,102 @@ check "uz: Uzum webhook — valid HMAC ok, bad HMAC 403" \
 check "uz: Bank-Client export lists the completed payments" \
   bash -c "curl -sf '$UZBASE/api/payments/bank-client?from=2026-01-01&to=2026-12-31' | grep -q '1CClientBankExchange' && curl -sf '$UZBASE/api/payments/bank-client?from=2026-01-01&to=2026-12-31' | grep -q '1001'"
 kill $UZ_PID 2>/dev/null || true
+
+echo "== v1.0, block 3: ready config packs (configs/, temp servers) =="
+# trade-warehouse (seeded): receipt + sale on top of the seed data.
+rm -f /tmp/pack-trade.db
+DATABASE_URL=sqlite:/tmp/pack-trade.db PORT=3036 ./target/debug/meta-erp configs/trade-warehouse/schema.yaml --seed > /tmp/pack-trade.log 2>&1 &
+PK_PID=$!
+sleep 3
+TBASE=http://localhost:3036
+check "pack trade-warehouse: seed balances Laptop 8 in Main" \
+  bash -c "curl -sf $TBASE/api/reports/stock | python3 -c \"import sys,json; rows={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert rows['Laptop']==8.0, rows\""
+T_MOUSE=$(curl -sf $TBASE/api/products | python3 -c "import sys,json; print([p['id'] for p in json.load(sys.stdin) if p['name']=='Mouse'][0])")
+T_WH=$(curl -sf $TBASE/api/warehouses | python3 -c "import sys,json; print([w['id'] for w in json.load(sys.stdin) if w['name']=='Main'][0])")
+T_CL=$(curl -sf $TBASE/api/clients | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['id'])")
+T_REC=$(curl -sf -X POST $TBASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$T_WH\",\"supplier\":\"$T_CL\",\"lines\":[{\"product\":\"$T_MOUSE\",\"quantity\":10,\"price\":25}]}" | jget "['id']")
+curl -sf -X POST $TBASE/api/documents/goods_receipt/$T_REC/post > /dev/null
+check "pack trade-warehouse: receipt posts, Mouse stock 25 -> 35" \
+  bash -c "curl -sf $TBASE/api/reports/stock | python3 -c \"import sys,json; rows={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert rows['Mouse']==35.0, rows\""
+kill $PK_PID 2>/dev/null || true
+# accounting: QQS-aware sale, 1,120,000 VAT-inclusive (120,000 QQS inside).
+rm -f /tmp/pack-acct.db
+DATABASE_URL=sqlite:/tmp/pack-acct.db PORT=3037 ./target/debug/meta-erp configs/accounting/schema.yaml > /tmp/pack-acct.log 2>&1 &
+PK_PID=$!
+sleep 2
+ABASE=http://localhost:3037
+A_CL=$(curl -sf -X POST $ABASE/api/counterparties -H 'Content-Type: application/json' -d '{"name":"ACME Corp","phone":"+998 90 111 11 11","tin":"123456789"}' | jget "['id']")
+A_INV=$(curl -sf -X POST $ABASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"client\":\"$A_CL\",\"lines\":[{\"description\":\"Consulting\",\"amount\":1120000,\"vat_amount\":120000}]}" | jget "['id']")
+curl -sf -X POST $ABASE/api/documents/sales_invoice/$A_INV/post > /dev/null
+check "pack accounting: sale splits QQS — 4010 Dr 1120000, 9010 Cr 1000000, 6410 Cr 120000" \
+  bash -c "curl -sf $ABASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['4010']['debit']==1120000.0 and a['9010']['credit']==1000000.0 and a['6410']['credit']==120000.0 and d['total_balance']==0, a\""
+kill $PK_PID 2>/dev/null || true
+# payroll: timesheet (record-only) + salary 5,000,000 -> PIT 600,000, INPS 5,000, net 4,395,000.
+rm -f /tmp/pack-pay.db
+DATABASE_URL=sqlite:/tmp/pack-pay.db PORT=3038 ./target/debug/meta-erp configs/payroll/schema.yaml > /tmp/pack-pay.log 2>&1 &
+PK_PID=$!
+sleep 2
+PBASE=http://localhost:3038
+P_DEPT=$(curl -sf -X POST $PBASE/api/departments -H 'Content-Type: application/json' -d '{"name":"Sales"}' | jget "['id']")
+P_EMP=$(curl -sf -X POST $PBASE/api/employees -H 'Content-Type: application/json' -d "{\"name\":\"Ali Valiyev\",\"department\":\"$P_DEPT\",\"position\":\"Manager\",\"salary_type\":\"monthly\",\"base_rate\":5000000,\"hire_date\":\"2025-01-15\"}" | jget "['id']")
+P_TS=$(curl -sf -X POST $PBASE/api/timesheet -H 'Content-Type: application/json' -d "{\"employee\":\"$P_EMP\",\"month\":\"2026-12\",\"lines\":[{\"work_date\":\"2026-12-01\",\"hours\":8,\"day_type\":\"worked\"}]}" | jget "['id']")
+curl -sf -X POST $PBASE/api/documents/timesheet/$P_TS/post > /dev/null
+check "pack payroll: timesheet posts as record-only" \
+  bash -c "curl -sf $PBASE/api/timesheet/$P_TS | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted']==1\""
+P_SAL=$(curl -sf -X POST $PBASE/api/salary -H 'Content-Type: application/json' -d "{\"employee\":\"$P_EMP\",\"month\":\"2026-12\",\"lines\":[{\"earning_type\":\"base\",\"amount\":5000000}]}" | jget "['id']")
+curl -sf -X POST $PBASE/api/documents/salary/$P_SAL/post > /dev/null
+check "pack payroll: salary 5,000,000 -> 6710 Cr 5,000,000 / Dr 605,000, 6410 Cr 600,000" \
+  bash -c "curl -sf $PBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['6710']['credit']==5000000.0 and a['6710']['debit']==605000.0 and a['6410']['credit']==600000.0 and d['total_balance']==0, a\""
+kill $PK_PID 2>/dev/null || true
+# crm: won deal 5,000,000 -> sales funnel report.
+rm -f /tmp/pack-crm.db
+DATABASE_URL=sqlite:/tmp/pack-crm.db PORT=3039 ./target/debug/meta-erp configs/crm/schema.yaml > /tmp/pack-crm.log 2>&1 &
+PK_PID=$!
+sleep 2
+CBASE=http://localhost:3039
+C_LEAD=$(curl -sf -X POST $CBASE/api/leads -H 'Content-Type: application/json' -d '{"name":"Dilnoza Karimova","phone":"+998 90 444 44 44","email":"d@example.com","source":"website","status":"new"}' | jget "['id']")
+C_CL=$(curl -sf -X POST $CBASE/api/clients -H 'Content-Type: application/json' -d '{"name":"ACME Corp","phone":"+998 90 111 11 11","email":"info@acme.example"}' | jget "['id']")
+C_DEAL=$(curl -sf -X POST $CBASE/api/deal -H 'Content-Type: application/json' -d "{\"client\":\"$C_CL\",\"lead\":\"$C_LEAD\",\"stage\":\"won\",\"amount\":5000000,\"close_date\":\"2026-12-07\"}" | jget "['id']")
+curl -sf -X POST $CBASE/api/documents/deal/$C_DEAL/post > /dev/null
+check "pack crm: won deal posts (record-only) and the funnel shows 5,000,000 won" \
+  bash -c "curl -sf $CBASE/api/deal/$C_DEAL | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted']==1\" && curl -sf $CBASE/api/reports/custom/sales_funnel | python3 -c \"import sys,json; rows=json.load(sys.stdin)['rows']; assert any(r.get('stage')=='won' and r.get('m_0')==5000000 for r in rows), rows\""
+kill $PK_PID 2>/dev/null || true
+# production: 100 planks in, 5 chairs out (50 planks consumed).
+rm -f /tmp/pack-prod.db
+DATABASE_URL=sqlite:/tmp/pack-prod.db PORT=3040 ./target/debug/meta-erp configs/production/schema.yaml > /tmp/pack-prod.log 2>&1 &
+PK_PID=$!
+sleep 2
+DBASE=http://localhost:3040
+D_WH=$(curl -sf -X POST $DBASE/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Main"}' | jget "['id']")
+D_PLANK=$(curl -sf -X POST $DBASE/api/items -H 'Content-Type: application/json' -d '{"code":"M-PLANK","name":"Wood plank","kind":"material","unit":"pcs","price":50000}' | jget "['id']")
+D_CHAIR=$(curl -sf -X POST $DBASE/api/items -H 'Content-Type: application/json' -d '{"code":"F-CHAIR","name":"Wooden chair","kind":"finished_good","unit":"pcs","price":400000}' | jget "['id']")
+D_REC=$(curl -sf -X POST $DBASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$D_WH\",\"supplier\":\"Timber LLC\",\"lines\":[{\"item\":\"$D_PLANK\",\"quantity\":100,\"price\":50000}]}" | jget "['id']")
+curl -sf -X POST $DBASE/api/documents/goods_receipt/$D_REC/post > /dev/null
+D_BOM=$(curl -sf -X POST $DBASE/api/bill_of_materials -H 'Content-Type: application/json' -d "{\"product\":\"$D_CHAIR\",\"lines\":[{\"material\":\"$D_PLANK\",\"quantity\":10}]}" | jget "['id']")
+curl -sf -X POST $DBASE/api/documents/bill_of_materials/$D_BOM/post > /dev/null
+D_PO=$(curl -sf -X POST $DBASE/api/production_order -H 'Content-Type: application/json' -d "{\"warehouse\":\"$D_WH\",\"product\":\"$D_CHAIR\",\"output_quantity\":5,\"lines\":[{\"material\":\"$D_PLANK\",\"quantity\":50}]}" | jget "['id']")
+curl -sf -X POST $DBASE/api/documents/production_order/$D_PO/post > /dev/null
+check "pack production: 5 chairs produced — 50 planks left, 5 chairs in stock" \
+  bash -c "curl -sf $DBASE/api/reports/stock | python3 -c \"import sys,json; rows={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert rows['Wood plank']==50.0 and rows['Wooden chair']==5.0, rows\""
+kill $PK_PID 2>/dev/null || true
+# pos-offline: barcode product, receipt 10 in, cash sale 1 out.
+rm -f /tmp/pack-pos.db
+DATABASE_URL=sqlite:/tmp/pack-pos.db PORT=3041 ./target/debug/meta-erp configs/pos-offline/schema.yaml > /tmp/pack-pos.log 2>&1 &
+PK_PID=$!
+sleep 2
+OBASE=http://localhost:3041
+O_WH=$(curl -sf -X POST $OBASE/api/warehouses -H 'Content-Type: application/json' -d '{"name":"Shop"}' | jget "['id']")
+O_CASH=$(curl -sf -X POST $OBASE/api/cashiers -H 'Content-Type: application/json' -d '{"name":"Nodira"}' | jget "['id']")
+O_PROD=$(curl -sf -X POST $OBASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-001","name":"Laptop","price":1200,"barcode":"4780001234567"}' | jget "['id']")
+check "pack pos-offline: barcode lookup finds the product" \
+  bash -c "curl -sf $OBASE/api/products | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert any(r.get('barcode')=='4780001234567' for r in rows), rows\""
+O_REC=$(curl -sf -X POST $OBASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$O_WH\",\"supplier\":\"Supplier LLC\",\"lines\":[{\"product\":\"$O_PROD\",\"quantity\":10,\"price\":1200}]}" | jget "['id']")
+curl -sf -X POST $OBASE/api/documents/goods_receipt/$O_REC/post > /dev/null
+O_SALE=$(curl -sf -X POST $OBASE/api/cash_sale -H 'Content-Type: application/json' -d "{\"warehouse\":\"$O_WH\",\"cashier\":\"$O_CASH\",\"payment_method\":\"cash\",\"lines\":[{\"product\":\"$O_PROD\",\"quantity\":1,\"price\":1200}]}" | jget "['id']")
+curl -sf -X POST $OBASE/api/documents/cash_sale/$O_SALE/post > /dev/null
+check "pack pos-offline: cash sale posts, stock 10 -> 9" \
+  bash -c "curl -sf $OBASE/api/reports/stock | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert len(rows)==1 and rows[0]['balance']==9.0, rows\""
+kill $PK_PID 2>/dev/null || true
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

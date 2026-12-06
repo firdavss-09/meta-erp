@@ -12,8 +12,8 @@ first try and one that compiles but corrupts stock.
 cargo run                          # web UI on http://localhost:3000 (schema.yaml + sqlite:data.db)
 cargo run examples/retail-shop/schema.yaml   # run a different config (scripts live next to the schema)
 ./meta-erp --mcp                   # MCP server over stdio (JSON-RPC 2.0) for AI clients
-./smoke-test.sh                    # full end-to-end suite (275 checks) — MUST pass after every change
-cargo build --release              # release binary (~9.9 MB)
+./smoke-test.sh                    # full end-to-end suite (304 checks) — MUST pass after every change
+cargo build --release              # release binary (~10.1 MB)
 ```
 
 `DATABASE_URL=sqlite:other.db` overrides the database file.
@@ -26,6 +26,18 @@ cargo build --release              # release binary (~9.9 MB)
 | `src/metadata.rs` | Schema structs, `resolve_entity` (case-insensitive), `stock_register`, costing + reports |
 | `src/db.rs` | Pool (+ PRAGMAs, step 8.1), `init_from_schema` (+ migrations), generic CRUD, `row_to_json`, `stock_report`, `trial_balance`, `audit_log`, `decimal_json`, `chain_hash`, `custom_report` — dual DB since v1.0 block 2 (`sqlx::Any`, `DbKind`, `rowid_expr`, `bind_decimal`, `placeholder`) |
 | `src/import_1c.rs` | 1C exchange import (v1.0, block 2): `POST /api/import/1c`, XML/CSV |
+| `src/uz_tax.rs` | Uzbekistan tax helpers (v1.0, block 3): exact Decimal QQS 12%, MXIK/STIR/PINFL/MFO + marking-code validation |
+| `src/esf.rs` | ESF documents (v1.0, block 3): Faktura.uz JSON + soliq.uz XML + unsigned E-imzo block |
+| `src/uz_payments.rs` | Uzbekistan payment webhooks (v1.0, block 3): Click (MD5), Payme (JSON-RPC 2.0), Uzum (HMAC-SHA256), `_payments` ledger, Bank-Client export |
+| `src/bank_client.rs` | Bank-Client 1C-format export + import parser (v1.0, block 3) |
+| `src/i18n.rs` + `locales/*.json` | i18n (v1.0, block 3): 45 keys × 4 languages (uz-latn, uz-cyrl, ru, en), `lang` cookie |
+| `src/payroll.rs` | Payroll math (v1.0, block 3): pure Decimal salary/vacation, PIT 12% + INPS 0.1% + social tax 12% |
+| `src/receipt.rs` | Offline POS receipt (v1.0, block 3): 40-column `receipt_text` + `find_by_barcode` |
+| `src/approval.rs` | AI Approval Queue (v1.0, block 3): propose / queue / approve / reject |
+| `src/anomaly.rs` | Anomaly detector (v1.0, block 3): `GET /api/system/anomalies` |
+| `examples/uz-enterprise/` | Uzbekistan example config (v1.0, block 3): BHMS chart, QQS 12%, MXIK/IKPU |
+| `configs/` | Six ready config packs (v1.0, block 3): trade-warehouse, accounting, payroll, crm, production, pos-offline |
+| `docs/approval-anomalies.md` | Approval queue + anomaly detector design (v1.0, block 3) |
 | `src/security.rs` | Enterprise security helpers (v1.0, block 2): RLS `apply_row_filter`, FLS `strip_hidden_fields` / `hidden_fields_for`, TOTP primitives |
 | `src/metrics.rs` | Observability (v1.0, block 2): `GET /health` + Prometheus `GET /metrics` |
 | `tests/property_tests.rs` | proptest property tests (v1.0, block 2): FIFO exactness + Decimal invariants |
@@ -847,3 +859,155 @@ full-table read by design, not a missing index.
   `max_connections(1)` (every `:memory:` connection is a different
   empty database) + `install_default_drivers()`. Run with `cargo test`.
 - **CONTRIBUTING.md** is the contributor guide.
+
+## Uzbekistan localization (v1.0, block 3)
+
+`examples/uz-enterprise/` + `src/uz_tax.rs` + `src/esf.rs` +
+`src/uz_payments.rs` + `src/bank_client.rs` + `src/i18n.rs`.
+
+- **Example config:** BHMS chart (1010 Kassa, 2910 Tovarlar, 4010
+  revenue, 6410 budget payments, 4410 input QQS), products with
+  `mxik`/`ikpu`/`marking_code`/`barcode`, clients with STIR/MFO/bank
+  account. QQS is 12% on net prices: a sale books Dr 1010 / Cr 4010
+  (net) + Dr 1010 / Cr 6410 (QQS); a receipt books Dr 2910 / Cr 6010
+  (net) + Dr 4410 / Cr 6010 (input QQS). **Chart note:** the codes
+  are the pre-2025 BHMS working chart; NAS No. 21 (2025) renumbered
+  accounts — a company adopting the 2025 chart must remap codes in
+  `schema.yaml` and `scripts/*.rhai`.
+- **Tax helpers (`uz_tax.rs`):** exact Decimal QQS (12% of net,
+  gross from net); MXIK is a format check only (17 digits, hierarchy
+  — no checksum digit exists; real validity needs a
+  tasnif.soliq.uz registry lookup); marking codes check the format +
+  the GTIN-14 mod-10 check digit (the `93` crypto code needs the
+  Asl Belgisi/CRPT registry).
+- **ESF (`esf.rs`):** Faktura.uz JSON + soliq.uz XML generation from
+  a resolved sales invoice, plus an E-imzo detached PKCS#7 block
+  that is **unsigned** (`signature_base64: null`) — real signing
+  needs the signer's ERI key via the E-imzo browser plugin/DSS and
+  cannot be completed server-side. Generation sends nothing; STC
+  clearance and buyer acceptance are out of scope. Validate field
+  names against the operator's current schema/XSD before a real
+  submission.
+- **Payment webhooks (`uz_payments.rs`):** Click (MD5 `sign_string`,
+  Prepare action=0 / Complete action=1, idempotent, wrong amount
+  -2 / already paid -4 / unknown order -5), Payme (JSON-RPC 2.0,
+  Basic auth `Paycom:<key>`, CheckPerformTransaction /
+  CreateTransaction / PerformTransaction / CheckTransaction, 12 h
+  expiry from the transaction's `time`, amounts in tiyin), Uzum
+  (HMAC-SHA256 hex of the raw body in `X-Signature`, idempotent
+  repeat delivery). All three write the `_payments` ledger
+  (created lazily, `CREATE TABLE IF NOT EXISTS`). Secrets come from
+  env vars (`CLICK_SECRET`, `CLICK_SERVICE_ID`, `PAYME_KEY`,
+  `UZUM_SECRET`, `UZUM_MERCHANT_ID`). **The routes are public (no
+  session) — the provider signature is the auth**; in RBAC mode the
+  four paths are in the middleware's public list. HTTP 403/401 for a
+  bad signature deviates from the providers' usual "HTTP 200 + error
+  in body" convention (documented in the module header); the
+  provider error code is still in the body.
+- **Bank-Client (`bank_client.rs`):** `1CClientBankExchange` v1.02
+  export from the `_payments` ledger (`GET
+  /api/payments/bank-client?from=&to=`) + an import parser
+  (`parse_bank_client`, `date_1c_to_iso` — no in-tree caller yet;
+  an import handler is a follow-up). The export reads
+  payer/receiver requisites from the webhook payload's raw JSON
+  when present, else falls back to provider + order id.
+- **i18n (`i18n.rs` + `locales/{uz-latn,uz-cyrl,ru,en}.json`):** 45
+  keys each, identical key sets, `t(lang, key)` falls back
+  lang → uz-latn → key. The `lang` cookie (1 year, `SameSite=Lax`)
+  is read by the sidebar menu, dashboard and login page; the shell
+  (`static/index.html`) has a language `<select>` that sets the
+  cookie and reloads. **Smoke-test consequence:** UI checks must
+  grep language-independent anchors (URLs, element ids, field
+  names) — the default language is Uzbek Latin, so English labels
+  like "Trial balance" or "Sign in to continue" no longer appear.
+
+## Ready config packs (v1.0, block 3)
+
+`configs/` — six runnable business configs, each `schema.yaml` +
+`scripts/` + `README.md` (run one with `DATABASE_URL=sqlite:x.db
+./target/debug/meta-erp configs/<pack>/schema.yaml`):
+
+- **trade-warehouse** — products/clients/warehouses, receipt +
+  sale with FIFO + price history + ledger; the one pack `--seed`
+  knows (Laptop ends at 8 in Main).
+- **accounting** — simplified BHMS chart, QQS-aware journal /
+  sales / purchase invoices (amounts are VAT-inclusive; the QQS
+  slice splits onto 6410).
+- **payroll** — departments, employees, timesheet (record-only),
+  salary (gross Dr 2010 / Cr 6710, PIT 12% Dr 6710 / Cr 6410,
+  INPS 0.1% Dr 6710 / Cr 6510, social tax 12% Dr 2010 / Cr 6510),
+  vacation (deducts from the `vacation_balance` register, 2.3
+  days/month accrual, 21-day legal floor). Rates are statutory
+  values with a "verify against the current Tax Code before
+  production use" caveat in the code and README. `src/payroll.rs`
+  is the pure-Decimal implementation; the Rhai salary script
+  mirrors the same formulas.
+- **crm** — leads, clients, deals (record-only) + interactions,
+  `sales_funnel` custom report.
+- **production** — one `items` catalog (material / finished_good),
+  goods receipt, bill of materials (record-only), production order
+  (consumes materials FIFO, produces finished goods; throws on
+  shortage). **Honest limit:** a produced good opens its FIFO
+  batch at cost 0 — costing finished goods from consumed materials
+  is a follow-up.
+- **pos-offline** — products with barcodes, cashiers, goods receipt,
+  cash sale (Dr 1010 / Cr 9010). "Offline" means no network at all
+  (one local binary + embedded DB); there is no cloud sync in this
+  pack. `src/receipt.rs` is pure: 40-column `receipt_text` (plain
+  text, **no ESC/POS bytes** — the printer driver wraps it) +
+  `find_by_barcode` (exact match, whitespace ignored).
+- **Posting without a stock register:** a schema may have no stock
+  register at all — a document that returns no movements posts
+  fine (ledger-only / record-only); a script that returns movements
+  in such a schema fails with "document returns stock movements but
+  the schema has no stock register" (see §5 gotchas). Movement maps
+  use the literal `product` key whatever the stock dimension is
+  named.
+
+## AI Approval Queue & anomaly detector (v1.0, block 3)
+
+`src/approval.rs` + `src/anomaly.rs` (see
+`docs/approval-anomalies.md`).
+
+- **Propose:** `POST /api/documents/{doc}/propose` validates the
+  payload exactly like a create — it runs the payload through the
+  shared `create_in_tx` inside a transaction that is always rolled
+  back (same coerce + enum + unknown-field errors, zero rows
+  written: no document, no lines, no audit row), plus
+  reference-existence checks — and stores it in `_approval_queue`
+  (created lazily, not in `init_from_schema`). The document id is
+  pinned into the stored payload. → 201 `{queue_id, status:
+  "pending"}`.
+- **Decide:** `GET /api/approval/queue` (pending + decided, newest
+  first); `POST /api/approval/{id}/approve` inserts via the same
+  shared `create_in_tx` in one transaction and marks approved —
+  the document is created as a **draft** (`posted = 0`, never
+  auto-posted); on failure the transaction rolls back and the row
+  stays pending. `POST /api/approval/{id}/reject` `{reason}`
+  (optional) marks rejected and writes nothing. Re-deciding is 409,
+  unknown id is 404.
+- **UI:** `GET /ui/approval` — queue table with Approve/Reject
+  buttons (fetch + `htmx.ajax` refresh, since stock htmx can't send
+  JSON bodies); sidebar link in System & Integrity (gated on
+  `("approval", "read")`) + Ctrl+K palette entry.
+- **Anomalies:** `GET /api/system/anomalies` → `{checked,
+  anomalies: [{kind, severity, document?, detail}]}` — generic over
+  the schema: `unbalanced_ledger` (high), `zero_total` (medium,
+  posted doc with Σ qty×price = 0), `duplicate_document` (high,
+  same type + client + day + non-zero total, posted only),
+  `price_outlier` (low, line price >3× or <⅓ of the `price_history`
+  latest; zero/negative prices skipped, exactly 3× not flagged).
+  Every hit is a heuristic candidate (markups legitimately trip
+  `price_outlier`; two identical invoices can be two real sales);
+  fraud that is internally consistent is invisible; drafts are
+  scanned for price outliers only.
+- **Known gaps (documented, not hidden):** reference checks live
+  in the approval module, NOT in the create path — a dangling
+  reference is rejected by the queue but still accepted by a direct
+  `POST /api/{doc}` (closing that globally is a separate change to
+  `create_in_tx`). Stock-negative attempts are skipped, not counted
+  — no refused-posting record exists anywhere (audit only records
+  successful writes).
+- **Auth:** propose → (doc, "create"); queue GET → ("approval",
+  "read"); approve/reject → ("approval", "decide"); anomalies GET
+  → any logged-in user; `/ui/approval` → ("approval", "read").

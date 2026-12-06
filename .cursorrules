@@ -47,7 +47,28 @@ Catalog → Document → Register) in Rust, single binary, embedded SQLite.
   2 MB) with a 512 MB cap.
 - **Property tests** — `tests/property_tests.rs` (proptest): FIFO +
   Decimal invariants; run with `cargo test`.
-- **After every change run `./smoke-test.sh`** — it must pass (275 checks).
+- **Uzbekistan (v1.0, block 3)** — QQS is 12% on net prices;
+  ESF JSON/XML generation only (E-imzo block is unsigned — real
+  signing needs the signer's ERI key). Payment webhooks
+  (`/api/payments/click|payme|uzum`) are public — the provider
+  signature is the auth; secrets from env (`CLICK_SECRET`,
+  `PAYME_KEY`, `UZUM_SECRET`, ...). i18n: 4 languages in
+  `locales/*.json`, `lang` cookie; smoke checks must grep
+  language-independent anchors (default UI language is Uzbek Latin).
+- **Config packs (v1.0, block 3)** — `configs/` (trade-warehouse,
+  accounting, payroll, crm, production, pos-offline); each boots
+  with its own `schema.yaml` + `scripts/`. A schema may have no
+  stock register — no-movement documents post fine (ledger-only /
+  record-only). Movement maps use the literal `product` key.
+  Payroll rates (PIT 12%, INPS 0.1%, social tax 12%, 2.3 days/month
+  accrual) carry a "verify against the current Tax Code" caveat.
+- **Approval queue (v1.0, block 3)** — `POST
+  /api/documents/{doc}/propose` validates like a create but writes
+  nothing; approve writes the document as a draft (never
+  auto-posted); re-decide is 409. `GET /api/system/anomalies`
+  flags unbalanced ledger / zero-total / duplicate / price-outlier
+  (heuristics, not proof of fraud).
+- **After every change run `./smoke-test.sh`** — it must pass (304 checks).
 - **Writes are audited** — every create/update/delete (API, UI, MCP) writes
   `_audit_log` in the same transaction. PUT needs the `_version` just read
   (stale = 409); posted documents cannot be edited or deleted.
