@@ -83,8 +83,60 @@ jobs:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
 
+  android-apk:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      # Same SHA-256 checkout as the build job above (tag pushes check
+      # out the tag's commit; fall back to the ref name if needed).
+      - name: Checkout (SHA-256 repo)
+        run: |
+          git clone "https://github.com/${{ github.repository }}.git" .
+          git checkout "${{ github.sha }}" || git checkout "${{ github.ref_name }}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          # Pinned: same Flutter version verified locally (3.50.2).
+          flutter-version: '3.50.2'
+
+      - name: Install dependencies
+        working-directory: mobile_flutter
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: mobile_flutter
+        run: flutter analyze
+
+      - name: Tests
+        working-directory: mobile_flutter
+        run: flutter test
+
+      - name: Install Android SDK components
+        # Flutter 3.50.2 needs compileSdk 36 + NDK 28.2.13676358; install
+        # them explicitly so the build never depends on what the runner
+        # image happens to preinstall. sdkmanager is a no-op when present.
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;28.2.13676358"
+
+      - name: Build APK
+        working-directory: mobile_flutter
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-erp-${{ github.ref_name }}-android-apk
+          path: mobile_flutter/build/app/outputs/flutter-apk/app-release.apk
+
   release:
-    needs: build
+    needs: [build, android-apk]
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts

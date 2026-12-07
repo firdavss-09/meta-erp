@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.svg" alt="meta-erp logo" width="96">
+
 # meta-erp
 
 ### A ~10.3 MB, single-binary, schema-driven ERP & Business Logic engine in Rust — with a built-in MCP server
@@ -11,14 +13,29 @@
 [![Release](https://img.shields.io/github/v/release/firdavss-09/meta-erp)](https://github.com/firdavss-09/meta-erp/releases)
 
 **The 1C:Enterprise business architecture (Catalog → Document → Register) —
-rebuilt as a single binary. No PostgreSQL, no Docker, no setup. Define your
-business in YAML, and get a web UI, a REST API, and an AI agent interface
-for free.**
+rebuilt as a single binary. No Docker, no setup. SQLite embedded,
+PostgreSQL optional. Define your business in YAML, and get a web UI, a
+REST API, a mobile app, and an AI agent interface for free.**
 
-[Quickstart](#quickstart-30-seconds) · [Why meta-erp?](#why-meta-erp) ·
+[Quickstart](#quickstart-30-seconds) · [What's new in v1.0.0](#whats-new-in-v100) ·
+[Why meta-erp?](#why-meta-erp) · [Benchmarks](#benchmarks) ·
 [AI & MCP](#ai--mcp-integration) · [Examples](#examples)
 
 </div>
+
+## What's new in v1.0.0
+
+The Enterprise release — four blocks, 312 end-to-end checks, all passing.
+
+| Block | What landed |
+|---|---|
+| **1 — Visual Configurator** | Edit the schema in the browser (`/ui/configurator`), hot-reloaded without restart; Create Based On (e.g. Order → Sales Invoice); multi-currency + WMS (FEFO batches, serials, bins, package units); Report Designer (pivot, chart, drill-down, saved variants); print templates |
+| **2 — Dual database & security** | SQLite **+ PostgreSQL** (`--db postgres://…`); 1C import (XML/CSV) with a measured **1M-row benchmark**; forced password change + TOTP 2FA; row- and field-level security; `--mcp-token` / `--mcp-readonly`; `/health` + Prometheus `/metrics` |
+| **3 — Uzbekistan** | `examples/uz-enterprise/`: BHMS chart, QQS 12%, ESF (Faktura.uz JSON + soliq.uz XML), Click / Payme / Uzum webhooks, Bank-Client; 6 ready config packs (Trade, Accounting, Payroll, CRM, Production, Offline POS); AI Approval Queue + anomaly detector; UI in Uzbek Latin, Uzbek Cyrillic, Russian, English |
+| **4 — Mobile & developers** | Flutter app (`mobile_flutter/`, `com.metaerp.app`) — Director, Warehouse, Sales Agent, Settings; OpenAPI 3.0.3 (`/api/openapi.json`) + offline interactive docs (`/api/docs`); SDKs for Python, TypeScript and Dart; `plugin install` for WASM plugins |
+
+[Block 1](#enterprise-platform-v100--block-1) · [Block 2](#enterprise-platform-v100--block-2) ·
+[Block 3](#enterprise-platform-v100--block-3) · [Block 4](#enterprise-platform-v100--block-4)
 
 <p align="center">
   <img src="docs/dashboard-light.png" alt="meta-erp dashboard — light mode" width="720">
@@ -58,9 +75,26 @@ cargo run -- --seed
 | Size | Hundreds of MB | Hundreds of MB | GBs | **~10.3 MB** |
 | License | Proprietary, expensive | Open Core (paid modules) | Proprietary | **MIT** |
 | Business logic | Built-in language | Python modules | Custom code | **YAML metadata + Rhai scripts** |
-| Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file** |
+| Database | External (MS SQL / PG) | PostgreSQL | External | **Embedded SQLite, one file — or PostgreSQL** |
 | AI integration | None | None | None | **Built-in MCP server** |
 | New module | Configurator, hours | Code a module | A project | **Edit `schema.yaml`, done** |
+
+## Benchmarks
+
+Measured, not estimated — the 1M-row 1C import, release build, this VM
+(4 CPUs, 7.9 GB RAM). Full numbers and the runner in
+[`BENCHMARKS.md`](BENCHMARKS.md) (`benches/bench-1m.sh`).
+
+| Metric | Value |
+|---|---|
+| Products imported (1C CSV) | **1,000,000 in 66.73 s** |
+| Import throughput | **14,986 rows/s** |
+| 100 parallel stock reports | p50 **1.28 s**, p95 **2.37 s**, max 2.40 s |
+| Release binary | **~10.3 MB**, single file, no system dependencies |
+| End-to-end checks | **312** in `smoke-test.sh`, all passing |
+
+The ~1.3 s p50 is the stock report joining the 1M-row products table
+for names — a full-table read by design, not a missing index.
 
 ## How it works
 
@@ -744,8 +778,11 @@ git push origin main --tags
 Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml),
 which builds Linux (x86_64), Windows (x86_64) and macOS (aarch64 + x86_64)
 binaries and attaches them to the GitHub Release — each packaged with
-`schema.yaml`, `scripts/`, `examples/` and docs. Every push also runs
-[CI](.github/workflows/ci.yml) (`cargo test` + `./smoke-test.sh`).
+`schema.yaml`, `scripts/`, `examples/` and docs — plus the Android APK
+(`app-release.apk`, built from `mobile_flutter/` with Flutter 3.50.2).
+Every push also runs [CI](.github/workflows/ci.yml) (`cargo test` +
+`./smoke-test.sh`, and a Flutter job: `flutter analyze` + `flutter test`
+in `mobile_flutter/`).
 
 ## License
 

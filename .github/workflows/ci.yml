@@ -29,3 +29,31 @@ jobs:
 
       - name: End-to-end smoke test
         run: ./smoke-test.sh
+
+  flutter:
+    runs-on: ubuntu-latest
+    steps:
+      # Same SHA-256 checkout as the Rust job above.
+      - name: Checkout (SHA-256 repo)
+        run: |
+          git clone "https://github.com/${{ github.repository }}.git" .
+          git checkout "${{ github.sha }}"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          # Pinned: CI must use the exact Flutter version verified locally,
+          # so a new stable release cannot silently change lint severities.
+          flutter-version: '3.50.2'
+
+      - name: Install dependencies
+        working-directory: mobile_flutter
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: mobile_flutter
+        run: flutter analyze
+
+      - name: Tests
+        working-directory: mobile_flutter
+        run: flutter test

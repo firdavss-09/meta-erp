@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">
+  <!-- meta-erp mark: three ledger bars, ascending, one accent. Flat, no gradients. -->
+  <rect x="12" y="48" width="18" height="30" fill="#2563EB"/>
+  <rect x="39" y="30" width="18" height="48" fill="#2563EB"/>
+  <rect x="66" y="12" width="18" height="66" fill="#0F172A"/>
+  <rect x="12" y="84" width="72" height="6" fill="#0F172A"/>
+</svg>
