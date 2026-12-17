@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::{json, Value as JsonValue};
+use sqlx::Row;
 use crate::db::AnyPool;
 
 use crate::db::{self, decimal_json, json_to_decimal};
@@ -59,6 +60,63 @@ pub async fn post_document(
     }
 }
 
+/// Post a document inside the caller's transaction (BUG-12): the MCP
+/// `create_and_post_document` tool inserts the header, its lines and
+/// the audit row and posts in ONE transaction — a failed posting rolls
+/// the whole create back, so no orphan `posted = 0` draft is left.
+pub(crate) async fn post_in_tx(
+    tx: &mut db::Tx<'_>,
+    schema: &Schema,
+    scripts_dir: &std::path::Path,
+    plugins: &crate::plugins::PluginSet,
+    entity: &EntityDef,
+    id: &str,
+) -> Result<JsonValue, ApiError> {
+    post_inner(tx, schema, scripts_dir, plugins, entity, id).await
+}
+
+/// BUG-01 / BUG-14: a document cannot be posted without lines, and no
+/// line may carry a non-positive `quantity` or a negative `price`
+/// (checked when the line schema declares those fields). The posting
+/// scripts check the same rules, but the engine refuses the bad
+/// document BEFORE the script runs — a replaced script can never post
+/// a negative-quantity or empty document.
+fn validate_postable_lines(entity: &EntityDef, lines: &[JsonValue]) -> Result<(), ApiError> {
+    if entity.kind != EntityKind::Document || entity.lines.is_empty() {
+        return Ok(());
+    }
+    if lines.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "{}: a document needs at least one line (lines is empty)",
+            entity.name
+        )));
+    }
+    let has_qty = entity.lines.iter().any(|f| f.name == "quantity");
+    let has_price = entity.lines.iter().any(|f| f.name == "price");
+    for (i, line) in lines.iter().enumerate() {
+        if has_qty {
+            let qty = line.get("quantity").and_then(json_to_decimal);
+            if !matches!(qty, Some(q) if q > Decimal::ZERO) {
+                return Err(ApiError::bad_request(format!(
+                    "lines[{}]: quantity must be greater than 0",
+                    i
+                )));
+            }
+        }
+        if has_price {
+            if let Some(price) = line.get("price").and_then(json_to_decimal) {
+                if price < Decimal::ZERO {
+                    return Err(ApiError::bad_request(format!(
+                        "lines[{}]: price must not be negative",
+                        i
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn post_inner(
     tx: &mut db::Tx<'_>,
     schema: &Schema,
@@ -82,6 +140,11 @@ async fn post_inner(
         .unwrap_or("")
         .to_string();
     let lines = load_lines(tx, entity, id).await?;
+
+    // BUG-01 / BUG-14: an empty document or a line with quantity <= 0
+    // or price < 0 is refused here, before the script runs and before
+    // anything is written (the scripts check the same rules again).
+    validate_postable_lines(entity, &lines)?;
 
     // 2. Load the posting script: {scripts_dir}/{doc_name}.rhai — the
     //    scripts live next to the schema file, so examples/ configs work.
@@ -200,6 +263,47 @@ async fn post_inner(
     // Base currency for the scripts ("" = single-currency mode).
     let base_currency = schema.base_currency.clone().unwrap_or_default();
 
+    // 3e. FIFO snapshot for the script's `fifo_cost(item, warehouse,
+    //     qty)` helper (BUG-11): the batches a sale would consume right
+    //     now, in the exact FEFO/FIFO order `fifo::consume_fifo` uses.
+    //     The script uses it to know the COGS before posting the cost
+    //     entry (Dr 9110 / Cr 2910). It sees the PRE-posting state only
+    //     (batches created by this very document are not in it — a
+    //     receipt has no cost entry to post).
+    let fifo_snapshot: Vec<(String, String, Decimal, Decimal)> =
+        match crate::metadata::fifo_register(schema) {
+            Some(fifo_reg) => {
+                let rows = sqlx::query(&format!(
+                    "SELECT item, warehouse, quantity, unit_cost FROM _batches \
+                     WHERE register = $1 AND CAST(quantity AS REAL) > 0 \
+                     ORDER BY expiry_date IS NULL, expiry_date ASC, date ASC, {}",
+                    db::rowid_expr("ASC")
+                ))
+                .bind(&fifo_reg.name)
+                .fetch_all(&mut **tx)
+                .await?;
+                rows.iter()
+                    .map(|row| {
+                        let item = row.try_get::<String, _>("item").unwrap_or_default();
+                        let warehouse =
+                            row.try_get::<String, _>("warehouse").unwrap_or_default();
+                        let qty = row
+                            .try_get::<String, _>("quantity")
+                            .ok()
+                            .and_then(|s| Decimal::from_str(&s).ok())
+                            .unwrap_or(Decimal::ZERO);
+                        let unit_cost = row
+                            .try_get::<String, _>("unit_cost")
+                            .ok()
+                            .and_then(|s| Decimal::from_str(&s).ok())
+                            .unwrap_or(Decimal::ZERO);
+                        (item, warehouse, qty, unit_cost)
+                    })
+                    .collect()
+            }
+            None => vec![],
+        };
+
     // 4. Prepare script inputs. `stock` holds balances only for the
     //    (item, warehouse) pairs used by this document (0 default),
     //    so the script can read stock[key] without nil checks.
@@ -246,6 +350,14 @@ async fn post_inner(
     //      emit_event("sales_invoice.posted", #{...})
     //        -> queues an outbox row for every webhook subscribed to
     //        the topic, written in step 7d (same transaction).
+    //    And one more (v1.0, BUG-11):
+    //      fifo_cost(item, warehouse, qty)
+    //        -> the FIFO/FEFO cost of consuming `qty` of `item` from
+    //        `warehouse`, quoted against the pre-posting batches. The
+    //        calls of one script share a virtual batch state, so two
+    //        lines of the same product get the same total cost the
+    //        real consumption (step 7e) produces. Scripts post the
+    //        cost entry with it: post_entry("9110", "2910", cogs).
     // NOTE: rhai::Engine, rhai::Scope and rhai::Map are !Send (Rc
     // inside), so the whole evaluation — including the write_info
     // queue, which holds rhai::Maps — lives in its own block and is
@@ -275,6 +387,29 @@ async fn post_inner(
         // totals; plain numbers still work (they cross into Rust
         // through dec_from_f64, which is exact for short decimals).
         register_decimal(&mut engine);
+        {
+            // fifo_cost(item, warehouse, qty) (BUG-11): quote the FIFO
+            // cost of consuming `qty` against a virtual copy of the
+            // pre-posting batches. The virtual state is shared by every
+            // call of this script run, so two sale lines of the same
+            // product deduct from the same batches in order — exactly
+            // what step 7e will do for real.
+            let mut by_key: HashMap<(String, String), Vec<(Decimal, Decimal)>> =
+                HashMap::new();
+            for (item, warehouse, qty, unit_cost) in &fifo_snapshot {
+                by_key
+                    .entry((item.clone(), warehouse.clone()))
+                    .or_default()
+                    .push((*qty, *unit_cost));
+            }
+            let virtual_batches = Arc::new(Mutex::new(by_key));
+            engine.register_fn(
+                "fifo_cost",
+                move |item: String, warehouse: String, quantity: Decimal| -> Decimal {
+                    fifo_cost_quote(&virtual_batches, &item, &warehouse, quantity)
+                },
+            );
+        }
         {
             register_get_latest(&mut engine, info_data.clone());
         }
@@ -895,10 +1030,10 @@ async fn unpost_inner(
                 .copied()
                 .unwrap_or(Decimal::ZERO);
             if have - *qty < Decimal::ZERO {
+                let remaining = have - *qty;
                 return Err(ApiError::bad_request(format!(
-                    "Unposting would drive stock negative: {} (would be {})",
-                    product,
-                    have - *qty
+                    "Cannot unpost {}: the FIFO batch(es) for {} in {} were already consumed by a later sale. Removing this document's receipt of {} would leave {} on hand ({} - {} = {}), i.e. negative stock. Unpost the later sales first, or correct them before retrying.",
+                    entity.name, product, warehouse, qty, remaining, have, qty, remaining
                 )));
             }
         }
@@ -907,9 +1042,10 @@ async fn unpost_inner(
         // consumed by a later sale cannot be unposted — the sale's COGS
         // would point at batches that no longer exist.
         if fifo::batches_consumed(tx, (&entity.name, id)).await? {
-            return Err(ApiError::bad_request(
-                "cannot unpost: this document's batches were already consumed by a later sale",
-            ));
+            return Err(ApiError::bad_request(format!(
+                "Cannot unpost {}: its FIFO batch(es) were already consumed by a later sale, so the remaining stock would go negative and the later sale's COGS would point at deleted batches. Unpost the later sales first (newest first), then retry.",
+                entity.name
+            )));
         }
 
         // Delete exactly this document's movements.
@@ -1091,6 +1227,46 @@ pub(crate) fn register_get_latest(
             rhai::Dynamic::UNIT
         },
     );
+}
+
+/// Quote the FIFO/FEFO cost of consuming `quantity` of `item` from
+/// `warehouse` against the virtual batch state of the running script
+/// (`fifo_cost` — see BUG-11). The batches are in the same order
+/// `fifo::consume_fifo` reads them, and the consumed quantity is
+/// deducted from the virtual state, so several calls for the same
+/// product in one document add up to what the real consumption costs.
+/// Running out of batches returns the cost of what was available — the
+/// real step 7e then fails and rolls the posting back.
+fn fifo_cost_quote(
+    virtual_batches: &Arc<Mutex<HashMap<(String, String), Vec<(Decimal, Decimal)>>>>,
+    item: &str,
+    warehouse: &str,
+    quantity: Decimal,
+) -> Decimal {
+    if quantity <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let Ok(mut guard) = virtual_batches.lock() else {
+        return Decimal::ZERO;
+    };
+    let Some(batches) = guard.get_mut(&(item.to_string(), warehouse.to_string())) else {
+        return Decimal::ZERO;
+    };
+    let mut remaining = quantity;
+    let mut cogs = Decimal::ZERO;
+    for (qty, unit_cost) in batches.iter_mut() {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        if *qty <= Decimal::ZERO {
+            continue;
+        }
+        let take = remaining.min(*qty);
+        cogs += take * *unit_cost;
+        *qty -= take;
+        remaining -= take;
+    }
+    cogs
 }
 
 /// Does one information-register row match every entry of a Rhai

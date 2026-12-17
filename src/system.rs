@@ -44,7 +44,9 @@ pub fn parse_as_of(value: Option<&str>) -> Result<Option<String>, ApiError> {
 ///
 /// The unposting runs newest-first (a sale is unposted before the
 /// receipt whose batches it consumed, or the FIFO guard would refuse
-/// it); the posting runs oldest-first. If a step fails, the function
+/// it); the posting runs oldest-first. Drafts in the same period are
+/// deliberately skipped and returned in `skipped_drafts`. If a step
+/// fails, the function
 /// stops and reports exactly how far it got and which document
 /// failed — the documents already re-posted stay posted, the ones
 /// not reached yet stay as they were.
@@ -56,11 +58,15 @@ pub async fn repost_from(
     from: &str,
 ) -> Result<JsonValue, ApiError> {
     // 1. Every posted document dated at or after `from`, oldest first.
+    // BUG-08: also collect the drafts in the same period. They are
+    // deliberately NOT re-posted — the caller now sees exactly which
+    // ones were skipped instead of silently getting `reposted: 0`.
     let mut docs: Vec<(String, String, String)> = vec![]; // (doc, id, date)
+    let mut skipped_drafts: Vec<JsonValue> = vec![];
     for doc in &schema.documents {
         let rows = sqlx::query(&format!(
-            "SELECT id, date FROM document_{} \
-             WHERE posted = 1 AND {} >= {} \
+            "SELECT id, date, posted FROM document_{} \
+             WHERE {} >= {} \
              ORDER BY {} ASC, id ASC",
             doc.name,
             crate::db::datetime_expr("date"),
@@ -74,10 +80,25 @@ pub async fn repost_from(
             use sqlx::Row;
             let id: String = row.try_get("id").unwrap_or_default();
             let date: String = row.try_get("date").unwrap_or_default();
-            docs.push((doc.name.clone(), id, date));
+            let posted: i64 = row.try_get("posted").unwrap_or(0);
+            if posted == 0 {
+                skipped_drafts.push(json!({"document": doc.name, "id": id, "date": date}));
+            } else {
+                docs.push((doc.name.clone(), id, date));
+            }
         }
     }
     docs.sort_by(|a, b| (a.2.clone(), a.0.clone(), a.1.clone()).cmp(&(b.2.clone(), b.0.clone(), b.1.clone())));
+    skipped_drafts.sort_by(|a, b| {
+        let key = |v: &JsonValue| {
+            (
+                v.get("date").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                v.get("document").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                v.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
     let total = docs.len();
 
     // 2. Unpost newest-first.
@@ -117,6 +138,10 @@ pub async fn repost_from(
         "from": from,
         "reposted": reposted.len(),
         "documents": reposted,
+        // BUG-08: explicit list of drafts in the same period that were
+        // intentionally NOT re-posted (with their type and id).
+        "skipped_drafts": skipped_drafts,
+        "skipped_drafts_count": skipped_drafts.len(),
     }))
 }
 

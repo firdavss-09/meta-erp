@@ -148,6 +148,17 @@ pub fn validate_pinfl(pinfl: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// TIN/STIR for a legal entity is 9 digits; an individual's PINFL is
+/// 14. Requisite fields named `tin` / `stir` may carry either form.
+pub fn validate_tin_or_pinfl(value: &str) -> Result<(), &'static str> {
+    let value = value.trim();
+    match value.len() {
+        9 => validate_stir(value),
+        14 => validate_pinfl(value),
+        _ => Err("TIN/STIR must be 9 digits (STIR) or 14 digits (PINFL)"),
+    }
+}
+
 /// MFO — the 5-digit bank code.
 //
 // Public API — see the note on `qqs_in_gross`.
@@ -161,6 +172,29 @@ pub fn validate_mfo(mfo: &str) -> Result<(), &'static str> {
         return Err("MFO bank code must contain only digits 0-9");
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Requisite validation for catalog writes
+// ---------------------------------------------------------------------------
+
+/// Validate one requisitive field by name, ignoring fields this module
+/// does not know about. Empty / NULL values are optional (the schema
+/// decides whether a field is required); a present value must have the
+/// exact digit format. Used by the create/update handlers so bad
+/// `mxik`, `ikpu`, `tin`, `stir`, `bank_mfo` or `mfo` never reach the DB.
+pub fn validate_requisite(field: &str, value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let result = match field.to_ascii_lowercase().as_str() {
+        "mxik" | "ikpu" => validate_mxik(value).map_err(str::to_string),
+        "tin" | "stir" => validate_tin_or_pinfl(value).map_err(str::to_string),
+        "bank_mfo" | "mfo" => validate_mfo(value).map_err(str::to_string),
+        _ => return Ok(()),
+    };
+    result.map_err(|e| format!("field '{}': {}", field, e))
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +374,21 @@ mod tests {
         assert!(validate_pinfl("1234567890123").is_err());
         assert!(validate_mfo("00444").is_ok());
         assert!(validate_mfo("444").is_err());
+    }
+
+    #[test]
+    fn requisites_by_field_name() {
+        // BUG-10: catalog writes go through the field-name dispatcher.
+        assert!(validate_requisite("mxik", "01701001001021001").is_ok());
+        assert!(validate_requisite("ikpu", "ABC-123").is_err());
+        assert!(validate_requisite("tin", "123456789").is_ok());
+        assert!(validate_requisite("stir", "12345678901234").is_ok());
+        assert!(validate_requisite("tin", "12").is_err());
+        assert!(validate_requisite("bank_mfo", "00444").is_ok());
+        assert!(validate_requisite("mfo", "1").is_err());
+        // Empty values stay optional; unrelated fields are untouched.
+        assert!(validate_requisite("mxik", "").is_ok());
+        assert!(validate_requisite("name", "anything").is_ok());
     }
 
     #[test]

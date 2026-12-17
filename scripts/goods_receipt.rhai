@@ -38,6 +38,12 @@ for item in doc.items {
         factor = dec(1);
     }
     let base_qty = dec(item.quantity) * dec(factor);
+    // BUG-01: a zero or negative quantity is refused here too — the API
+    // rejects it on create/propose/post, and a negative receipt must
+    // never consume stock or write a bogus price_history row.
+    if base_qty <= 0 {
+        throw `Miqdor musbat bo'lishi kerak: ${item.product} (quantity: ${item.quantity})`;
+    }
     let mv = #{ product: item.product, warehouse: doc.warehouse, quantity: base_qty };
     if item.batch_no != () {
         mv["batch_no"] = item.batch_no;

@@ -28,6 +28,15 @@ impl ApiError {
         }
     }
 
+    /// 403 — the authenticated role is not allowed to do this (or the
+    /// row is outside its organization scope).
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
     /// 409 — optimistic concurrency: the row changed since it was read.
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {

@@ -727,6 +727,30 @@ fn parse_form_lines(
     Ok(lines)
 }
 
+/// BUG-07: a form action that writes to an EXISTING row must obey the
+/// same row filter as POST/PUT. The header itself carries the filtered
+/// field (e.g. `organization`), so compare that value with the user's
+/// organization before inserting a line / posting / unposting.
+async fn check_write_row_for_id(
+    state: &ApiState,
+    entity: &crate::metadata::EntityDef,
+    id: &str,
+    role: Option<&str>,
+    org: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some((field, expected)) =
+        crate::api::write_row_filter_for(&state.schema_snapshot(), role, org, entity)
+    {
+        let value = db::get_row(&state.pool, entity, id).await?.and_then(|row| {
+            row.get(&field)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+        crate::api::check_write_scope(entity, &field, &expected, value.as_deref())?;
+    }
+    Ok(())
+}
+
 /// POST /ui/{entity} — create from an HTML form, then show the refreshed view.
 /// Documents open their detail view (so lines can be added); others show the list.
 pub async fn create_entity_form(
@@ -737,8 +761,16 @@ pub async fn create_entity_form(
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
     let lang = crate::i18n::lang_from_headers(&headers);
-    match create_entity_form_inner(&state, &entity_name, form, auth.username(), auth.role(), lang)
-        .await
+    match create_entity_form_inner(
+        &state,
+        &entity_name,
+        form,
+        auth.username(),
+        auth.role(),
+        auth.organization(),
+        lang,
+    )
+    .await
     {
         Ok(html) => Html(html),
         Err(e) => err_html(lang, &e.message),
@@ -751,6 +783,7 @@ async fn create_entity_form_inner(
     form: HashMap<String, String>,
     username: Option<&str>,
     role: Option<&str>,
+    org: Option<&str>,
     lang: &str,
 ) -> Result<String, ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
@@ -759,6 +792,17 @@ async fn create_entity_form_inner(
                 crate::i18n::t(lang, "err.entity_not_found").replace("{name}", entity_name),
             )
         })?;
+    // BUG-07: the HTML create form obeys the same write-RLS rule.
+    if let Some((field, expected)) =
+        crate::api::write_row_filter_for(&state.schema_snapshot(), role, org, &entity)
+    {
+        crate::api::check_write_scope(
+            &entity,
+            &field,
+            &expected,
+            form.get(&field).map(String::as_str),
+        )?;
+    }
     // The row, its lines and the audit entry (step 8.3) are written in
     // one transaction, like the API create.
     let mut tx = state.pool.begin().await?;
@@ -789,6 +833,10 @@ async fn create_form_in_tx(
     lang: &str,
 ) -> Result<String, ApiError> {
     let t = |key: &str| crate::i18n::t(lang, key);
+    // BUG-10: the HTML create form obeys the same requisite format rules.
+    for (field, value) in form {
+        crate::uz_tax::validate_requisite(field, value).map_err(ApiError::bad_request)?;
+    }
     let field_err = |name: &str, msg: &str| {
         ApiError::bad_request(t("err.field").replace("{field}", name).replace("{msg}", msg))
     };
@@ -826,11 +874,13 @@ async fn create_form_in_tx(
         .map_err(ApiError::bad_request)?;
     let id = uuid::Uuid::new_v4().to_string();
     let date = form.get("date").map(|s| s.as_str());
-    db::insert_row(&mut **tx, entity, &id, &fields, date).await?;
 
-    // Lines entered in the creation form itself (step 4.2).
+    // Lines entered in the creation form itself (step 4.2). Parse and
+    // validate them BEFORE the header is inserted: an empty document or
+    // a non-positive line is refused with 400 (BUG-01 / BUG-14).
+    let mut lines: Vec<Vec<(String, DynValue)>> = vec![];
     if entity.kind == EntityKind::Document {
-        let lines = parse_form_lines(form, entity, lang)?;
+        lines = parse_form_lines(form, entity, lang)?;
         for line_fields in &lines {
             crate::values::validate_enum_fields_lang(
                 lang,
@@ -840,9 +890,11 @@ async fn create_form_in_tx(
             )
             .map_err(ApiError::bad_request)?;
         }
-        for (i, line_fields) in lines.iter().enumerate() {
-            db::insert_line(&mut **tx, entity, &id, i as i64, line_fields).await?;
-        }
+        crate::api::validate_document_lines(entity, &lines)?;
+    }
+    db::insert_row(&mut **tx, entity, &id, &fields, date).await?;
+    for (i, line_fields) in lines.iter().enumerate() {
+        db::insert_line(&mut **tx, entity, &id, i as i64, line_fields).await?;
     }
     let created = crate::api::read_full_row(tx, entity, &id)
         .await?
@@ -1011,8 +1063,17 @@ pub async fn add_line_form(
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
     let lang = crate::i18n::lang_from_headers(&headers);
-    match add_line_form_inner(&state, &entity_name, &id, form, auth.username(), auth.role(), lang)
-        .await
+    match add_line_form_inner(
+        &state,
+        &entity_name,
+        &id,
+        form,
+        auth.username(),
+        auth.role(),
+        auth.organization(),
+        lang,
+    )
+    .await
     {
         Ok(html) => Html(html),
         Err(e) => err_html(lang, &e.message),
@@ -1026,6 +1087,7 @@ async fn add_line_form_inner(
     form: HashMap<String, String>,
     username: Option<&str>,
     role: Option<&str>,
+    org: Option<&str>,
     lang: &str,
 ) -> Result<String, ApiError> {
     let t = |key: &str| crate::i18n::t(lang, key);
@@ -1034,6 +1096,8 @@ async fn add_line_form_inner(
     if entity.kind != EntityKind::Document {
         return Err(ApiError::bad_request(t("err.only_documents_lines")));
     }
+    // BUG-07: adding a line is also a write to that document.
+    check_write_row_for_id(state, &entity, id, role, org).await?;
     let mut fields: Vec<(String, DynValue)> = vec![];
     for field in &entity.lines {
         let raw = form.get(&field.name).map(|s| s.as_str()).unwrap_or("");
@@ -1053,6 +1117,9 @@ async fn add_line_form_inner(
     if fields.iter().all(|(_, v)| matches!(v, DynValue::Null)) {
         return Err(ApiError::bad_request(t("entity.line_empty")));
     }
+    // BUG-01: a single line added from the detail view obeys the same
+    // quantity > 0 / price >= 0 rule as a create.
+    crate::api::validate_document_lines(entity, std::slice::from_ref(&fields))?;
     // The line and the audit entry (step 8.3) go in one transaction.
     let mut tx = state.pool.begin().await?;
     let result: Result<(), ApiError> = async {
@@ -1100,6 +1167,18 @@ pub async fn post_document_form(
     headers: HeaderMap,
 ) -> Html<String> {
     let lang = crate::i18n::lang_from_headers(&headers);
+    let schema = state.schema_snapshot();
+    let Some(entity) = crate::metadata::resolve_entity(&schema, &entity_name) else {
+        return err_html(
+            lang,
+            &crate::i18n::t(lang, "err.entity_not_found").replace("{name}", &entity_name),
+        );
+    };
+    if let Err(e) =
+        check_write_row_for_id(&state, &entity, &id, auth.role(), auth.organization()).await
+    {
+        return err_html(lang, &e.message);
+    }
     match crate::posting::post_document(
         &state.pool,
         &state.schema_snapshot(),
@@ -1130,6 +1209,18 @@ pub async fn unpost_document_form(
     headers: HeaderMap,
 ) -> Html<String> {
     let lang = crate::i18n::lang_from_headers(&headers);
+    let schema = state.schema_snapshot();
+    let Some(entity) = crate::metadata::resolve_entity(&schema, &entity_name) else {
+        return err_html(
+            lang,
+            &crate::i18n::t(lang, "err.entity_not_found").replace("{name}", &entity_name),
+        );
+    };
+    if let Err(e) =
+        check_write_row_for_id(&state, &entity, &id, auth.role(), auth.organization()).await
+    {
+        return err_html(lang, &e.message);
+    }
     match crate::posting::unpost_document(&state.pool, &state.schema_snapshot(), &entity_name, &id).await {
         Ok(_) => match entity_detail_inner(&state, &entity_name, &id, auth.role(), lang).await {
             Ok(html) => Html(format!(

@@ -54,10 +54,265 @@
 //!   see the function's own documentation.
 
 use rust_decimal::Decimal;
-use serde_json::{json, Value as JsonValue};
+use serde_json::{json, Map, Value as JsonValue};
 
-use crate::db::decimal_json;
+use crate::api::ApiState;
+use crate::auth::Auth;
+use crate::db::{self, decimal_json};
+use crate::error::ApiError;
+use crate::metadata::{EntityDef, EntityKind, Schema};
 use crate::uz_tax;
+
+// ---------------------------------------------------------------------------
+// Resolve a stored sales_invoice into the flat document this module expects.
+// The pure generators below intentionally know nothing about the database.
+// ---------------------------------------------------------------------------
+
+fn text_value(value: Option<&JsonValue>) -> Option<String> {
+    match value {
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(JsonValue::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// First non-empty text among several schema field aliases (e.g. `tin`
+/// or `stir`, `mxik` or `ikpu`).
+fn pick_text(obj: &JsonValue, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| text_value(obj.get(*key)))
+}
+
+fn env_pick(keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()))
+}
+
+fn reference_of(schema: &Schema, entity: &EntityDef, field: &str) -> Option<String> {
+    entity
+        .fields
+        .iter()
+        .find(|f| f.name == field)
+        .and_then(|f| f.reference.clone())
+}
+
+async fn find_row(
+    state: &ApiState,
+    schema: &Schema,
+    entity_name: &str,
+    key: &str,
+    value: &str,
+) -> Result<Option<JsonValue>, ApiError> {
+    let Some(entity) = crate::metadata::resolve_entity(schema, entity_name) else {
+        return Ok(None);
+    };
+    if key == "id" {
+        return db::get_row(&state.pool, &entity, value).await;
+    }
+    let rows = db::list_rows(&state.pool, &entity).await?;
+    Ok(rows
+        .into_iter()
+        .find(|row| pick_text(row, &[key]).as_deref() == Some(value)))
+}
+
+/// Turn a party row (client / organization) into the flat party object
+/// the ESF generators expect. Environment variables fill in fields a
+/// minimal schema does not carry — in particular the seller's STIR.
+fn party_object(row: &JsonValue, fallback_name: &str, env_prefix: &str) -> JsonValue {
+    let mut party = Map::new();
+    let name_key = format!("{}_NAME", env_prefix);
+    let tin_key = format!("{}_TIN", env_prefix);
+    let name = pick_text(row, &["name", "title", "label"])
+        .or_else(|| env_pick(&[name_key.as_str()]))
+        .unwrap_or_else(|| fallback_name.to_string());
+    party.insert("name".to_string(), json!(name));
+    if let Some(v) = pick_text(row, &["tin", "stir", "inn"])
+        .or_else(|| env_pick(&[tin_key.as_str()]))
+    {
+        party.insert("tin".to_string(), json!(v));
+    }
+    for (out, keys, env) in [
+        ("address", &["address", "address_full"][..], "ADDRESS"),
+        (
+            "bank_account",
+            &["bank_account", "account", "settlement_account"][..],
+            "BANK_ACCOUNT",
+        ),
+        ("bank_mfo", &["bank_mfo", "mfo"][..], "BANK_MFO"),
+        ("vat_reg", &["vat_reg", "vat_registration_code"][..], "VAT_REG"),
+    ] {
+        let env_key = format!("{}_{}", env_prefix, env);
+        if let Some(v) = pick_text(row, keys).or_else(|| env_pick(&[env_key.as_str()])) {
+            party.insert(out.to_string(), json!(v));
+        }
+    }
+    JsonValue::Object(party)
+}
+
+/// Resolve `GET /api/sales_invoice/{id}/esf.{json,xml}` input from the
+/// database. Row-level security is applied to the document itself, so
+/// a restricted role cannot generate an invoice outside its branch.
+pub async fn resolve_sales_invoice(
+    state: &ApiState,
+    auth: &Auth,
+    id: &str,
+) -> Result<JsonValue, ApiError> {
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, "sales_invoice")
+        .ok_or_else(|| ApiError::not_found("sales_invoice entity not found in schema"))?;
+    if entity.kind != EntityKind::Document {
+        return Err(ApiError::bad_request("'sales_invoice' is not a document"));
+    }
+    let row = db::get_row(&state.pool, &entity, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("sales_invoice '{}' not found", id)))?;
+    if let Some((column, expected)) = crate::security::apply_row_filter(
+        &schema,
+        auth.role().unwrap_or(""),
+        &entity.name,
+        auth.organization(),
+    ) {
+        let visible = row
+            .get(&column)
+            .and_then(|v| v.as_str())
+            .map(|s| s == expected)
+            .unwrap_or(false);
+        if !visible {
+            return Err(ApiError::not_found(format!(
+                "sales_invoice '{}' not found",
+                id
+            )));
+        }
+    }
+    let stored_lines = db::get_lines(&state.pool, &entity, id).await?;
+    if stored_lines.is_empty() {
+        return Err(ApiError::bad_request(
+            "sales_invoice has no lines — nothing to invoice",
+        ));
+    }
+
+    // Buyer: the referenced client row carries STIR / bank requisites.
+    let client_entity_name = reference_of(&schema, &entity, "client")
+        .unwrap_or_else(|| "clients".to_string());
+    let client_id = pick_text(&row, &["client", "buyer"]);
+    let buyer_row = match client_id.as_deref() {
+        Some(cid) => find_row(state, &schema, &client_entity_name, "id", cid).await?,
+        None => None,
+    }
+    .unwrap_or_else(|| row.get("buyer").cloned().unwrap_or(json!({})));
+    let buyer = party_object(&buyer_row, "Buyer", "ESF_BUYER");
+
+    // Seller: an organization reference when the schema has one;
+    // otherwise `ESF_SELLER_*` variables supply the company requisites.
+    let org_entity_name = reference_of(&schema, &entity, "organization")
+        .or_else(|| {
+            crate::metadata::resolve_entity(&schema, "organizations")
+                .map(|_| "organizations".to_string())
+        })
+        .unwrap_or_else(|| "organizations".to_string());
+    let org_value = pick_text(&row, &["organization", "seller"]);
+    let mut seller_row = match org_value.as_deref() {
+        Some(org) => find_row(state, &schema, &org_entity_name, "id", org)
+            .await?
+            .or(find_row(state, &schema, &org_entity_name, "name", org).await?),
+        None => None,
+    }
+    .unwrap_or_else(|| row.get("seller").cloned().unwrap_or(json!({})));
+    // A schema may keep seller requisites on the document header itself.
+    for key in [
+        "tin",
+        "stir",
+        "name",
+        "address",
+        "bank_account",
+        "bank_mfo",
+        "vat_reg",
+    ] {
+        if seller_row.get(key).is_none() {
+            if let Some(v) = row.get(key).cloned() {
+                if let JsonValue::Object(map) = &mut seller_row {
+                    map.insert(key.to_string(), v);
+                }
+            }
+        }
+    }
+    let seller = party_object(
+        &seller_row,
+        org_value.as_deref().unwrap_or("Seller"),
+        "ESF_SELLER",
+    );
+
+    let mut lines = Vec::with_capacity(stored_lines.len());
+    for line in &stored_lines {
+        let product_id = pick_text(line, &["product", "item", "goods"]);
+        let product = match product_id.as_deref() {
+            Some(pid) => {
+                let product_entity = reference_of(&schema, &entity, "product")
+                    .or_else(|| {
+                        line.get("product")
+                            .and_then(|_| Some("products".to_string()))
+                    })
+                    .unwrap_or_else(|| "products".to_string());
+                find_row(state, &schema, &product_entity, "id", pid).await?
+            }
+            None => None,
+        }
+        .unwrap_or(json!({}));
+        // Line values win over catalog defaults; MXIK may also be
+        // stored under the Russian alias `ikpu`.
+        let mut out = line.clone();
+        if let JsonValue::Object(map) = &mut out {
+            if map.get("name").is_none() {
+                if let Some(name) = pick_text(&product, &["name", "description", "code"]) {
+                    map.insert("name".to_string(), json!(name));
+                }
+            }
+            for (target, aliases) in [
+                ("mxik", &["mxik", "ikpu"][..]),
+                (
+                    "marking_code",
+                    &["marking_code", "datamatrix", "data_matrix"][..],
+                ),
+                ("measure_id", &["measure_id"][..]),
+                ("measure", &["unit", "measure"][..]),
+            ] {
+                if map.get(target).is_none() {
+                    if let Some(v) = pick_text(&product, aliases) {
+                        map.insert(target.to_string(), json!(v));
+                    }
+                }
+            }
+        }
+        lines.push(out);
+    }
+
+    let mut doc = Map::new();
+    doc.insert("id".to_string(), json!(id));
+    doc.insert(
+        "number".to_string(),
+        json!(pick_text(&row, &["number", "code", "id"]).unwrap_or_else(|| id.to_string())),
+    );
+    doc.insert(
+        "date".to_string(),
+        json!(
+            pick_text(&row, &["date"])
+                .map(|d| d.split('T').next().unwrap_or(&d).to_string())
+                .unwrap_or_default()
+        ),
+    );
+    for (target, aliases) in [
+        ("contract_no", &["contract_no", "contract"][..]),
+        ("contract_date", &["contract_date"][..]),
+    ] {
+        if let Some(v) = pick_text(&row, aliases) {
+            doc.insert(target.to_string(), json!(v));
+        }
+    }
+    doc.insert("seller".to_string(), seller);
+    doc.insert("buyer".to_string(), buyer);
+    doc.insert("lines".to_string(), JsonValue::Array(lines));
+    Ok(JsonValue::Object(doc))
+}
 
 /// A resolved sales invoice line (see the module docs for the input shape).
 #[derive(Debug, Clone)]

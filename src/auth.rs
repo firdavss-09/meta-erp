@@ -863,7 +863,12 @@ fn report_permission(
     name: &str,
     action: &str,
 ) -> Option<(String, String)> {
-    let report = crate::metadata::find_report(schema, name)?;
+    // BUG-06: never return `None` for a report route. A missing report
+    // definition must become a permission denial (403), not an
+    // "any logged-in user" pass that only fails later with 500.
+    let Some(report) = crate::metadata::find_report(schema, name) else {
+        return Some(("reports".to_string(), action.to_string()));
+    };
     let entity = report
         .source
         .strip_suffix(".lines")
@@ -871,9 +876,34 @@ fn report_permission(
     Some((entity.to_string(), action.to_string()))
 }
 
+/// BUG-06: same rule for built-in reports whose backing register may
+/// be absent from a custom schema (e.g. trial-balance in rbac-shop).
+fn register_report_permission(
+    register: Option<&crate::metadata::RegisterDef>,
+) -> (String, String) {
+    match register {
+        Some(r) => (r.name.clone(), "read".to_string()),
+        None => ("reports".to_string(), "read".to_string()),
+    }
+}
+
+fn stock_report_permission(schema: &Schema) -> (String, String) {
+    match crate::metadata::stock_register(schema) {
+        Some(r) => (r.name, "read".to_string()),
+        None => ("reports".to_string(), "read".to_string()),
+    }
+}
+
+/// Sentinel returned by the fallback arm of `required_permission`.
+/// It is checked explicitly by the middleware: even a `*`/`*` admin
+/// must not gain access to an unmapped route by accident.
+const DENIED_ENTITY: &str = "__route_denied__";
+const DENIED_ACTION: &str = "__route_denied__";
+
 /// Which (entity, action) does this route need? None = "any logged-in
 /// user" (e.g. /api/schema, the dashboard). The caller also handles
 /// the public paths (/health, /login, /api/login, /logout) and `/`.
+/// The fallback arm denies everything else (BUG-03 default-deny).
 fn required_permission(
     schema: &Schema,
     path: &str,
@@ -922,26 +952,28 @@ fn required_permission(
             Some(("products".to_string(), "create".to_string()))
         }
         ["api", "reports", "stock"] => {
-            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+            Some(stock_report_permission(schema))
         }
         ["api", "reports", "trial-balance"] => {
-            crate::metadata::accounting_register(schema)
-                .map(|r| (r.name.clone(), "read".to_string()))
+            Some(register_report_permission(
+                crate::metadata::accounting_register(schema),
+            ))
         }
         ["api", "reports", "cogs"] => {
-            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+            Some(stock_report_permission(schema))
         }
         // Step 10.3: CSV exports — same permission as reading the
         // report or entity they export.
         ["api", "reports", "stock", "export.csv"] => {
-            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+            Some(stock_report_permission(schema))
         }
         ["api", "reports", "trial-balance", "export.csv"] => {
-            crate::metadata::accounting_register(schema)
-                .map(|r| (r.name.clone(), "read".to_string()))
+            Some(register_report_permission(
+                crate::metadata::accounting_register(schema),
+            ))
         }
         ["api", "reports", "cogs", "export.csv"] => {
-            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+            Some(stock_report_permission(schema))
         }
         ["api", "reports", "custom", name, "export.csv"] => {
             report_permission(schema, name, "read")
@@ -979,14 +1011,10 @@ fn required_permission(
         ["ui", "reports", "designer", name] => {
             report_permission(schema, name, "read")
         }
-        // Step 9.2 + 9.3: system endpoints — any logged-in user may
-        // re-post from a date or verify the hash chain (they change
-        // nothing without the underlying post/unpost permissions).
-        ["api", "system", "repost-from"] if *method == Method::POST => None,
-        ["api", "system", "verify-integrity"] if *method == Method::GET => None,
-        // v1.0, block 3: anomaly detector — any logged-in user may
-        // read it, like the integrity check.
-        ["api", "system", "anomalies"] if *method == Method::GET => None,
+        // BUG-03/04/06: system endpoints are administrative for EVERY
+        // method. No method-specific holes (the old POST repost-from
+        // arm used to fall through to "any logged-in user").
+        ["api", "system", ..] => Some(("system".to_string(), "admin".to_string())),
         // v1.0, block 4: the OpenAPI spec + docs page are readable by
         // any logged-in user (they describe the API, they change
         // nothing). Without these arms the generic ["api", entity]
@@ -995,19 +1023,38 @@ fn required_permission(
         ["api", "openapi.json"] if *method == Method::GET => None,
         ["api", "docs"] if *method == Method::GET => None,
         ["api", "registers", name, "latest"] => Some((name.to_string(), "read".to_string())),
-        ["api", "audit", entity, _] if *method == Method::GET => {
-            Some((entity.to_string(), "read".to_string()))
+        // BUG-05: ESF export is a read of the sales invoice itself.
+        ["api", "sales_invoice", _, "esf.json"]
+        | ["api", "sales_invoice", _, "esf.xml"]
+            if *method == Method::GET =>
+        {
+            Some(("sales_invoice".to_string(), "read".to_string()))
         }
+        // BUG-04: the audit trail is its own permission. It used to
+        // borrow `read` on the audited entity, which let a cashier
+        // read another branch's full payload even with RLS enabled.
+        ["api", "audit", ..] => Some(("audit".to_string(), "read".to_string())),
         ["api", "jobs"] if *method == Method::GET => {
             Some(("jobs".to_string(), "read".to_string()))
         }
         ["api", "jobs", _, "run"] if *method == Method::POST => {
             Some(("jobs".to_string(), "run".to_string()))
         }
-        // Step 8.4: the outbox — any logged-in user may inspect it
-        // and trigger a delivery pass.
-        ["api", "outbox"] if *method == Method::GET => None,
-        ["api", "outbox", "deliver"] if *method == Method::POST => None,
+        // BUG-06: the outbox exposes webhook payloads and can trigger
+        // deliveries — admin/outbox permission, whatever the method.
+        ["api", "outbox", ..] => Some((
+            "outbox".to_string(),
+            if *method == Method::GET {
+                "read".to_string()
+            } else {
+                "deliver".to_string()
+            },
+        )),
+        // BUG-06: the 1C Client-Bank export is a financial report,
+        // not a provider webhook. It must not be publicly reachable.
+        ["api", "payments", "bank-client"] => {
+            Some(("payments".to_string(), "export".to_string()))
+        }
         ["api", "documents", doc, _, "post"] if *method == Method::POST => {
             Some((doc.to_string(), "post".to_string()))
         }
@@ -1041,7 +1088,7 @@ fn required_permission(
             Some(("approval".to_string(), "decide".to_string()))
         }
         ["api", "reports", "batches"] => {
-            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+            Some(stock_report_permission(schema))
         }
         ["api", entity] => Some((
             entity.to_string(),
@@ -1062,14 +1109,15 @@ fn required_permission(
         }
         ["ui", "menu"] | ["ui", "dashboard"] => None,
         ["ui", "reports", "stock"] => {
-            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+            Some(stock_report_permission(schema))
         }
         ["ui", "reports", "cogs"] => {
-            crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
+            Some(stock_report_permission(schema))
         }
-        // Step 10.2 + 10.3: integrity page, outbox, print invoice.
-        ["ui", "system", "verify"] => None,
-        ["ui", "outbox"] => None,
+        // BUG-06: the matching UI pages must not bypass the API
+        // permission map — both render the same sensitive data.
+        ["ui", "system", "verify"] => Some(("system".to_string(), "admin".to_string())),
+        ["ui", "outbox"] => Some(("outbox".to_string(), "read".to_string())),
         // v1.0, block 3: approval queue page (covered by the generic
         // ["ui", entity] arm below too, but listed for clarity).
         ["ui", "approval"] if *method == Method::GET => {
@@ -1079,8 +1127,9 @@ fn required_permission(
             Some((doc.to_string(), "read".to_string()))
         }
         ["ui", "reports", "trial-balance"] => {
-            crate::metadata::accounting_register(schema)
-                .map(|r| (r.name.clone(), "read".to_string()))
+            Some(register_report_permission(
+                crate::metadata::accounting_register(schema),
+            ))
         }
         ["ui", "jobs"] if *method == Method::GET => {
             Some(("jobs".to_string(), "read".to_string()))
@@ -1116,7 +1165,10 @@ fn required_permission(
         ["ui", "documents", _, _, "create-based-on", target] if *method == Method::POST => {
             Some((target.to_string(), "create".to_string()))
         }
-        _ => None,
+        // BUG-03 default-deny: an unmapped protected route is not a
+        // free pass. The middleware rejects this sentinel outright,
+        // including for a `*`/`*` admin role.
+        _ => Some((DENIED_ENTITY.to_string(), DENIED_ACTION.to_string())),
     }
 }
 
@@ -1169,8 +1221,9 @@ pub async fn auth_middleware(
     // login page itself loads app.css from there (step 10.0).
     // /metrics is public as well (v1.0, block 2 — Prometheus scrapes
     // it without credentials, like /health).
-    // v1.0, block 3: Uzbekistan payment webhooks are public too —
-    // the providers cannot log in; the signature is the auth.
+    // Uzbekistan payment webhooks are public too — the providers
+    // cannot log in; the signature is the auth. The Bank-Client
+    // export is NOT a webhook: it is admin-only (BUG-06).
     if path == "/health"
         || path == "/metrics"
         || path == "/login"
@@ -1179,7 +1232,6 @@ pub async fn auth_middleware(
         || path == "/api/payments/click"
         || path == "/api/payments/payme"
         || path == "/api/payments/uzum"
-        || path == "/api/payments/bank-client"
         || path.starts_with("/static/")
     {
         return next.run(req).await;
@@ -1251,7 +1303,12 @@ pub async fn auth_middleware(
     }
     let auth = Auth::User(session);
     if let Some((entity, action)) = required_permission(&state.schema_snapshot(), &path, &method) {
-        if !auth.can(&state.schema_snapshot(), &entity, &action) {
+        // An unmapped route is denied even for an admin with `*`/`*`:
+        // wildcard permissions must not silently widen the route map.
+        if entity == DENIED_ENTITY
+            || action == DENIED_ACTION
+            || !auth.can(&state.schema_snapshot(), &entity, &action)
+        {
             return forbidden(&path, lang);
         }
     }

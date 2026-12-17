@@ -289,6 +289,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/configurator/document", post(configurator::add_document))
         .route("/api/configurator/enum", post(configurator::add_enum))
         .route("/api/configurator/field", post(configurator::add_field))
+        // BUG-16: documented alias clients use for the same
+        // {kind, entity, field} payload.
+        .route("/api/configurator/entity", post(configurator::add_field))
         .route("/api/configurator/template", post(configurator::add_template))
         .route("/api/configurator/{kind}/{name}", delete(configurator::delete_item))
         // v1.0, block 2: 1C exchange import (XML/CSV).
@@ -338,8 +341,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/approval/{id}/approve", post(approval::approve_queue))
         .route("/api/approval/{id}/reject", post(approval::reject_queue))
         .route("/api/system/anomalies", get(anomaly::anomalies))
-        // v1.0, block 3: Uzbekistan payment webhooks + Bank-Client export.
-        // Public (no session): the provider signature is the auth.
+        // Uzbekistan payment webhooks are public (the provider
+        // signature is the auth). The Bank-Client export below is
+        // admin-only — it is a financial report, not a webhook.
         .route("/api/payments/click", post(uz_payments::click_webhook))
         .route("/api/payments/payme", post(uz_payments::payme_webhook))
         .route("/api/payments/uzum", post(uz_payments::uzum_webhook))
@@ -375,6 +379,15 @@ async fn main() -> anyhow::Result<()> {
         )
         // Step 8.3: the audit trail of one row.
         .route("/api/audit/{entity}/{id}", get(api::get_audit))
+        // BUG-05: ESF / e-invoice export for sales invoices.
+        .route(
+            "/api/sales_invoice/{id}/esf.json",
+            get(api::esf_json_document),
+        )
+        .route(
+            "/api/sales_invoice/{id}/esf.xml",
+            get(api::esf_xml_document),
+        )
         // Step 2: auto-generated HTMX UI fragments. Step 4.2: line rows.
         // Step 5.2: dashboard. Step 7.4: jobs page.
         // Step 10.2: COGS report, integrity page, outbox.

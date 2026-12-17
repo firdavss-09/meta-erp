@@ -38,6 +38,12 @@ for item in doc.items {
         factor = dec(1);
     }
     let base_qty = dec(item.quantity) * dec(factor);
+    // BUG-01: a zero or negative quantity is refused here too — the API
+    // rejects it on create/propose/post, and the script must never turn
+    // a negative sale into a stock increase (quantity: -base_qty).
+    if base_qty <= 0 {
+        throw `Miqdor musbat bo'lishi kerak: ${item.product} (quantity: ${item.quantity})`;
+    }
     let key = item.product + "|" + doc.warehouse;
     let have = dec(0);
     let raw_have = stock[key];

@@ -10,8 +10,9 @@
 //! Secrets come from the environment — never from code or the schema:
 //! `CLICK_SECRET` + `CLICK_SERVICE_ID`, `PAYME_KEY` (+ `PAYME_LOGIN`,
 //! default `Paycom`), `UZUM_SECRET` (+ `UZUM_MERCHANT_ID`). A handler
-//! with its secret unset answers 500 "provider not configured" and
-//! records nothing.
+//! with its secret unset answers 503 Service Unavailable ("provider not
+//! configured") — a deployment problem, not a bad request, and records
+//! nothing.
 //!
 //! Signature schemes (per the providers' public documentation):
 //! * Click SHOP API — MD5 `sign_string` over the request fields and
@@ -638,7 +639,7 @@ pub async fn click_webhook(
         Ok(s) if !s.trim().is_empty() => s,
         _ => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "click_not_configured",
                     "error_note": "CLICK_SECRET is not set" })),
             )
@@ -864,7 +865,7 @@ pub async fn payme_webhook(
         Ok(s) if !s.trim().is_empty() => s,
         _ => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "payme_not_configured",
                     "error_note": "PAYME_KEY is not set" })),
             )
@@ -1238,7 +1239,7 @@ pub async fn uzum_webhook(
         Ok(s) if !s.trim().is_empty() => s,
         _ => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "uzum_not_configured",
                     "error_note": "UZUM_SECRET is not set" })),
             )

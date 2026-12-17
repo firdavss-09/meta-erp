@@ -8,6 +8,7 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value as JsonValue};
+use rust_decimal::Decimal;
 use crate::db::AnyPool;
 
 use crate::db;
@@ -169,6 +170,10 @@ pub async fn create_entity(
     let obj = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
+    // BUG-07: a filtered role may only create rows in its own org.
+    if let Some((field, expected)) = write_row_filter(&state.schema_snapshot(), &auth, &entity) {
+        check_write_scope(&entity, &field, &expected, obj.get(&field).and_then(|v| v.as_str()))?;
+    }
     let username = auth.username().map(|s| s.to_string());
     let mut tx = state.pool.begin().await?;
     let result = create_in_tx(&state, &mut tx, &entity, obj, username.as_deref()).await;
@@ -184,6 +189,146 @@ pub async fn create_entity(
     }
 }
 
+/// BUG-07: the row filter that applies to a WRITE by this user, if any.
+/// The schema's `row_filters` were read-only until now; a restricted
+/// role must not be able to create or edit a row in another branch.
+pub(crate) fn write_row_filter(
+    schema: &Schema,
+    auth: &crate::auth::Auth,
+    entity: &crate::metadata::EntityDef,
+) -> Option<(String, String)> {
+    write_row_filter_for(schema, auth.role(), auth.organization(), entity)
+}
+
+/// Same check as [`write_row_filter`] for callers that already hold the
+/// role and organization (the HTML form handlers).
+pub(crate) fn write_row_filter_for(
+    schema: &Schema,
+    role: Option<&str>,
+    org: Option<&str>,
+    entity: &crate::metadata::EntityDef,
+) -> Option<(String, String)> {
+    let role = role?;
+    crate::security::apply_row_filter(schema, role, &entity.name, org)
+}
+
+/// Compare a value being written against the role's row filter.
+/// `None` (field missing) is rejected too — fail closed on writes.
+pub(crate) fn check_write_scope(
+    entity: &crate::metadata::EntityDef,
+    field: &str,
+    expected: &str,
+    value: Option<&str>,
+) -> Result<(), ApiError> {
+    if value == Some(expected) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(format!(
+            "{}: you may only write rows in your own organization ({})",
+            entity.name, expected
+        )))
+    }
+}
+
+/// BUG-07: check a write against an EXISTING row (post/unpost/add-line
+/// paths have no org field in their body, so the stored header value
+/// is the one that matters).
+pub(crate) async fn check_write_scope_for_id(
+    state: &ApiState,
+    auth: &crate::auth::Auth,
+    entity: &crate::metadata::EntityDef,
+    id: &str,
+) -> Result<(), ApiError> {
+    if let Some((field, expected)) = write_row_filter(state, auth, entity) {
+        let value = db::get_row(&state.pool, entity, id).await?.and_then(|row| {
+            row.get(&field)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+        check_write_scope(entity, &field, &expected, value.as_deref())?;
+    }
+    Ok(())
+}
+
+/// BUG-10: validate Uzbekistan requisites (MXIK/IKPU 17 digits,
+/// TIN/STIR 9 or PINFL 14, bank MFO 5) on every create/update body.
+/// Unknown fields and empty values are left to the schema's own rules.
+pub(crate) fn validate_uz_requisites(obj: &serde_json::Map<String, JsonValue>) -> Result<(), ApiError> {
+    for (field, value) in obj {
+        let text = match value {
+            JsonValue::String(s) => s.as_str(),
+            JsonValue::Number(n) => {
+                // A JSON number is still checked as digits, e.g. 123456789.
+                let s = n.to_string();
+                crate::uz_tax::validate_requisite(field, &s).map_err(ApiError::bad_request)?;
+                continue;
+            }
+            _ => continue,
+        };
+        crate::uz_tax::validate_requisite(field, text).map_err(ApiError::bad_request)?;
+    }
+    Ok(())
+}
+
+/// BUG-01 / BUG-02 / BUG-14: validate a document's tabular section
+/// before it is stored (create, propose, approve) or edited: a
+/// document whose schema declares lines must carry at least one, and
+/// every line must have a positive `quantity` (when the line schema
+/// has a `quantity` field) and a non-negative `price` (when it has a
+/// `price` field). Returns 400 Bad Request — never stores a document
+/// that cannot be posted.
+pub(crate) fn validate_document_lines(
+    entity: &crate::metadata::EntityDef,
+    lines: &[Vec<(String, DynValue)>],
+) -> Result<(), ApiError> {
+    if entity.kind != EntityKind::Document || entity.lines.is_empty() {
+        return Ok(());
+    }
+    if lines.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "{}: a document needs at least one line (lines is empty)",
+            entity.name
+        )));
+    }
+    let has_qty = entity.lines.iter().any(|f| f.name == "quantity");
+    let has_price = entity.lines.iter().any(|f| f.name == "price");
+    for (i, line) in lines.iter().enumerate() {
+        if has_qty {
+            let qty = line
+                .iter()
+                .find(|(name, _)| name == "quantity")
+                .map(|(_, value)| value);
+            let positive = match qty {
+                Some(DynValue::Dec(d)) => *d > Decimal::ZERO,
+                Some(DynValue::Int(n)) => *n > 0,
+                _ => false,
+            };
+            if !positive {
+                return Err(ApiError::bad_request(format!(
+                    "lines[{}]: quantity must be greater than 0",
+                    i
+                )));
+            }
+        }
+        if has_price {
+            if let Some((_, value)) = line.iter().find(|(name, _)| name == "price") {
+                let negative = match value {
+                    DynValue::Dec(d) => *d < Decimal::ZERO,
+                    DynValue::Int(n) => *n < 0,
+                    _ => false,
+                };
+                if negative {
+                    return Err(ApiError::bad_request(format!(
+                        "lines[{}]: price must not be negative",
+                        i
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The shared insert path for a create (v1.0, block 3): the AI
 /// Approval Queue's approve step calls this directly, so an approved
 /// proposal is inserted by exactly the same code as an API create
@@ -195,6 +340,7 @@ pub(crate) async fn create_in_tx(
     obj: &serde_json::Map<String, JsonValue>,
     username: Option<&str>,
 ) -> Result<JsonValue, ApiError> {
+    validate_uz_requisites(obj)?;
     if entity.kind == EntityKind::Register {
         if entity.register_type != RegisterType::Information {
             return Err(ApiError::bad_request(
@@ -266,6 +412,10 @@ pub(crate) async fn create_in_tx(
             lines.push(line_fields);
         }
     }
+    // BUG-01 / BUG-02 / BUG-14: reject an empty or non-positive
+    // document before anything is inserted. Propose and approve run
+    // through this same function, so they inherit the check.
+    validate_document_lines(entity, &lines)?;
 
     db::insert_row(&mut **tx, entity, &id, &fields, date.as_deref()).await?;
     for (i, line_fields) in lines.iter().enumerate() {
@@ -326,6 +476,23 @@ pub async fn update_entity(
     let obj = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
+    validate_uz_requisites(obj)?;
+    // BUG-07: for an update with no explicit org in the body, the
+    // existing row's org is checked — otherwise a cashier could edit a
+    // Branch-2 document by sending only the fields they want to change.
+    if let Some((field, expected)) = write_row_filter(&state.schema_snapshot(), &auth, &entity) {
+        let value = match obj.get(&field).and_then(|v| v.as_str()) {
+            Some(v) => Some(v.to_string()),
+            None => db::get_row(&state.pool, &entity, &id)
+                .await?
+                .and_then(|row| {
+                    row.get(&field)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                }),
+        };
+        check_write_scope(&entity, &field, &expected, value.as_deref())?;
+    }
     if obj.contains_key("posted") {
         return Err(ApiError::bad_request(
             "use /post or /unpost to change the posted state",
@@ -434,6 +601,11 @@ async fn update_in_tx(
     if let Some(d) = date_update {
         fields.push(("date".to_string(), DynValue::Text(d)));
     }
+    // BUG-01: an edit that replaces the lines with an empty or
+    // non-positive set is rejected before anything changes.
+    if let Some(lines) = &new_lines {
+        validate_document_lines(entity, lines)?;
+    }
     let updated = db::update_row(&mut **tx, entity, id, &fields, expected_version).await?;
     if !updated {
         return Err(ApiError::conflict(format!(
@@ -529,12 +701,73 @@ async fn delete_in_tx(
 /// JSON diff (old_value vs new_value).
 pub async fn get_audit(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), &entity_name)
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &entity_name)
         .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
-    let entries = db::audit_entries(&state.pool, &entity.name, &id).await?;
+    let mut entries = db::audit_entries(&state.pool, &entity.name, &id).await?;
+    // BUG-04: the audit trail used to be reachable with only `read`
+    // on the target entity and leaked the full old/new payload. The
+    // route now needs `audit:read` (auth.rs), and the same row/field
+    // filters as a normal read are applied to every diff inside it.
+    if let Some((field, expected)) = crate::security::apply_row_filter(
+        &schema,
+        auth.role().unwrap_or(""),
+        &entity.name,
+        auth.organization(),
+    ) {
+        entries.retain(|entry| {
+            ["old_value", "new_value"].iter().any(|key| {
+                entry
+                    .get(*key)
+                    .and_then(|value| value.get(&field))
+                    .and_then(|v| v.as_str())
+                    == Some(expected.as_str())
+            })
+        });
+    }
+    for entry in &mut entries {
+        for key in ["old_value", "new_value"] {
+            if let Some(value) = entry.get_mut(key) {
+                crate::security::strip_hidden_fields(&schema, auth.role(), &entity.name, value);
+            }
+        }
+    }
     Ok(Json(json!(entries)))
+}
+
+// ---------------------------------------------------------------------------
+// BUG-05 — ESF (e-invoice) export.
+// ---------------------------------------------------------------------------
+
+/// GET /api/sales_invoice/{id}/esf.json — Faktura.uz-style JSON.
+pub async fn esf_json_document(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
+    Path(id): Path<String>,
+) -> Result<Json<JsonValue>, ApiError> {
+    let doc = crate::esf::resolve_sales_invoice(&state, &auth, &id).await?;
+    let value = crate::esf::esf_json_value(&doc).map_err(ApiError::bad_request)?;
+    Ok(Json(value))
+}
+
+/// GET /api/sales_invoice/{id}/esf.xml — soliq.uz-style XML.
+pub async fn esf_xml_document(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let doc = crate::esf::resolve_sales_invoice(&state, &auth, &id).await?;
+    let xml = crate::esf::soliq_xml(&doc).map_err(ApiError::bad_request)?;
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/xml; charset=utf-8",
+        )],
+        xml,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -544,8 +777,13 @@ pub async fn get_audit(
 /// POST /api/documents/{doc_name}/{id}/post
 pub async fn post_document(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((doc_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &doc_name)
+        .ok_or_else(|| ApiError::not_found(format!("document '{}' not found", doc_name)))?;
+    check_write_scope_for_id(&state, &auth, &entity, &id).await?;
     let summary = crate::posting::post_document(
         &state.pool,
         &state.schema_snapshot(),
@@ -561,8 +799,13 @@ pub async fn post_document(
 /// POST /api/documents/{doc_name}/{id}/unpost
 pub async fn unpost_document(
     State(state): State<ApiState>,
+    Extension(auth): Extension<crate::auth::Auth>,
     Path((doc_name, id)): Path<(String, String)>,
 ) -> Result<Json<JsonValue>, ApiError> {
+    let schema = state.schema_snapshot();
+    let entity = crate::metadata::resolve_entity(&schema, &doc_name)
+        .ok_or_else(|| ApiError::not_found(format!("document '{}' not found", doc_name)))?;
+    check_write_scope_for_id(&state, &auth, &entity, &id).await?;
     let summary =
         crate::posting::unpost_document(&state.pool, &state.schema_snapshot(), &doc_name, &id).await?;
     Ok(Json(summary))

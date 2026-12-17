@@ -97,6 +97,9 @@ pub async fn create_based_on(
     let schema = state.schema_snapshot();
     let (source_entity, target_entity, rule) =
         resolve_based_on_rule(&schema, &doc_name, &target_name)?;
+    // BUG-07: the target document inherits the source organization,
+    // so a restricted role must own the source row before copying it.
+    crate::api::check_write_scope_for_id(&state, &auth, &source_entity, &id).await?;
     let username = auth.username().map(|s| s.to_string());
 
     let mut tx = state.pool.begin().await?;
@@ -134,6 +137,9 @@ pub async fn create_based_on_form(
     let schema = state.schema_snapshot();
     let (source_entity, target_entity, rule) =
         resolve_based_on_rule(&schema, &doc_name, &target_name)?;
+    // BUG-07: the target document inherits the source organization,
+    // so a restricted role must own the source row before copying it.
+    crate::api::check_write_scope_for_id(&state, &auth, &source_entity, &id).await?;
     let username = auth.username().map(|s| s.to_string());
 
     let mut tx = state.pool.begin().await?;

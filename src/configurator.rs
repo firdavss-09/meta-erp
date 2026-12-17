@@ -245,12 +245,40 @@ async fn mutation_response(
 // Body helpers
 // ---------------------------------------------------------------------------
 
+/// Examples used in 400 responses. They double as the "what do I send?"
+/// answer for clients that only read the error text (BUG-16).
+fn body_example(key: &str) -> &'static str {
+    match key {
+        "kind" => "one of \"catalog\", \"document\" or \"lines\"",
+        "entity" => "an existing catalog/document name, e.g. \"products\"",
+        "field" => "an object like {\"name\":\"warranty_months\",\"type\":\"number\"}",
+        "name" => "a unique identifier such as \"warranty_months\"",
+        "document" => "an existing document name, e.g. \"sales_invoice\"",
+        _ => "a non-empty string",
+    }
+}
+
 fn req_string(body: &JsonValue, key: &str) -> Result<String, ApiError> {
-    body.get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request(format!("missing or empty '{}'", key)))
+    match body.get(key) {
+        None => Err(ApiError::bad_request(format!(
+            "missing required field '{}'; expected {}",
+            key,
+            body_example(key)
+        ))),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "field '{}' must be a non-empty string; got {}. Expected {}",
+                        key, v, body_example(key)
+                    ))
+                })?;
+            Ok(s.to_string())
+        }
+    }
 }
 
 fn opt_string(body: &JsonValue, key: &str) -> String {
@@ -503,8 +531,12 @@ async fn add_enum_inner(
     Ok(json!({ "ok": true, "message": message }))
 }
 
-/// POST /api/configurator/field
+/// POST /api/configurator/field (also /api/configurator/entity)
 /// {"entity","kind":"catalog"|"document"|"lines","field":{...}}
+///
+/// The alias exists because both names are used by API clients: the
+/// payload always targets an entity (catalog/document/lines) and adds
+/// one field to it. Both paths share this handler and the same 400s.
 pub async fn add_field(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -514,27 +546,56 @@ pub async fn add_field(
     mutation_response(&state, &headers, result).await
 }
 
+const FIELD_PAYLOAD_EXAMPLE: &str = "{\"kind\":\"catalog\",\"entity\":\"products\",\"field\":{\"name\":\"warranty_months\",\"type\":\"number\"}}";
+
 async fn add_field_inner(
     state: &ApiState,
     body: &Bytes,
     headers: &HeaderMap,
 ) -> Result<JsonValue, ApiError> {
     let body = parse_body(body.clone(), headers).await?;
-    let entity = req_string(&body, "entity")?;
-    let kind = req_string(&body, "kind")?;
+    let entity = req_string(&body, "entity").map_err(|e| {
+        ApiError::bad_request(format!(
+            "{} Example body: {}",
+            e.message, FIELD_PAYLOAD_EXAMPLE
+        ))
+    })?;
+    let kind = req_string(&body, "kind").map_err(|e| {
+        ApiError::bad_request(format!(
+            "{} Example body: {}",
+            e.message, FIELD_PAYLOAD_EXAMPLE
+        ))
+    })?;
     if !["catalog", "document", "lines"].contains(&kind.as_str()) {
-        return Err(ApiError::bad_request(
-            "kind must be \"catalog\", \"document\" or \"lines\"",
-        ));
+        return Err(ApiError::bad_request(format!(
+            "field 'kind' must be one of \"catalog\", \"document\" or \"lines\"; got \"{}\". Use \"catalog\" for a catalog field, \"document\" for a document header field, or \"lines\" for a document line field. Example body: {}",
+            kind, FIELD_PAYLOAD_EXAMPLE
+        )));
     }
     let field_value = body
         .get("field")
+        .filter(|v| !v.is_null())
         .cloned()
-        .ok_or_else(|| ApiError::bad_request("missing 'field'"))?;
-    let field: FieldDef = serde_json::from_value(field_value)
-        .map_err(|e| ApiError::bad_request(format!("'field': {}", e)))?;
+        .ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "missing required field 'field'; expected an object with \"name\" and \"type\", e.g. {{\"name\":\"warranty_months\",\"type\":\"number\"}}. Use \"ref\": \"<catalog>\" for reference fields and \"enum\": \"<name>\" for enum fields. Example body: {}",
+                FIELD_PAYLOAD_EXAMPLE
+            ))
+        })?;
+    if !field_value.is_object() {
+        return Err(ApiError::bad_request(format!(
+            "field 'field' must be a JSON object; got {}. Example body: {}",
+            field_value, FIELD_PAYLOAD_EXAMPLE
+        )));
+    }
+    let field: FieldDef = serde_json::from_value(field_value).map_err(|e| {
+        ApiError::bad_request(format!(
+            "invalid 'field': {}. Expected {{\"name\":\"<identifier>\",\"type\":\"string|number|integer|boolean|date|reference|uuid|enum\"}}. Example body: {}",
+            e, FIELD_PAYLOAD_EXAMPLE
+        ))
+    })?;
     check_identifier(&field.name, "field")
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(|e| ApiError::bad_request(format!("{} Example body: {}", e, FIELD_PAYLOAD_EXAMPLE)))?;
     let message = crate::i18n::t(crate::i18n::lang_from_headers(headers), "config.field_added")
         .replace("{name}", &entity);
     apply_mutation(state, move |schema| {

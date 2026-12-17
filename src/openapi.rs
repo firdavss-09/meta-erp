@@ -174,6 +174,15 @@ fn resp_json(description: &str, schema: Value) -> Value {
     json!({"description": description, "content": {"application/json": {"schema": schema}}})
 }
 
+fn resp_text(description: &str, media_type: &str) -> Value {
+    let mut content = Map::new();
+    content.insert(
+        media_type.to_string(),
+        json!({"schema": {"type": "string"}}),
+    );
+    json!({"description": description, "content": content})
+}
+
 fn body_json(description: &str, schema: Value, example: Option<Value>) -> Value {
     let mut content = json!({"application/json": {"schema": schema}});
     if let Some(ex) = example {
@@ -229,6 +238,172 @@ fn id_param(entity: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Configurator request bodies (BUG-16)
+// ---------------------------------------------------------------------------
+
+/// A field definition, serialized exactly like `metadata::FieldDef`:
+/// `type` is the enum discriminant, `ref`/`enum` are optional and
+/// conditionally required by the server.
+fn configurator_field_def_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "type"],
+        "description": "One metadata field. The server additionally requires `ref` when type is `reference` and `enum` when type is `enum`.",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "SQL-safe identifier: starts with a letter or underscore, then letters/digits/underscores only."
+            },
+            "type": {
+                "type": "string",
+                "enum": ["string", "number", "integer", "boolean", "date", "reference", "uuid", "enum"],
+                "description": "Column type. Must be lowercase."
+            },
+            "ref": {
+                "type": "string",
+                "description": "Required when type is `reference`: name of the catalog this field points to."
+            },
+            "enum": {
+                "type": "string",
+                "description": "Required when type is `enum`: name of a top-level enum from schema.yaml."
+            }
+        },
+        "example": {"name": "warranty_months", "type": "number"}
+    })
+}
+
+/// Payload used by both `/api/configurator/field` and its documented
+/// alias `/api/configurator/entity`.
+fn configurator_field_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["kind", "entity", "field"],
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["catalog", "document", "lines"],
+                "description": "Where to add the field: `catalog` = catalog header, `document` = document header, `lines` = document tabular section."
+            },
+            "entity": {
+                "type": "string",
+                "description": "Existing catalog/document name, matched case-insensitively (e.g. `products`, `sales_invoice`)."
+            },
+            "field": {
+                "$ref": "#/components/schemas/ConfiguratorFieldDef"
+            }
+        },
+        "example": {
+            "kind": "catalog",
+            "entity": "products",
+            "field": {"name": "warranty_months", "type": "number"}
+        }
+    })
+}
+
+fn configurator_catalog_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": {"type": "string", "description": "Unique SQL-safe catalog name (letters, digits, underscores)."},
+            "label": {"type": "string", "description": "Human-readable label; defaults to name."},
+            "fields": {
+                "type": "array",
+                "description": "Initial fields; an empty array is allowed.",
+                "items": {"$ref": "#/components/schemas/ConfiguratorFieldDef"}
+            }
+        },
+        "example": {
+            "name": "brands",
+            "label": "Brands",
+            "fields": [{"name": "name", "type": "string"}]
+        }
+    })
+}
+
+fn configurator_document_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": {"type": "string", "description": "Unique SQL-safe document name."},
+            "label": {"type": "string", "description": "Human-readable label; defaults to name."},
+            "fields": {
+                "type": "array",
+                "description": "Header fields.",
+                "items": {"$ref": "#/components/schemas/ConfiguratorFieldDef"}
+            },
+            "lines": {
+                "type": "array",
+                "description": "Tabular-section fields.",
+                "items": {"$ref": "#/components/schemas/ConfiguratorFieldDef"}
+            },
+            "based_on": {
+                "type": "array",
+                "description": "Optional create-based-on rules (same shape as schema.yaml).",
+                "items": {"type": "object"}
+            }
+        },
+        "example": {
+            "name": "repair_order",
+            "label": "Repair order",
+            "fields": [{"name": "client", "type": "reference", "ref": "clients"}],
+            "lines": [{"name": "product", "type": "reference", "ref": "products"}, {"name": "quantity", "type": "number"}]
+        }
+    })
+}
+
+fn configurator_enum_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "values"],
+        "properties": {
+            "name": {"type": "string", "description": "Unique enum name used by fields with `type: enum`."},
+            "values": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+                "description": "At least one value. Form posts may send a comma-separated string instead."
+            }
+        },
+        "example": {"name": "payment_method", "values": ["cash", "card", "transfer"]}
+    })
+}
+
+fn configurator_template_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "document"],
+        "properties": {
+            "name": {"type": "string", "description": "Unique print template name."},
+            "label": {"type": "string", "description": "Human-readable label."},
+            "document": {"type": "string", "description": "Document name this template prints."},
+            "title": {"type": "string", "description": "Printed title."},
+            "header_fields": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Header field names; form posts may send a comma-separated string."
+            },
+            "line_fields": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Line field names; form posts may send a comma-separated string."
+            },
+            "footer": {"type": "string", "description": "Printed footer text."}
+        },
+        "example": {
+            "name": "invoice_print",
+            "label": "Invoice",
+            "document": "sales_invoice",
+            "title": "Invoice",
+            "header_fields": ["id", "date"],
+            "line_fields": ["product", "quantity", "price"],
+            "footer": "Thank you"
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // The document
 // ---------------------------------------------------------------------------
 
@@ -280,6 +455,16 @@ pub fn build_openapi(schema: &Schema) -> Value {
             ),
         );
     }
+
+    // BUG-16: configurator bodies are explicit instead of `object`.
+    components.insert(
+        "ConfiguratorFieldDef".to_string(),
+        configurator_field_def_schema(),
+    );
+    components.insert(
+        "ConfiguratorFieldRequest".to_string(),
+        configurator_field_request_schema(),
+    );
 
     let add_path = |paths: &mut Map<String, Value>, path: &str, ops: Map<String, Value>| {
         paths.insert(path.to_string(), Value::Object(ops));
@@ -487,6 +672,50 @@ pub fn build_openapi(schema: &Schema) -> Value {
         }
     }
 
+    // -- Uzbekistan ESF (electronic invoice) exports. --
+    add_path(
+        &mut paths,
+        "/api/sales_invoice/{id}/esf.json",
+        ops_map(vec![(
+            "get",
+            with_params(
+                with_responses(
+                    op(
+                        "Sales invoice as ESF JSON",
+                        "ESF",
+                        "Faktura.uz-style electronic invoice: seller/buyer STIR, lines with MXIK, QQS 12%, net/gross totals. Generated locally; nothing is sent to the operator.",
+                    ),
+                    json!({
+                        "200": resp_json("Factura document", json!({"type": "object"})),
+                        "400": resp("Missing STIR/MXIK or invalid line data"),
+                    }),
+                ),
+                vec![id_param("sales_invoice")],
+            ),
+        )]),
+    );
+    add_path(
+        &mut paths,
+        "/api/sales_invoice/{id}/esf.xml",
+        ops_map(vec![(
+            "get",
+            with_params(
+                with_responses(
+                    op(
+                        "Sales invoice as ESF XML",
+                        "ESF",
+                        "soliq.uz-style XML with the same data as esf.json (QQS 12%, STIR, MXIK). Generated locally; validate against the current XSD before submitting.",
+                    ),
+                    json!({
+                        "200": resp_text("Factura XML", "application/xml"),
+                        "400": resp("Missing STIR/MXIK or invalid line data"),
+                    }),
+                ),
+                vec![id_param("sales_invoice")],
+            ),
+        )]),
+    );
+
     // -- Reports. --
     add_path(
         &mut paths,
@@ -634,8 +863,8 @@ pub fn build_openapi(schema: &Schema) -> Value {
             "post",
             with_params(
                 with_responses(
-                    op("Re-post from a date", "System", "Unpost (newest first) then re-post (oldest first) every posted document dated at or after ?date=. On failure it stops and names the document; the unposted ones stay drafts."),
-                    json!({"200": resp_json("Repost summary", json!({"type": "object"})), "400": resp("Repost failed part-way")}),
+                    op("Re-post from a date", "System", "Unpost (newest first) then re-post (oldest first) every posted document dated at or after ?date=. Drafts are skipped and listed in `skipped_drafts` (id, type, date). On failure it stops and names the document; the unposted ones stay drafts."),
+                    json!({"200": resp_json("Repost summary", json!({"type": "object", "properties": {"from": {"type": "string"}, "reposted": {"type": "integer"}, "documents": {"type": "array"}, "skipped_drafts": {"type": "array", "items": {"type": "object", "properties": {"document": {"type": "string"}, "id": {"type": "string"}, "date": {"type": "string"}}}}, "skipped_drafts_count": {"type": "integer"}}})), "400": resp("Repost failed part-way")}),
                 ),
                 vec![param("date", "query", "ISO8601 timestamp (required)", true)],
             ),
@@ -647,7 +876,7 @@ pub fn build_openapi(schema: &Schema) -> Value {
         ops_map(vec![(
             "get",
             with_responses(
-                op("Anomaly detector", "System", "Heuristic flags: unbalanced ledger, zero-total documents, duplicates, price outliers. Heuristics, not proof of fraud."),
+                op("Anomaly detector", "System", "Heuristic flags over POSTED documents only: unbalanced ledger, zero/negative totals, negative quantities, duplicate documents and price outliers (deviation from the historical median: >3x low, >5x medium, >10x high). Heuristics, not proof of fraud."),
                 json!({"200": resp_json("Anomalies", json!({"type": "object", "properties": {"checked": {"type": "integer"}, "anomalies": {"type": "array"}}}))}),
             ),
         )]),
@@ -808,12 +1037,37 @@ pub fn build_openapi(schema: &Schema) -> Value {
             ),
         ]),
     );
-    for (suffix, summary, desc) in [
-        ("catalog", "Configurator: add catalog", "Add a catalog to the schema and hot-reload."),
-        ("document", "Configurator: add document", "Add a document to the schema and hot-reload."),
-        ("enum", "Configurator: add enum", "Add an enum to the schema and hot-reload."),
-        ("field", "Configurator: add field", "Add a field to a catalog or document and hot-reload."),
-        ("template", "Configurator: add print template", "Add a print template and hot-reload."),
+    for (suffix, summary, desc, body_schema) in [
+        (
+            "catalog",
+            "Configurator: add catalog",
+            "Add a catalog to the schema and hot-reload. Body: name (required), label, fields[].",
+            configurator_catalog_request_schema(),
+        ),
+        (
+            "document",
+            "Configurator: add document",
+            "Add a document to the schema and hot-reload. Body: name (required), label, fields[], lines[], based_on[].",
+            configurator_document_request_schema(),
+        ),
+        (
+            "enum",
+            "Configurator: add enum",
+            "Add an enum to the schema and hot-reload. Body: name and a non-empty values[] array.",
+            configurator_enum_request_schema(),
+        ),
+        (
+            "field",
+            "Configurator: add field",
+            "Add one field to an existing catalog or document. Body: kind, entity, field. See also the /api/configurator/entity alias.",
+            entity_ref("ConfiguratorFieldRequest"),
+        ),
+        (
+            "template",
+            "Configurator: add print template",
+            "Add a print template and hot-reload. Body: name, document (required), label, title, header_fields[], line_fields[], footer.",
+            configurator_template_request_schema(),
+        ),
     ] {
         add_path(
             &mut paths,
@@ -823,13 +1077,48 @@ pub fn build_openapi(schema: &Schema) -> Value {
                 with_body(
                     with_responses(
                         op(summary, "Configurator", desc),
-                        json!({"200": resp_json("Result", json!({"type": "object"}))}),
+                        json!({
+                            "200": resp_json("Result", json!({"type": "object", "properties": {"ok": {"type": "boolean"}, "message": {"type": "string"}}})),
+                            "400": resp("Bad request — missing/invalid body field; the error text includes a complete example payload")
+                        }),
                     ),
-                    body_json("Mutation", json!({"type": "object"}), None),
+                    body_json(
+                        "Mutation body — exact fields are documented in the schema and example",
+                        body_schema,
+                        None,
+                    ),
                 ),
             )]),
         );
     }
+    // BUG-16: this is the name QA used for the same payload. The live
+    // route is registered in main.rs; documenting it here stops clients
+    // from guessing the body fields by trial and error.
+    add_path(
+        &mut paths,
+        "/api/configurator/entity",
+        ops_map(vec![(
+            "post",
+            with_body(
+                with_responses(
+                    op(
+                        "Configurator: add field to entity (alias)",
+                        "Configurator",
+                        "Alias of POST /api/configurator/field. Identical body: kind, entity, field. `kind` selects catalog / document / lines; `entity` names the target; `field` is a FieldDef object with `name` and `type` (plus `ref` or `enum` where required).",
+                    ),
+                    json!({
+                        "200": resp_json("Result", json!({"type": "object", "properties": {"ok": {"type": "boolean"}, "message": {"type": "string"}}})),
+                        "400": resp("Bad request — missing/invalid kind, entity or field")
+                    }),
+                ),
+                body_json(
+                    "Add field to entity: {kind, entity, field}",
+                    entity_ref("ConfiguratorFieldRequest"),
+                    None,
+                ),
+            ),
+        )]),
+    );
     add_path(
         &mut paths,
         "/api/configurator/{kind}/{name}",
@@ -877,7 +1166,7 @@ pub fn build_openapi(schema: &Schema) -> Value {
             "get",
             with_params(
                 with_responses(
-                    op("Bank-Client export", "Payments", "1C-format Bank-Client export of the payments ledger. Public."),
+                    op("Bank-Client export", "Payments", "1C-format Bank-Client export of the payments ledger. RBAC mode requires `payments:export` (admin); it is not public."),
                     json!({"200": resp("Bank-Client text")}),
                 ),
                 vec![

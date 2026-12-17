@@ -250,6 +250,16 @@ pub async fn propose_document(
         .as_object()
         .cloned()
         .ok_or_else(|| ApiError::bad_request("body must be a JSON object"))?;
+    // BUG-07: proposing is a create intent — a restricted role may
+    // not queue a document for another organization either.
+    if let Some((field, expected)) = crate::api::write_row_filter(&schema, &auth, &entity) {
+        crate::api::check_write_scope(
+            &entity,
+            &field,
+            &expected,
+            obj.get(&field).and_then(|v| v.as_str()),
+        )?;
+    }
     // Pin the id now, so the row the approval later creates is the
     // same row the proposal was validated as. A client-supplied id
     // is kept as-is.

@@ -390,6 +390,9 @@ async fn create_and_post(
             lines.push(line_fields);
         }
     }
+    // BUG-01: the tool creates a document, so it obeys the same line
+    // rules as the API create (non-empty lines, quantity > 0, price >= 0).
+    crate::api::validate_document_lines(&entity, &lines)?;
 
     let id = fields_obj
         .get("id")
@@ -401,12 +404,14 @@ async fn create_and_post(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    // The row, its lines and the audit entry (step 8.3) are written in
-    // one transaction — a failed line never leaves a bare header, and
-    // the audit trail never misses a create. (MCP has no user, so the
-    // audit entry's username is NULL.)
+    // BUG-12: create AND post in ONE transaction. The row, its lines,
+    // the audit entry and the posting (script, movements, batches,
+    // ledger, posted = 1) commit together — or roll back together. A
+    // failed posting (e.g. not enough stock) therefore leaves NO
+    // orphan `posted = 0` draft behind. (MCP has no user, so the audit
+    // entry's username is NULL.)
     let mut tx = pool.begin().await?;
-    let created: Result<(), ApiError> = async {
+    let result: Result<JsonValue, ApiError> = async {
         db::insert_row(&mut *tx, &entity, &id, &fields, date.as_deref()).await?;
         for (i, line_fields) in lines.iter().enumerate() {
             db::insert_line(&mut *tx, &entity, &id, i as i64, line_fields).await?;
@@ -428,17 +433,17 @@ async fn create_and_post(
             Some(&created_row),
         )
         .await?;
-        Ok(())
+        crate::posting::post_in_tx(&mut tx, schema, scripts_dir, plugins, &entity, &id).await
     }
     .await;
-    match created {
-        Ok(()) => tx.commit().await?,
+    match result {
+        Ok(summary) => {
+            tx.commit().await?;
+            Ok(serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string()))
+        }
         Err(e) => {
             let _ = tx.rollback().await;
-            return Err(e);
+            Err(e)
         }
     }
-    let summary =
-        crate::posting::post_document(pool, schema, scripts_dir, plugins, doc_name, &id).await?;
-    Ok(serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string()))
 }

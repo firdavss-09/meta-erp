@@ -24,6 +24,38 @@ check() { # check <name> <command...>
 }
 jget() { python3 -c "import sys,json; print(json.load(sys.stdin)$1)"; }
 
+# UI text helpers. After the full i18n pass, visible strings come from
+# locales/*.json — never hard-code a translated phrase in a check again.
+locale_text() { # locale_text <lang> <key>
+  python3 -c "import json,sys; print(json.load(open('locales/'+sys.argv[1]+'.json',encoding='utf-8'))[sys.argv[2]])" "$1" "$2"
+}
+html_has() { # html_has <url> <literal>...
+  local url="$1"; shift
+  local body
+  body=$(curl -sf "$url") || return 1
+  for needle in "$@"; do
+    grep -qF -- "$needle" <<<"$body" || { echo "missing literal: $needle" >&2; return 1; }
+  done
+}
+html_has_i() { # case-insensitive variant
+  local url="$1"; shift
+  local body
+  body=$(curl -sf "$url") || return 1
+  for needle in "$@"; do
+    grep -qiF -- "$needle" <<<"$body" || { echo "missing literal (ci): $needle" >&2; return 1; }
+  done
+}
+html_has_locale() { # html_has_locale <url> <lang> <key>...
+  local url="$1" lang="$2"; shift 2
+  local body key text
+  body=$(curl -sf "$url") || return 1
+  for key in "$@"; do
+    text=$(locale_text "$lang" "$key") || return 1
+    grep -qF -- "$text" <<<"$body" || { echo "missing $lang:$key => $text" >&2; return 1; }
+  done
+}
+export -f locale_text html_has html_has_i html_has_locale
+
 echo "== step 2: dynamic CRUD =="
 PROD=$(curl -sf -X POST $BASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-001","name":"Laptop","price":1200}' | jget "['id']")
 CLIENT=$(curl -sf -X POST $BASE/api/clients -H 'Content-Type: application/json' -d '{"name":"ACME Corp","phone":"+998901234567"}' | jget "['id']")
@@ -39,9 +71,11 @@ check "POST unknown field is rejected (400)" \
 check "POST to a register is rejected (400)" \
   bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/stock -H 'Content-Type: application/json' -d '{\"quantity\":1}')\" = 400"
 check "GET /ui/menu lists entities" \
-  bash -c "curl -sf $BASE/ui/menu | grep -q Products"
-check "GET /ui/products has table + add form" \
-  bash -c "curl -sf $BASE/ui/products | grep -q 'Add new' && curl -sf $BASE/ui/products | grep -q Laptop"
+  html_has "$BASE/ui/menu" 'Products'
+check "GET /ui/products has the add form (localized)" \
+  html_has_locale "$BASE/ui/products" uz-latn entity.add_new
+check "GET /ui/products has table data" \
+  html_has "$BASE/ui/products" 'Laptop'
 
 echo "== step 3: posting =="
 DOC=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":10,\"price\":1200}]}" | jget "['id']")
@@ -62,6 +96,18 @@ check "failed post leaves stock at 10 (rollback)" \
   bash -c "curl -sf $BASE/api/reports/stock | python3 -c \"import sys,json; assert json.load(sys.stdin)[0]['balance']==10\""
 check "failed post leaves document as draft" \
   bash -c "curl -sf $BASE/api/sales_invoice/$BIG | python3 -c \"import sys,json; assert json.load(sys.stdin)['posted']==0\""
+
+echo "== step 3.1: bad document lines are refused (BUG-01/02/14) =="
+check "POST sales_invoice with empty lines is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[]}')\" = 400"
+check "POST sales_invoice with quantity 0 is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":0,\"price\":1500}]}')\" = 400"
+check "POST sales_invoice with negative quantity is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":-5,\"price\":1500}]}')\" = 400"
+check "POST sales_invoice with negative price is rejected (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":-1500}]}')\" = 400"
+check "propose with empty lines is rejected too (400)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/documents/sales_invoice/propose -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[]}')\" = 400"
 
 # Valid sale: 4 laptops.
 SALE=$(curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":4,\"price\":1500}]}" | jget "['id']")
@@ -105,7 +151,7 @@ check "unposting the receipt now succeeds" \
 check "stock report is empty after unposting everything" \
   bash -c "curl -sf $BASE/api/reports/stock | python3 -c \"import sys,json; assert json.load(sys.stdin)==[]\""
 check "UI shows Unpost button on a posted document" \
-  bash -c "curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC2/post > /dev/null; curl -sf $BASE/ui/goods_receipt/$DOC2 | grep -q 'Unpost document'; curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC2/unpost > /dev/null"
+  bash -c "curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC2/post > /dev/null; curl -sf $BASE/ui/goods_receipt/$DOC2 | grep -qF \"\$(locale_text uz-latn common.unpost_document)\"; curl -sf -X POST $BASE/api/documents/goods_receipt/$DOC2/unpost > /dev/null"
 
 echo "== step 4.2: tabular sections =="
 MOUSE=$(curl -sf -X POST $BASE/api/products -H 'Content-Type: application/json' -d '{"code":"P-002","name":"Mouse","price":25}' | jget "['id']")
@@ -121,8 +167,8 @@ check "stock report has both products (Laptop 2, Mouse 3)" \
   bash -c "curl -sf $BASE/api/reports/stock | python3 -c \"import sys,json; rows={r['product_name']: r['balance'] for r in json.load(sys.stdin)}; assert rows=={'Laptop': 2.0, 'Mouse': 3.0}, rows\""
 check "lines table uses parent_id with FK, not document_id" \
   bash -c "python3 -c \"import sqlite3; con=sqlite3.connect('data.db'); cols=[r[1] for r in con.execute('PRAGMA table_info(document_sales_invoice_lines)')]; fks=[r[3] for r in con.execute('PRAGMA foreign_key_list(document_sales_invoice_lines)')]; assert 'parent_id' in cols and 'document_id' not in cols and 'parent_id' in fks, (cols, fks)\""
-check "UI creation form has + Add Row" \
-  bash -c "curl -sf $BASE/ui/sales_invoice | grep -q 'Add Row'"
+check "UI creation form has + Add Row (localized)" \
+  html_has_locale "$BASE/ui/sales_invoice" uz-latn common.add_row
 check "UI line-row fragment returns indexed inputs" \
   bash -c "curl -sf '$BASE/ui/sales_invoice/line-row?index=3' | grep -q 'lines\[3\]\[product\]'"
 UI_DOC=$(curl -sf -X POST $BASE/ui/sales_invoice \
@@ -134,10 +180,14 @@ check "UI form create with 2 lines stores both" \
   bash -c "test -n '$UI_DOC' && curl -sf $BASE/api/sales_invoice/$UI_DOC | python3 -c \"import sys,json; assert len(json.load(sys.stdin)['lines'])==2\""
 
 echo "== step 5.2: dashboard + toasts =="
-check "index shell has dashboard + toast container" \
-  bash -c "curl -sf $BASE/ | grep -q 'Dashboard' && curl -sf $BASE/ | grep -q 'id=\"toasts\"'"
-check "dashboard shows stock cards" \
-  bash -c "curl -sf $BASE/ui/dashboard | grep -q 'Stock balances' && curl -sf $BASE/ui/dashboard | grep -q Laptop && curl -sf $BASE/ui/dashboard | grep -q Mouse"
+check "index shell has dashboard title (localized)" \
+  html_has_locale "$BASE/" uz-latn nav.dashboard
+check "index shell has toast container" \
+  html_has "$BASE/" 'id="toasts"'
+check "dashboard shows stock cards (localized)" \
+  html_has_locale "$BASE/ui/dashboard" uz-latn nav.stock
+check "dashboard shows stock data" \
+  html_has "$BASE/ui/dashboard" Laptop Mouse
 
 echo "== step 5.1: MCP server =="
 check "MCP initialize + tools + calls work" \
@@ -245,9 +295,9 @@ kill $SEED_PID 2>/dev/null || true
 
 echo "== step 7.1: enums =="
 check "POST sales_invoice with payment_method card is accepted" \
-  bash -c "curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"payment_method\":\"card\",\"lines\":[]}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['payment_method']=='card', d\""
+  bash -c "curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"payment_method\":\"card\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1500}]}' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['payment_method']=='card' and len(d['lines'])==1, d\""
 check "POST sales_invoice with payment_method bitcoin is rejected (400)" \
-  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"payment_method\":\"bitcoin\"}')\" = 400"
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d '{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"payment_method\":\"bitcoin\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1500}]}')\" = 400"
 check "GET /api/schema lists the payment_method enum" \
   bash -c "curl -sf $BASE/api/schema | python3 -c \"import sys,json; s=json.load(sys.stdin); e=[x for x in s['enums'] if x['name']=='payment_method']; assert len(e)==1 and e[0]['values']==['cash','card','transfer'], s['enums']\""
 check "UI sales_invoice form has a payment_method dropdown" \
@@ -369,7 +419,7 @@ check "unposting the sale removes its 2 ledger rows (removed_ledger=2)" \
 check "trial balance is back to the seed values after unpost" \
   bash -c "curl -sf $LBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); by={a['account']: a for a in d['accounts']}; assert by['1010']['balance']==-15655.0 and d['total_balance']==0.0, d\""
 check "UI trial balance page shows the accounts and totals" \
-  bash -c "curl -sf $LBASE/ui/reports/trial-balance | grep -q '1010' && curl -sf $LBASE/ui/reports/trial-balance | grep -q 'Cash' && curl -sf $LBASE/ui/reports/trial-balance | grep -q 'Total'"
+  bash -c "curl -sf $LBASE/ui/reports/trial-balance | grep -q '1010' && curl -sf $LBASE/ui/reports/trial-balance | grep -q 'Cash' && curl -sf $LBASE/ui/reports/trial-balance | grep -qF \"\$(locale_text uz-latn common.total)\""
 check "UI menu has a Trial balance link" \
   bash -c "curl -sf $LBASE/ui/menu | grep -q 'ui/reports/trial-balance'"
 kill $LEDGER_PID 2>/dev/null || true
@@ -548,6 +598,9 @@ R1=$(curl -sf -X POST $RB/api/goods_receipt -H 'Content-Type: application/json' 
 curl -sf -X POST $RB/api/documents/goods_receipt/$R1/post > /dev/null
 S1=$(curl -sf -X POST $RB/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"date\":\"2026-01-15T10:00:00Z\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":5,\"price\":300}]}" | jget "['id']")
 curl -sf -X POST $RB/api/documents/sales_invoice/$S1/post > /dev/null
+RDRAFT=$(curl -sf -X POST $RB/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"date\":\"2026-01-16T10:00:00Z\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":1,\"price\":300}]}" | jget "['id']")
+check "repost-from: skipped drafts are reported with id and type" \
+  bash -c "curl -sf -X POST '$RB/api/system/repost-from?date=2026-01-01' | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['reposted']==2 and d['skipped_drafts_count']==1, d; assert any(x['document']=='sales_invoice' and x['id']=='$RDRAFT' for x in d['skipped_drafts']), d\""
 check "as_of: stock on 2026-01-12 shows only the first receipt (10)" \
   bash -c "curl -sf '$RB/api/reports/stock?as_of=2026-01-12' | python3 -c \"import sys,json; rows=json.load(sys.stdin); assert len(rows)==1 and rows[0]['balance']==10, rows\""
 check "as_of: stock on 2026-01-20 shows 5 (after the sale)" \
@@ -733,14 +786,18 @@ check "cashier get-by-id of the HQ invoice is 404 (RLS)" \
   bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/sales_invoice/$HQ_INV)\" = 404"
 check "cashier get-by-id of the Branch-1 invoice works (RLS)" \
   bash -c "curl -sf -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/sales_invoice/$B1_INV | python3 -c \"import sys,json; assert json.load(sys.stdin)['id']=='$B1_INV'\""
+check "cashier cannot create a document for Branch-2 (write RLS, 403)" \
+  bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer $CASH_TOK\" -H 'Content-Type: application/json' -d '{\"warehouse\":\"$RWH\",\"client\":\"$RCLIENT\",\"organization\":\"Branch-2\",\"lines\":[{\"product\":\"$RPROD\",\"quantity\":1,\"price\":1500}]}' $RBASE/api/sales_invoice)\" = 403"
+check "cashier cannot run system/audit/outbox/bank-client/reports (403, not 500)" \
+  bash -c "for url in '$RBASE/api/system/anomalies' '$RBASE/api/audit/sales_invoice/$B1_INV' '$RBASE/api/outbox' '$RBASE/api/payments/bank-client' '$RBASE/api/reports/trial-balance'; do code=\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $CASH_TOK\" \"\$url\"); test \"\$code\" = 403 || { echo \"\$url -> \$code\"; exit 1; }; done; test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H \"Authorization: Bearer $CASH_TOK\" '$RBASE/api/system/repost-from?date=2026-01-01')\" = 403"
 ADMIN_COOKIE=$(curl -s -i -X POST $RBASE/login --data-urlencode "username=admin" --data-urlencode "password=admin-2026!" | grep -i '^set-cookie:' | sed 's/^[^:]*: //i; s/;.*//' | tr -d '\r')
 CASH_COOKIE=$(curl -s -i -X POST $RBASE/login --data-urlencode "username=cashier" --data-urlencode "password=cashier" | grep -i '^set-cookie:' | sed 's/^[^:]*: //i; s/;.*//' | tr -d '\r')
 check "cashier UI product table hides the cost_price column (FLS)" \
   bash -c "! curl -sf -H \"Cookie: $CASH_COOKIE\" $RBASE/ui/products | grep -q '<th>cost_price</th>'"
 check "admin UI product table shows the cost_price column (FLS)" \
   bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/products | grep -q '<th>cost_price</th>'"
-check "GET /ui/change-password renders the form" \
-  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/ui/change-password | grep -q 'Change your password'"
+check "GET /ui/change-password renders the form (localized)" \
+  bash -c "curl -sf -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/ui/change-password | grep -qF \"\$(locale_text uz-latn auth.change_password_heading)\""
 check "cashier products CSV export has no cost_price column (FLS)" \
   bash -c "curl -sf -H \"Authorization: Bearer $CASH_TOK\" $RBASE/api/products/export.csv | head -1 | grep -qv cost_price"
 check "admin products CSV export has the cost_price column (FLS)" \
@@ -778,7 +835,7 @@ curl -sf -X POST -H "Authorization: Bearer $ADMIN_TOK" $RBASE/api/documents/sale
 check "manual low_stock_check reports LOW Laptop (4 left)" \
   bash -c "curl -sf -X POST -H \"Authorization: Bearer $ADMIN_TOK\" $RBASE/api/jobs/low_stock_check/run | python3 -c \"import sys,json; d=json.load(sys.stdin); assert d['status']=='ok' and 'LOW: Laptop' in d['output'] and '1 low' in d['output'], d\""
 check "UI Jobs page shows the run history" \
-  bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'Run history' && curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'LOW: Laptop'"
+  bash -c "curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -qF \"\$(locale_text uz-latn jobs.run_history)\" && curl -sf -H \"Cookie: $ADMIN_COOKIE\" $RBASE/ui/jobs | grep -q 'LOW: Laptop'"
 check "main server Jobs page lists backup + low_stock_check (open mode)" \
   bash -c "curl -sf $BASE/ui/jobs | grep -q backup && curl -sf $BASE/ui/jobs | grep -q low_stock_check"
 # v1.0, block 2 (security): change-password guards + admin reset.
@@ -886,22 +943,22 @@ check "vendored uPlot JS + CSS serve offline" \
 check "sidebar groups + SVG icons, zero emoji" \
   bash -c "curl -sf $BASE/ui/menu | grep -q 'ui/system/verify' && curl -sf $BASE/ui/menu | grep -q 'stroke-width=\"1.5\"' && ! curl -sf $BASE/ui/menu | grep -q '📊' && ! curl -sf $BASE/ui/menu | grep -q '🚀'"
 check "command palette: overlay + Ctrl+K + command list" \
-  bash -c "curl -sf $BASE/ | grep -q 'palette-overlay' && curl -sf $BASE/ | grep -q 'Ctrl K' && curl -sf $BASE/ui/menu | grep -q 'META_COMMANDS' && curl -sf $BASE/ui/menu | grep -q 'Verify Integrity'"
+  bash -c "curl -sf $BASE/ | grep -q 'palette-overlay' && curl -sf $BASE/ | grep -qF \"\$(locale_text uz-latn shell.search_title)\" && curl -sf $BASE/ui/menu | grep -q 'META_COMMANDS' && curl -sf $BASE/ui/menu | grep -qF \"\$(locale_text uz-latn palette.cmd.verify)\""
 check "dashboard has charts + integrity badge" \
   bash -c "curl -sf $BASE/ui/dashboard | grep -q 'chart-stock' && curl -sf $BASE/ui/dashboard | grep -q 'chart-cogs' && curl -sf $BASE/ui/dashboard | grep -q 'api/system/verify-integrity' && curl -sf $BASE/ui/dashboard | grep -q '__metaInitDashboard'"
-check "integrity page shows the SHA-256 verdict" \
-  bash -c "curl -sf $BASE/ui/system/verify | grep -q 'SHA-256 Chain Verified'"
-check "COGS report page renders FIFO rows" \
-  bash -c "curl -sf $BASE/ui/reports/cogs | grep -q 'COGS &amp; profit' && curl -sf $BASE/ui/reports/cogs | grep -q 'Total'"
+check "integrity page shows the SHA-256 verdict (localized)" \
+  html_has_locale "$BASE/ui/system/verify" uz-latn verify.verified_badge
+check "COGS report page renders FIFO rows (localized)" \
+  bash -c "curl -sf $BASE/ui/reports/cogs | grep -qF \"\$(locale_text uz-latn nav.cogs)\" && curl -sf $BASE/ui/reports/cogs | grep -qF \"\$(locale_text uz-latn common.total)\""
 check "entity tables have live search + Export CSV" \
-  bash -c "curl -sf $BASE/ui/products | grep -q 'live-search' && curl -sf $BASE/ui/products | grep -q 'Export CSV' && curl -sf $BASE/ui/products | grep -q '/api/products/export.csv'"
+  bash -c "curl -sf $BASE/ui/products | grep -q 'live-search' && curl -sf $BASE/ui/products | grep -qF \"\$(locale_text uz-latn common.export_csv)\" && curl -sf $BASE/ui/products | grep -q '/api/products/export.csv'"
 # A posted invoice for the print + document CSV checks.
 PRINT_DOC=$(curl -sf -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":2,\"price\":1500}]}" $BASE/api/sales_invoice | jget "['id']")
 curl -sf -X POST $BASE/api/documents/sales_invoice/$PRINT_DOC/post > /dev/null
 check "print invoice page: template title, lines, exact total" \
-  bash -c "curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q 'Sales Invoice' && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q Laptop && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q 'Total' && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q '3000'"
-check "document detail page has a Print button" \
-  bash -c "curl -sf $BASE/ui/sales_invoice/$PRINT_DOC | grep -q 'Print invoice' && curl -sf $BASE/ui/sales_invoice/$PRINT_DOC | grep -q '/print'"
+  bash -c "curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q 'Sales Invoice' && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q Laptop && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -qF \"\$(locale_text uz-latn common.total)\" && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q '3000'"
+check "document detail page has a Print button (localized)" \
+  bash -c "curl -sf $BASE/ui/sales_invoice/$PRINT_DOC | grep -qF \"\$(locale_text uz-latn common.print_invoice)\" && curl -sf $BASE/ui/sales_invoice/$PRINT_DOC | grep -q '/print'"
 check "CSV export: products" \
   bash -c "curl -sf -D - $BASE/api/products/export.csv -o /tmp/products.csv | grep -qi 'content-type: text/csv' && head -1 /tmp/products.csv | grep -q 'id,code,name,price' && grep -q Laptop /tmp/products.csv"
 check "CSV export: stock report" \
@@ -929,6 +986,26 @@ check "configurator: GET /api/configurator/schema returns yaml + parsed schema" 
   bash -c "curl -sf $CBASE/api/configurator/schema | python3 -c \"import sys,json; d=json.load(sys.stdin); assert 'sales_invoice' in d['yaml'] and d['schema']['base_currency']=='UZS', d\""
 check "configurator: add a catalog (JSON API)" \
   bash -c "curl -sf -X POST $CBASE/api/configurator/catalog -H 'Content-Type: application/json' -d '{\"name\":\"test_cats\",\"label\":\"Test Cats\",\"fields\":[{\"name\":\"name\",\"type\":\"string\"}]}' | python3 -c \"import sys,json; assert json.load(sys.stdin)['ok'] is True\""
+check "configurator: OpenAPI documents {kind, entity, field} exactly (BUG-16)" \
+  bash -c "python3 - <<'PYEOF'
+import json, urllib.request
+with urllib.request.urlopen('$CBASE/api/openapi.json') as r:
+    s = json.load(r)
+paths = s['paths']
+field = paths['/api/configurator/field']['post']['requestBody']['content']['application/json']['schema']
+entity = paths['/api/configurator/entity']['post']['requestBody']['content']['application/json']['schema']
+assert field['\$ref'].endswith('/ConfiguratorFieldRequest'), field
+assert entity['\$ref'].endswith('/ConfiguratorFieldRequest'), entity
+spec = s['components']['schemas']['ConfiguratorFieldRequest']
+assert spec['required'] == ['kind', 'entity', 'field'], spec
+assert set(spec['properties']) == {'kind', 'entity', 'field'}, spec
+assert spec['properties']['kind']['enum'] == ['catalog', 'document', 'lines'], spec
+print('configurator openapi ok')
+PYEOF"
+check "configurator: bad field payloads get actionable 400s (BUG-16)" \
+  bash -c "for body in '{}' '{\"kind\":\"catalog\"}' '{\"kind\":\"catalog\",\"entity\":\"test_cats\"}' '{\"kind\":\"nope\",\"entity\":\"test_cats\",\"field\":{}}'; do code=\$(curl -s -o /tmp/cfg400.json -w '%{http_code}' -X POST $CBASE/api/configurator/field -H 'Content-Type: application/json' -d \"\$body\"); test \"\$code\" = 400 || exit 1; grep -q 'Example body' /tmp/cfg400.json || exit 1; done"
+check "configurator: /api/configurator/entity alias adds a field" \
+  bash -c "curl -sf -X POST $CBASE/api/configurator/entity -H 'Content-Type: application/json' -d '{\"kind\":\"catalog\",\"entity\":\"test_cats\",\"field\":{\"name\":\"warranty\",\"type\":\"integer\"}}' | python3 -c \"import sys,json; assert json.load(sys.stdin)['ok'] is True\" && curl -sf $CBASE/api/schema | python3 -c \"import sys,json; c=[x for x in json.load(sys.stdin)['catalogs'] if x['name']=='test_cats'][0]; assert any(f['name']=='warranty' for f in c['fields']), c\""
 check "configurator: the new catalog is live immediately (hot-reload, no restart)" \
   bash -c "curl -sf $CBASE/api/schema | grep -q test_cats && curl -sf -X POST $CBASE/api/test_cats -H 'Content-Type: application/json' -d '{\"name\":\"Whiskers\"}' | python3 -c \"import sys,json; assert json.load(sys.stdin)['name']=='Whiskers'\""
 check "configurator: duplicate catalog is rejected (400)" \
@@ -1060,18 +1137,18 @@ check "designer: variant saved and listed" \
 check "designer: variant deleted, second delete is 404" \
   bash -c "curl -sf -X DELETE $BASE/api/reports/designer/sales_by_product/variants/$VAR_ID | python3 -c \"import sys,json; assert json.load(sys.stdin)['deleted'] is True\" && test \"\$(curl -s -o /dev/null -w '%{http_code}' -X DELETE $BASE/api/reports/designer/sales_by_product/variants/$VAR_ID)\" = 404"
 check "designer: UI page has pivot, chart and drill-down links" \
-  bash -c "curl -sf $BASE/ui/reports/designer/sales_by_product | grep -q 'Pivot' && curl -sf $BASE/ui/reports/designer/sales_by_product | grep -q 'chart-designer-sales_by_product' && curl -sf $BASE/ui/reports/designer/sales_by_product | grep -q '/ui/products/'"
-check "designer: custom report page links to the designer" \
-  bash -c "curl -sf $BASE/ui/reports/custom/sales_by_product | grep -q 'Report Designer'"
+  bash -c "curl -sf $BASE/ui/reports/designer/sales_by_product | grep -qF \"\$(locale_text uz-latn designer.pivot)\" && curl -sf $BASE/ui/reports/designer/sales_by_product | grep -q 'chart-designer-sales_by_product' && curl -sf $BASE/ui/reports/designer/sales_by_product | grep -q '/ui/products/'"
+check "designer: custom report page links to the designer (localized)" \
+  bash -c "curl -sf $BASE/ui/reports/custom/sales_by_product | grep -qF \"\$(locale_text uz-latn report.open_designer)\""
 
 # --- Print templates (main server) ---
 check "print: template shapes the invoice (title, footer, client)" \
   bash -c "curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q 'Sales Invoice' && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q 'Thank you for your business.' && curl -sf $BASE/ui/documents/sales_invoice/$PRINT_DOC/print | grep -q 'ACME Corp'"
-check "print: unknown template is an error page" \
-  bash -c "curl -sf \"$BASE/ui/documents/sales_invoice/$PRINT_DOC/print?template=nope\" | grep -q 'print template' && curl -sf \"$BASE/ui/documents/sales_invoice/$PRINT_DOC/print?template=nope\" | grep -q 'not found'"
+check "print: unknown template is an error page (localized)" \
+  bash -c "curl -sf \"$BASE/ui/documents/sales_invoice/$PRINT_DOC/print?template=nope\" | grep -qF \"\$(locale_text uz-latn err.print_template_not_found | sed 's/{name}/nope/')\""
 PREC2=$(curl -sf -X POST $BASE/api/goods_receipt -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"supplier\":\"$CLIENT\",\"lines\":[{\"product\":\"$PROD\",\"quantity\":1,\"price\":1200}]}" | jget "['id']")
-check "print: a document with no template keeps the plain INVOICE layout" \
-  bash -c "curl -sf $BASE/ui/documents/goods_receipt/$PREC2/print | grep -q INVOICE && curl -sf $BASE/ui/documents/goods_receipt/$PREC2/print | grep -q 'Generated by Meta-ERP'"
+check "print: a document with no template keeps the plain layout" \
+  bash -c "curl -sf $BASE/ui/documents/goods_receipt/$PREC2/print | grep -qF \"\$(locale_text uz-latn print.default_title)\" && curl -sf $BASE/ui/documents/goods_receipt/$PREC2/print | grep -qF \"\$(locale_text uz-latn print.footer)\""
 
 echo "== v1.0, block 2: health + metrics + MCP flags (main server) =="
 check "GET /health returns status ok + sqlite backend + version" \
@@ -1235,8 +1312,8 @@ check "approval: reject marks rejected, re-reject is 409" \
   bash -c "curl -sf -X POST $BASE/api/approval/$APP_QID2/reject -H 'Content-Type: application/json' -d '{\"reason\":\"price looks wrong\"}' | python3 -c \"import sys,json; assert json.load(sys.stdin)['status']=='rejected'\" && test \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/approval/$APP_QID2/reject -H 'Content-Type: application/json' -d '{}')\" = 409"
 check "approval: queue lists both decided rows" \
   bash -c "curl -sf $BASE/api/approval/queue | python3 -c \"import sys,json; rows=json.load(sys.stdin); by={r['id']: r['status'] for r in rows}; assert by['$APP_QID']=='approved' and by['$APP_QID2']=='rejected', by\""
-check "approval: UI page loads with the queue" \
-  bash -c "curl -sf $BASE/ui/approval | grep -qi 'approval'"
+check "approval: UI page loads with the queue (localized)" \
+  html_has_locale "$BASE/ui/approval" uz-latn approval.title
 APP_ZERO=$(curl -sf -X POST $BASE/api/sales_invoice -H 'Content-Type: application/json' -d "{\"warehouse\":\"$WH\",\"client\":\"$CLIENT\",\"lines\":[{\"product\":\"$MOUSE\",\"quantity\":1,\"price\":0}]}" | jget "['id']")
 curl -sf -X POST $BASE/api/documents/sales_invoice/$APP_ZERO/post > /dev/null
 check "anomalies: a posted zero-total invoice is flagged" \
@@ -1247,7 +1324,7 @@ check "anomalies: endpoint returns checked + anomalies array" \
 echo "== v1.0, block 3: Uzbekistan localization (uz-enterprise, temp server) =="
 rm -rf /tmp/uz-smoke /tmp/uz-smoke.db
 mkdir -p /tmp/uz-smoke && cp examples/uz-enterprise/schema.yaml /tmp/uz-smoke/schema.yaml && cp -r examples/uz-enterprise/scripts /tmp/uz-smoke/scripts
-CLICK_SECRET=test-click-secret CLICK_SERVICE_ID=2002 PAYME_KEY=testkey UZUM_SECRET=uzum-secret UZUM_MERCHANT_ID=M1 DATABASE_URL=sqlite:/tmp/uz-smoke.db PORT=3035 ./target/debug/meta-erp /tmp/uz-smoke/schema.yaml --seed > /tmp/uz-smoke.log 2>&1 &
+CLICK_SECRET=test-click-secret CLICK_SERVICE_ID=2002 PAYME_KEY=testkey UZUM_SECRET=uzum-secret UZUM_MERCHANT_ID=M1 ESF_SELLER_NAME='Test Seller' ESF_SELLER_TIN=987654321 DATABASE_URL=sqlite:/tmp/uz-smoke.db PORT=3035 ./target/debug/meta-erp /tmp/uz-smoke/schema.yaml --seed > /tmp/uz-smoke.log 2>&1 &
 UZ_PID=$!
 sleep 3
 UZBASE=http://localhost:3035
@@ -1265,6 +1342,20 @@ UZ_SALE=$(curl -sf -X POST $UZBASE/api/sales_invoice -H 'Content-Type: applicati
 curl -sf -X POST $UZBASE/api/documents/sales_invoice/$UZ_SALE/post > /dev/null
 check "uz: sale books QQS 12% — 6410 credit grows by 28.80, 4010 by 240" \
   bash -c "curl -sf $UZBASE/api/reports/trial-balance | python3 -c \"import sys,json; d=json.load(sys.stdin); a={x['account']: x for x in d['accounts']}; assert a['6410']['credit']==576.0 and a['4010']['credit']==4800.0 and a['1010']['debit']==5376.0, a\""
+check "uz: ESF JSON export carries STIR, MXIK and QQS 12%" \
+  bash -c "python3 - <<'PYEOF'
+import json, urllib.request
+with urllib.request.urlopen('$UZBASE/api/sales_invoice/$UZ_SALE/esf.json') as r:
+    d = json.load(r)
+f = d['Factura']
+assert f['SellerTin'] == '987654321' and f['BuyerTin'] == '123456789', f
+p = f['ProductList']['Product'][0]
+assert p['CatalogCode'] == '01701001001021001', p
+assert p['VatRate'] == 12 and float(p['VatSum']) == 28.8, p
+print('esf json ok')
+PYEOF"
+check "uz: ESF XML export carries STIR, MXIK and VatRate 12" \
+  bash -c "curl -sf $UZBASE/api/sales_invoice/$UZ_SALE/esf.xml | python3 -c \"import sys; t=sys.stdin.read(); assert '<SellerTin>987654321</SellerTin>' in t and '<BuyerTin>123456789</BuyerTin>' in t, t[:400]; assert '<CatalogCode>01701001001021001</CatalogCode>' in t and '<VatRate>12</VatRate>' in t, t[:800]\""
 check "uz i18n: menu in Russian with lang=ru cookie" \
   bash -c "curl -sf -H 'Cookie: lang=ru' $UZBASE/ui/menu | grep -q 'Панель управления'"
 check "uz i18n: menu defaults to Uzbek Latin" \
