@@ -121,6 +121,18 @@ pub fn merged_table(lang: &str) -> HashMap<String, String> {
     out
 }
 
+/// Minimal HTML escaping — values from the DB or the locale files must
+/// never break the page. Lives here (not in `ui`) so this module
+/// compiles on its own: integration tests include `src/i18n.rs` via
+/// `#[path]` without pulling in the whole `ui` module.
+pub(crate) fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 /// Render the HTML shell (`static/index.html`) in `lang`:
 /// - `{{key}}` tokens become the translated, HTML-escaped string;
 /// - `__LANG__` becomes the `<html lang>` attribute value;
@@ -136,7 +148,7 @@ pub fn render_shell(template: &str, lang: &str) -> String {
         let end = start + 2 + end_rel;
         out.push_str(&rest[..start]);
         let key = rest[start + 2..end].trim();
-        out.push_str(&crate::ui::esc(&t(lang, key)));
+        out.push_str(&esc(&t(lang, key)));
         rest = &rest[end + 2..];
     }
     out.push_str(rest);

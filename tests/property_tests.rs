@@ -5,7 +5,9 @@
 //! meta_erp::...`. The engine modules needed here only reference
 //! each other through `crate::`, so they are re-declared from their
 //! source files and compiled into this test crate. The closure is
-//! self-contained: error, metadata, values, db, fifo.
+//! self-contained: error, metadata, i18n, values, db, fifo.
+//! (`values` calls `crate::i18n::t` for its localized error messages,
+//! and `i18n` keeps its own `esc`, so it needs no `ui` module.)
 //!
 //! The pool here is `sqlx::Any` (same as the engine since block 2),
 //! pointed at an in-memory SQLite database — `install_default_drivers`
@@ -16,6 +18,12 @@
 mod error;
 #[path = "../src/metadata.rs"]
 mod metadata;
+// `values.rs` formats its validation errors with `crate::i18n::t`;
+// only `t` (and the embedded locales) is exercised here, so the other
+// i18n helpers are allowed to stay unused in this test crate.
+#[path = "../src/i18n.rs"]
+#[allow(dead_code)]
+mod i18n;
 #[path = "../src/values.rs"]
 mod values;
 #[path = "../src/db.rs"]

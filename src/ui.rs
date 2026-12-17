@@ -15,12 +15,10 @@ use crate::metadata::{EntityDef, EntityKind, FieldDef, Schema};
 use crate::values::{coerce_str_lang, DynValue};
 
 /// Minimal HTML escaping — values from the DB must never break the page.
+/// The implementation lives in `i18n` so that module stays self-contained
+/// (integration tests compile it without `ui`).
 pub(crate) fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    crate::i18n::esc(s)
 }
 
 /// Lucide-style inline SVG icons (v0.5.0): one stroke width (1.5),
