@@ -12,15 +12,13 @@ use crate::api::ApiState;
 use crate::db;
 use crate::error::ApiError;
 use crate::metadata::{EntityDef, EntityKind, FieldDef, Schema};
-use crate::values::{coerce_str, DynValue};
+use crate::values::{coerce_str_lang, DynValue};
 
 /// Minimal HTML escaping — values from the DB must never break the page.
+/// The implementation lives in `i18n` so that module stays self-contained
+/// (integration tests compile it without `ui`).
 pub(crate) fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    crate::i18n::esc(s)
 }
 
 /// Lucide-style inline SVG icons (v0.5.0): one stroke width (1.5),
@@ -51,10 +49,34 @@ pub(crate) fn icon(name: &str) -> String {
     )
 }
 
-fn err_html(message: &str) -> Html<String> {
+/// A schema field name as a label: translated when the locale defines
+/// `field.<name>` (the bundled schema's field names), otherwise the
+/// schema's own name (custom schema names stay as the schema spells them).
+pub(crate) fn field_label(lang: &str, name: &str) -> String {
+    let key = format!("field.{}", name);
+    if crate::i18n::has(lang, &key) {
+        crate::i18n::t(lang, &key)
+    } else {
+        name.to_string()
+    }
+}
+
+/// A table column header: system columns and the field dictionary
+/// translate, unknown schema columns fall back to their own name.
+fn col_label(lang: &str, col: &str) -> String {
+    match col {
+        "id" => crate::i18n::t(lang, "col.id"),
+        "date" => crate::i18n::t(lang, "col.date"),
+        "posted" => crate::i18n::t(lang, "common.posted"),
+        "document_id" => crate::i18n::t(lang, "col.document_id"),
+        other => field_label(lang, other),
+    }
+}
+
+fn err_html(lang: &str, message: &str) -> Html<String> {
     Html(format!(
-        "<div class=\"error-box alert alert-error\">Error: {}</div>",
-        esc(message)
+        "<div class=\"error-box alert alert-error\">{}</div>",
+        crate::i18n::t(lang, "common.error_prefix").replace("{msg}", &esc(message))
     ))
 }
 
@@ -65,11 +87,17 @@ fn ok_html(message: &str) -> String {
     )
 }
 
-fn fmt_value(col: &str, value: &JsonValue) -> String {
+fn fmt_value(lang: &str, col: &str, value: &JsonValue) -> String {
     if col == "posted" {
         return match value.as_i64() {
-            Some(1) => "<span class=\"badge badge-success\">Posted</span>".to_string(),
-            _ => "<span class=\"badge\">Draft</span>".to_string(),
+            Some(1) => format!(
+                "<span class=\"badge badge-success\">{}</span>",
+                esc(&crate::i18n::t(lang, "common.posted"))
+            ),
+            _ => format!(
+                "<span class=\"badge\">{}</span>",
+                esc(&crate::i18n::t(lang, "common.draft"))
+            ),
         };
     }
     match value {
@@ -82,22 +110,24 @@ fn fmt_value(col: &str, value: &JsonValue) -> String {
 }
 
 /// A toolbar above every table/report: live search + optional CSV export.
-pub(crate) fn toolbar_html(export_url: Option<&str>) -> String {
+pub(crate) fn toolbar_html(lang: &str, export_url: Option<&str>) -> String {
     let export = match export_url {
         Some(url) => format!(
-            "<a class=\"btn btn-sm\" href=\"{}\">{} Export CSV</a>",
+            "<a class=\"btn btn-sm\" href=\"{}\">{} {}</a>",
             esc(url),
-            icon("download")
+            icon("download"),
+            esc(&crate::i18n::t(lang, "common.export_csv"))
         ),
         None => String::new(),
     };
     format!(
         "<div class=\"toolbar\">\
-         <span class=\"search-wrap\">{}<input type=\"text\" class=\"live-search search-input\" placeholder=\"Search this table…\" autocomplete=\"off\"></span>\
+         <span class=\"search-wrap\">{}<input type=\"text\" class=\"live-search search-input\" placeholder=\"{}\" autocomplete=\"off\"></span>\
          <span class=\"spacer\"></span>\
          {}\
          </div>",
         icon("search"),
+        esc(&crate::i18n::t(lang, "common.search")),
         export
     )
 }
@@ -122,7 +152,10 @@ pub async fn menu(
     let lang = crate::i18n::lang_from_headers(&headers);
     let t = |key: &str| crate::i18n::t(lang, key);
     let mut out = String::new();
-    out.push_str("<div class=\"brand\" style=\"padding: 2px 8px 14px;\">Meta-ERP<small>Single binary · SQLite · Rust</small></div>");
+    out.push_str(&format!(
+        "<div class=\"brand\" style=\"padding: 2px 8px 14px;\">Meta-ERP<small>{}</small></div>",
+        esc(&t("nav.brand_sub"))
+    ));
     out.push_str("<nav>");
     // Dashboard.
     out.push_str(&format!(
@@ -208,8 +241,9 @@ pub async fn menu(
     // may read it (open mode: everyone).
     if auth.can(schema, "approval", "read") {
         system.push_str(&format!(
-            "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/approval\" hx-target=\"#content\">{}Approval queue</a>",
-            icon("check")
+            "<a href=\"#\" class=\"nav-link\" hx-get=\"/ui/approval\" hx-target=\"#content\">{}{}</a>",
+            icon("check"),
+            esc(&t("nav.approval"))
         ));
     }
     // Visual Configurator (v1.0, block 1): edit the business model.
@@ -236,30 +270,30 @@ pub async fn menu(
     // Command palette data (v0.5.0): every navigation target + the
     // system actions, as JSON. HTMX evaluates this script on swap.
     let mut commands: Vec<JsonValue> = vec![
-        serde_json::json!({"group": "Navigate", "title": "Dashboard", "hint": "Overview", "kind": "nav", "url": "/ui/dashboard", "icon": icon("dashboard")}),
-        serde_json::json!({"group": "System", "title": "Verify Integrity", "hint": "SHA-256 chain", "kind": "verify", "icon": icon("shield")}),
-        serde_json::json!({"group": "Reports", "title": "Stock Report", "hint": "Balances", "kind": "nav", "url": "/ui/reports/stock", "icon": icon("chart")}),
-        serde_json::json!({"group": "Reports", "title": "COGS & Profit", "hint": "FIFO costing", "kind": "nav", "url": "/ui/reports/cogs", "icon": icon("chart")}),
+        serde_json::json!({"group": t("palette.group.navigate"), "title": t("nav.dashboard"), "hint": t("nav.overview"), "kind": "nav", "url": "/ui/dashboard", "icon": icon("dashboard")}),
+        serde_json::json!({"group": t("palette.group.system"), "title": t("palette.cmd.verify"), "hint": t("palette.hint.sha256"), "kind": "verify", "icon": icon("shield")}),
+        serde_json::json!({"group": t("palette.group.reports"), "title": t("palette.cmd.stock_report"), "hint": t("palette.hint.balances"), "kind": "nav", "url": "/ui/reports/stock", "icon": icon("chart")}),
+        serde_json::json!({"group": t("palette.group.reports"), "title": t("nav.cogs"), "hint": t("palette.hint.fifo"), "kind": "nav", "url": "/ui/reports/cogs", "icon": icon("chart")}),
     ];
     if ledger_name.is_some() {
-        commands.push(serde_json::json!({"group": "Reports", "title": "Trial Balance", "hint": "Double entry", "kind": "nav", "url": "/ui/reports/trial-balance", "icon": icon("chart")}));
+        commands.push(serde_json::json!({"group": t("palette.group.reports"), "title": t("nav.trial_balance"), "hint": t("palette.hint.double_entry"), "kind": "nav", "url": "/ui/reports/trial-balance", "icon": icon("chart")}));
     }
     for (name, label) in catalogs.iter().chain(documents.iter()) {
         let shown = if label.is_empty() { name } else { label };
         let is_doc = documents.iter().any(|(n, _)| n == name);
         commands.push(serde_json::json!({
-            "group": if is_doc { "Documents" } else { "Catalogs" },
+            "group": if is_doc { t("palette.group.documents") } else { t("palette.group.catalogs") },
             "title": shown,
-            "hint": if is_doc { "Open list" } else { "Catalog" },
+            "hint": if is_doc { t("palette.hint.open_list") } else { t("palette.hint.catalog") },
             "kind": "nav",
             "url": format!("/ui/{}", name),
             "icon": icon(if is_doc { "file-text" } else { "package" }),
         }));
         if is_doc {
             commands.push(serde_json::json!({
-                "group": "Actions",
-                "title": format!("New {}", shown),
-                "hint": "Create",
+                "group": t("palette.group.actions"),
+                "title": t("palette.new_doc").replace("{name}", shown.as_str()),
+                "hint": t("common.create"),
                 "kind": "nav",
                 "url": format!("/ui/{}", name),
                 "icon": icon("plus"),
@@ -273,15 +307,15 @@ pub async fn menu(
             &report.label
         };
         commands.push(serde_json::json!({
-            "group": "Reports", "title": label, "hint": "Custom report",
+            "group": t("palette.group.reports"), "title": label, "hint": t("palette.hint.custom_report"),
             "kind": "nav", "url": format!("/ui/reports/custom/{}", report.name),
             "icon": icon("chart"),
         }));
     }
-    commands.push(serde_json::json!({"group": "System", "title": "Webhook Outbox", "hint": "Events", "kind": "nav", "url": "/ui/outbox", "icon": icon("send")}));
-    commands.push(serde_json::json!({"group": "System", "title": "Approval Queue", "hint": "AI proposals", "kind": "nav", "url": "/ui/approval", "icon": icon("check")}));
-    commands.push(serde_json::json!({"group": "System", "title": "Configurator", "hint": "Edit the business model", "kind": "nav", "url": "/ui/configurator", "icon": icon("settings")}));
-    commands.push(serde_json::json!({"group": "Jobs", "title": "Scheduled Jobs", "hint": "Runs", "kind": "nav", "url": "/ui/jobs", "icon": icon("clock")}));
+    commands.push(serde_json::json!({"group": t("palette.group.system"), "title": t("nav.outbox"), "hint": t("palette.hint.events"), "kind": "nav", "url": "/ui/outbox", "icon": icon("send")}));
+    commands.push(serde_json::json!({"group": t("palette.group.system"), "title": t("nav.approval"), "hint": t("palette.hint.ai_proposals"), "kind": "nav", "url": "/ui/approval", "icon": icon("check")}));
+    commands.push(serde_json::json!({"group": t("palette.group.system"), "title": t("nav.configurator"), "hint": t("palette.hint.edit_model"), "kind": "nav", "url": "/ui/configurator", "icon": icon("settings")}));
+    commands.push(serde_json::json!({"group": t("palette.group.jobs"), "title": t("palette.cmd.jobs"), "hint": t("palette.hint.runs"), "kind": "nav", "url": "/ui/jobs", "icon": icon("clock")}));
     out.push_str(&format!(
         "<script>window.META_COMMANDS = {};</script>",
         serde_json::to_string(&commands).unwrap_or_else(|_| "[]".to_string())
@@ -312,10 +346,12 @@ pub async fn entity_fragment(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
+    headers: HeaderMap,
 ) -> Html<String> {
-    match entity_fragment_inner(&state, &entity_name, auth.role()).await {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match entity_fragment_inner(&state, &entity_name, auth.role(), lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -323,34 +359,38 @@ async fn entity_fragment_inner(
     state: &ApiState,
     entity_name: &str,
     role: Option<&str>,
+    lang: &str,
 ) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
-        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+        .ok_or_else(|| ApiError::not_found(t("err.entity_not_found").replace("{name}", entity_name)))?;
     let rows = db::list_rows(&state.pool, &entity).await?;
 
     let mut out = format!(
         "<h1 class=\"page-title\">{}</h1>",
         esc(&entity.label)
     );
-    out.push_str(&table_html(state, &entity, &rows, true, true, role));
+    out.push_str(&table_html(state, &entity, &rows, true, true, role, lang));
 
     if entity.kind == EntityKind::Register {
         if entity.register_type == crate::metadata::RegisterType::Information {
             // Step 7.2: information registers accept direct writes.
             // Periodic ones keep every dated record (price history).
             if entity.periodic {
-                out.push_str(
-                    "<p class=\"small muted\" style=\"margin-top: 12px;\">Periodic information register — every dated record is kept; the latest value is the newest date.</p>",
-                );
+                out.push_str(&format!(
+                    "<p class=\"small muted\" style=\"margin-top: 12px;\">{}</p>",
+                    esc(&t("entity.periodic_note"))
+                ));
             }
-            out.push_str(&add_form_html(state, &entity).await?);
+            out.push_str(&add_form_html(state, &entity, lang).await?);
         } else {
-            out.push_str(
-                "<p class=\"small muted\" style=\"margin-top: 12px;\">Registers are written by document posting — no manual entry.</p>",
-            );
+            out.push_str(&format!(
+                "<p class=\"small muted\" style=\"margin-top: 12px;\">{}</p>",
+                esc(&t("entity.register_note"))
+            ));
         }
     } else {
-        out.push_str(&add_form_html(state, &entity).await?);
+        out.push_str(&add_form_html(state, &entity, lang).await?);
     }
     Ok(out)
 }
@@ -367,6 +407,7 @@ fn table_html(
     link_id: bool,
     with_toolbar: bool,
     role: Option<&str>,
+    lang: &str,
 ) -> String {
     let schema = state.schema_snapshot();
     let mut rows: Vec<JsonValue> = rows.to_vec();
@@ -398,17 +439,18 @@ fn table_html(
 
     let mut s = String::from("<div class=\"search-scope\">");
     if with_toolbar {
-        s.push_str(&toolbar_html(Some(&format!("/api/{}/export.csv", entity.name))));
+        s.push_str(&toolbar_html(lang, Some(&format!("/api/{}/export.csv", entity.name))));
     }
     s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr>");
     for col in &cols {
-        s.push_str(&format!("<th>{}</th>", esc(col)));
+        s.push_str(&format!("<th>{}</th>", esc(&col_label(lang, col))));
     }
     s.push_str("</tr></thead><tbody>");
     if rows.is_empty() {
         s.push_str(&format!(
-            "<tr class=\"empty-row\"><td colspan=\"{}\">No rows yet</td></tr>",
-            cols.len()
+            "<tr class=\"empty-row\"><td colspan=\"{}\">{}</td></tr>",
+            cols.len(),
+            esc(&crate::i18n::t(lang, "table.no_rows"))
         ));
     }
     for row in rows {
@@ -428,7 +470,7 @@ fn table_html(
                 s.push_str(&format!(
                     "<td{}>{}</td>",
                     num_class,
-                    fmt_value(col, &value)
+                    fmt_value(lang, col, &value)
                 ));
             }
         }
@@ -439,17 +481,18 @@ fn table_html(
 }
 
 /// Add form, inputs generated from the schema field types.
-async fn add_form_html(state: &ApiState, entity: &EntityDef) -> Result<String, ApiError> {
+async fn add_form_html(state: &ApiState, entity: &EntityDef, lang: &str) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let mut s = format!(
         "<form hx-post=\"/ui/{}\" hx-target=\"#content\" class=\"form-card\">",
         esc(&entity.name)
     );
-    s.push_str("<h3>Add new</h3>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("entity.add_new"))));
     s.push_str("<div class=\"form-grid\">");
     for field in &entity.fields {
         s.push_str(&format!(
             "<label class=\"field\"><span>{}</span>{}</label>",
-            esc(&field.name),
+            esc(&field_label(lang, &field.name)),
             input_html(state, field, &field.name).await?
         ));
     }
@@ -458,17 +501,21 @@ async fn add_form_html(state: &ApiState, entity: &EntityDef) -> Result<String, A
         // Tabular section (step 4.2): rows can be added in the creation
         // form itself. "+ Add Row" fetches one more row from the server;
         // the button replaces itself with the row + a new button.
-        s.push_str("<h3 class=\"mt-4\">Lines</h3>");
+        s.push_str(&format!("<h3 class=\"mt-4\">{}</h3>", esc(&t("entity.lines"))));
         s.push_str("<div id=\"lines\">");
-        s.push_str(&line_row_html(state, entity, 0).await?);
+        s.push_str(&line_row_html(state, entity, 0, lang).await?);
         s.push_str("</div>");
         s.push_str(&format!(
-            "<button id=\"add-row\" hx-get=\"/ui/{}/line-row?index=1\" hx-target=\"#add-row\" hx-swap=\"outerHTML\" type=\"button\" class=\"btn mt-2\">{} Add Row</button>",
+            "<button id=\"add-row\" hx-get=\"/ui/{}/line-row?index=1\" hx-target=\"#add-row\" hx-swap=\"outerHTML\" type=\"button\" class=\"btn mt-2\">{} {}</button>",
             esc(&entity.name),
-            icon("plus")
+            icon("plus"),
+            esc(&t("common.add_row"))
         ));
     }
-    s.push_str("<div class=\"form-actions\"><button class=\"btn btn-primary\">Add</button></div>");
+    s.push_str(&format!(
+        "<div class=\"form-actions\"><button class=\"btn btn-primary\">{}</button></div>",
+        esc(&t("common.add"))
+    ));
     s.push_str("</form>");
     Ok(s)
 }
@@ -569,13 +616,14 @@ async fn line_row_html(
     state: &ApiState,
     entity: &EntityDef,
     index: usize,
+    lang: &str,
 ) -> Result<String, ApiError> {
     let mut s = String::from("<div class=\"form-grid-3\">");
     for field in &entity.lines {
         let input_name = format!("lines[{}][{}]", index, field.name);
         s.push_str(&format!(
             "<label class=\"field\"><span>{}</span>{}</label>",
-            esc(&field.name),
+            esc(&field_label(lang, &field.name)),
             input_html(state, field, &input_name).await?
         ));
     }
@@ -588,12 +636,14 @@ async fn line_row_html(
 pub async fn line_row(
     State(state): State<ApiState>,
     Path(entity_name): Path<String>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
     let index: usize = params.get("index").and_then(|v| v.parse().ok()).unwrap_or(0);
-    match line_row_inner(&state, &entity_name, index).await {
+    match line_row_inner(&state, &entity_name, index, lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -601,18 +651,21 @@ async fn line_row_inner(
     state: &ApiState,
     entity_name: &str,
     index: usize,
+    lang: &str,
 ) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
-        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+        .ok_or_else(|| ApiError::not_found(t("err.entity_not_found").replace("{name}", entity_name)))?;
     if entity.kind != EntityKind::Document {
-        return Err(ApiError::bad_request("only documents have lines"));
+        return Err(ApiError::bad_request(t("err.only_documents_lines")));
     }
-    let mut s = line_row_html(state, &entity, index).await?;
+    let mut s = line_row_html(state, &entity, index, lang).await?;
     s.push_str(&format!(
-        "<button id=\"add-row\" hx-get=\"/ui/{}/line-row?index={}\" hx-target=\"#add-row\" hx-swap=\"outerHTML\" type=\"button\" class=\"btn mt-2\">{} Add Row</button>",
+        "<button id=\"add-row\" hx-get=\"/ui/{}/line-row?index={}\" hx-target=\"#add-row\" hx-swap=\"outerHTML\" type=\"button\" class=\"btn mt-2\">{} {}</button>",
         esc(&entity.name),
         index + 1,
-        icon("plus")
+        icon("plus"),
+        esc(&t("common.add_row"))
     ));
     Ok(s)
 }
@@ -621,6 +674,7 @@ async fn line_row_inner(
 fn parse_form_lines(
     form: &HashMap<String, String>,
     entity: &EntityDef,
+    lang: &str,
 ) -> Result<Vec<Vec<(String, DynValue)>>, ApiError> {
     use std::collections::BTreeMap;
     let mut by_index: BTreeMap<usize, Vec<(String, DynValue)>> = BTreeMap::new();
@@ -638,13 +692,17 @@ fn parse_form_lines(
             continue;
         };
         let Some(field) = entity.lines.iter().find(|f| f.name == field_name) else {
-            return Err(ApiError::bad_request(format!(
-                "unknown line field '{}'",
-                field_name
-            )));
+            return Err(ApiError::bad_request(
+                crate::i18n::t(lang, "err.unknown_line_field").replace("{name}", field_name),
+            ));
         };
-        let value = coerce_str(field.field_type, raw)
-            .map_err(|e| ApiError::bad_request(format!("line field '{}': {}", field.name, e)))?;
+        let value = coerce_str_lang(lang, field.field_type, raw).map_err(|e| {
+            ApiError::bad_request(
+                crate::i18n::t(lang, "err.line_field")
+                    .replace("{field}", &field.name)
+                    .replace("{msg}", &e),
+            )
+        })?;
         by_index
             .entry(idx)
             .or_default()
@@ -658,6 +716,12 @@ fn parse_form_lines(
                 fields.push((field.name.clone(), DynValue::Null));
             }
         }
+        // v1.0 bugfix: the creation form always renders one empty line
+        // row — a row where every field was left empty must not become
+        // an all-NULL line in the database.
+        if fields.iter().all(|(_, v)| matches!(v, DynValue::Null)) {
+            continue;
+        }
         lines.push(fields);
     }
     Ok(lines)
@@ -669,11 +733,15 @@ pub async fn create_entity_form(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
     Path(entity_name): Path<String>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
-    match create_entity_form_inner(&state, &entity_name, form, auth.username(), auth.role()).await {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match create_entity_form_inner(&state, &entity_name, form, auth.username(), auth.role(), lang)
+        .await
+    {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -683,13 +751,18 @@ async fn create_entity_form_inner(
     form: HashMap<String, String>,
     username: Option<&str>,
     role: Option<&str>,
+    lang: &str,
 ) -> Result<String, ApiError> {
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
-        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+        .ok_or_else(|| {
+            ApiError::not_found(
+                crate::i18n::t(lang, "err.entity_not_found").replace("{name}", entity_name),
+            )
+        })?;
     // The row, its lines and the audit entry (step 8.3) are written in
     // one transaction, like the API create.
     let mut tx = state.pool.begin().await?;
-    let result = create_form_in_tx(state, &mut tx, &entity, &form, username).await;
+    let result = create_form_in_tx(state, &mut tx, &entity, &form, username, lang).await;
     let id = match result {
         Ok(id) => {
             tx.commit().await?;
@@ -701,9 +774,9 @@ async fn create_entity_form_inner(
         }
     };
     if entity.kind == EntityKind::Document {
-        entity_detail_inner(state, &entity_name, &id, role).await
+        entity_detail_inner(state, &entity_name, &id, role, lang).await
     } else {
-        entity_fragment_inner(state, &entity_name, role).await
+        entity_fragment_inner(state, &entity_name, role, lang).await
     }
 }
 
@@ -713,28 +786,31 @@ async fn create_form_in_tx(
     entity: &EntityDef,
     form: &HashMap<String, String>,
     username: Option<&str>,
+    lang: &str,
 ) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
+    let field_err = |name: &str, msg: &str| {
+        ApiError::bad_request(t("err.field").replace("{field}", name).replace("{msg}", msg))
+    };
     if entity.kind == EntityKind::Register {
         if entity.register_type != crate::metadata::RegisterType::Information {
-            return Err(ApiError::bad_request(
-                "registers are written by document posting, not by hand",
-            ));
+            return Err(ApiError::bad_request(t("err.register_no_manual")));
         }
         // Step 7.2: direct write into an information register.
         let mut fields: Vec<(String, DynValue)> = vec![];
         for field in &entity.fields {
             let raw = form.get(&field.name).map(|s| s.as_str()).unwrap_or("");
-            let value = coerce_str(field.field_type, raw)
-                .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
+            let value = coerce_str_lang(lang, field.field_type, raw)
+                .map_err(|e| field_err(&field.name, &e))?;
             fields.push((field.name.clone(), value));
         }
-        crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.fields, &fields)
+        crate::values::validate_enum_fields_lang(lang, &state.schema_snapshot(), &entity.fields, &fields)
             .map_err(ApiError::bad_request)?;
         let id = uuid::Uuid::new_v4().to_string();
         db::insert_register_row(&mut **tx, entity, &id, &fields, None, None).await?;
         let created = db::get_row(&mut **tx, entity, &id)
             .await?
-            .ok_or_else(|| ApiError::internal("created row vanished"))?;
+            .ok_or_else(|| ApiError::internal(t("err.row_vanished")))?;
         db::audit_log(tx, &entity.name, &id, "create", username, None, Some(&created))
             .await?;
         return Ok(id);
@@ -742,11 +818,11 @@ async fn create_form_in_tx(
     let mut fields: Vec<(String, DynValue)> = vec![];
     for field in &entity.fields {
         let raw = form.get(&field.name).map(|s| s.as_str()).unwrap_or("");
-        let value = coerce_str(field.field_type, raw)
-            .map_err(|e| ApiError::bad_request(format!("field '{}': {}", field.name, e)))?;
+        let value = coerce_str_lang(lang, field.field_type, raw)
+            .map_err(|e| field_err(&field.name, &e))?;
         fields.push((field.name.clone(), value));
     }
-    crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.fields, &fields)
+    crate::values::validate_enum_fields_lang(lang, &state.schema_snapshot(), &entity.fields, &fields)
         .map_err(ApiError::bad_request)?;
     let id = uuid::Uuid::new_v4().to_string();
     let date = form.get("date").map(|s| s.as_str());
@@ -754,10 +830,15 @@ async fn create_form_in_tx(
 
     // Lines entered in the creation form itself (step 4.2).
     if entity.kind == EntityKind::Document {
-        let lines = parse_form_lines(form, entity)?;
+        let lines = parse_form_lines(form, entity, lang)?;
         for line_fields in &lines {
-            crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.lines, line_fields)
-                .map_err(ApiError::bad_request)?;
+            crate::values::validate_enum_fields_lang(
+                lang,
+                &state.schema_snapshot(),
+                &entity.lines,
+                line_fields,
+            )
+            .map_err(ApiError::bad_request)?;
         }
         for (i, line_fields) in lines.iter().enumerate() {
             db::insert_line(&mut **tx, entity, &id, i as i64, line_fields).await?;
@@ -765,7 +846,7 @@ async fn create_form_in_tx(
     }
     let created = crate::api::read_full_row(tx, entity, &id)
         .await?
-        .ok_or_else(|| ApiError::internal("created row vanished"))?;
+        .ok_or_else(|| ApiError::internal(t("err.row_vanished")))?;
     db::audit_log(tx, &entity.name, &id, "create", username, None, Some(&created)).await?;
     Ok(id)
 }
@@ -775,10 +856,12 @@ pub async fn entity_detail(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Html<String> {
-    match entity_detail_inner(&state, &entity_name, &id, auth.role()).await {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match entity_detail_inner(&state, &entity_name, &id, auth.role(), lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -787,13 +870,21 @@ async fn entity_detail_inner(
     entity_name: &str,
     id: &str,
     role: Option<&str>,
+    lang: &str,
 ) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let schema = state.schema_snapshot();
     let entity = crate::metadata::resolve_entity(&schema, entity_name)
-        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+        .ok_or_else(|| ApiError::not_found(t("err.entity_not_found").replace("{name}", entity_name)))?;
     let mut row = db::get_row(&state.pool, &entity, id)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+        .ok_or_else(|| {
+            ApiError::not_found(
+                t("err.not_found")
+                    .replace("{entity}", &entity.name)
+                    .replace("{id}", id),
+            )
+        })?;
     // v1.0, block 2 (FLS): strip hidden fields before the key-value
     // view renders them.
     crate::security::strip_hidden_fields(&schema, role, &entity.name, &mut row);
@@ -809,8 +900,8 @@ async fn entity_detail_inner(
         for (k, v) in map {
             out.push_str(&format!(
                 "<dt>{}</dt><dd>{}</dd>",
-                esc(k),
-                fmt_value(k, v)
+                esc(&col_label(lang, k)),
+                fmt_value(lang, k, v)
             ));
         }
     }
@@ -819,15 +910,16 @@ async fn entity_detail_inner(
     if entity.kind == EntityKind::Document {
         let posted = row.get("posted").and_then(|v| v.as_i64()).unwrap_or(0);
         let lines = db::get_lines(&state.pool, &entity, id).await?;
-        out.push_str("<h3>Lines</h3>");
+        out.push_str(&format!("<h3>{}</h3>", esc(&t("entity.lines"))));
         let mut line_entity = entity.clone();
         line_entity.fields = entity.lines.clone();
-        out.push_str(&table_html(state, &line_entity, &lines, false, false, role));
+        out.push_str(&table_html(state, &line_entity, &lines, false, false, role, lang));
         out.push_str(&format!(
-            "<div class=\"form-actions\"><a class=\"btn\" href=\"/ui/documents/{}/{}/print\" target=\"_blank\">{} Print invoice</a>",
+            "<div class=\"form-actions\"><a class=\"btn\" href=\"/ui/documents/{}/{}/print\" target=\"_blank\">{} {}</a>",
             esc(&entity.name),
             esc(id),
-            icon("printer")
+            icon("printer"),
+            esc(&t("common.print_invoice"))
         ));
         // v1.0, block 1: create-based-on — one button per document
         // type that can be created from this one.
@@ -845,27 +937,34 @@ async fn entity_detail_inner(
                 })
                 .unwrap_or_else(|| target.clone());
             out.push_str(&format!(
-                "<button hx-post=\"/ui/documents/{}/{}/create-based-on/{}\" hx-confirm=\"Create a {} based on this document?\" class=\"btn\">Create {}</button>",
+                "<button hx-post=\"/ui/documents/{}/{}/create-based-on/{}\" hx-confirm=\"{}\" class=\"btn\">{}</button>",
                 esc(&entity.name),
                 esc(id),
                 esc(&target),
-                esc(&label),
-                esc(&label)
+                esc(&t("entity.confirm.based_on").replace("{label}", &label)),
+                esc(&t("entity.create_based_on").replace("{label}", &label))
             ));
         }
         if posted == 0 {
-            out.push_str(&add_line_form_html(state, &entity, id).await?);
+            out.push_str(&add_line_form_html(state, &entity, id, lang).await?);
             out.push_str(&format!(
-                "<button hx-post=\"/ui/{}/{}/post\" hx-target=\"#content\" hx-confirm=\"Post this document?\" class=\"btn btn-success\">Post document</button>",
+                "<button hx-post=\"/ui/{}/{}/post\" hx-target=\"#content\" hx-confirm=\"{}\" class=\"btn btn-success\">{}</button>",
                 esc(&entity.name),
-                esc(id)
+                esc(id),
+                esc(&t("entity.confirm.post")),
+                esc(&t("common.post_document"))
             ));
         } else {
-            out.push_str("<p class=\"small\" style=\"color: var(--success);\">This document is posted.</p>");
             out.push_str(&format!(
-                "<button hx-post=\"/ui/{}/{}/unpost\" hx-target=\"#content\" hx-confirm=\"Unpost this document? Its register movements will be deleted.\" class=\"btn btn-danger\">Unpost document</button>",
+                "<p class=\"small\" style=\"color: var(--success);\">{}</p>",
+                esc(&t("entity.posted_note"))
+            ));
+            out.push_str(&format!(
+                "<button hx-post=\"/ui/{}/{}/unpost\" hx-target=\"#content\" hx-confirm=\"{}\" class=\"btn btn-danger\">{}</button>",
                 esc(&entity.name),
-                esc(id)
+                esc(id),
+                esc(&t("entity.confirm.unpost")),
+                esc(&t("common.unpost_document"))
             ));
         }
         out.push_str("</div>");
@@ -877,23 +976,28 @@ async fn add_line_form_html(
     state: &ApiState,
     entity: &EntityDef,
     id: &str,
+    lang: &str,
 ) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let mut s = format!(
         "<form hx-post=\"/ui/{}/{}/lines\" hx-target=\"#content\" class=\"form-card\">",
         esc(&entity.name),
         esc(id)
     );
-    s.push_str("<h3>Add line</h3>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("entity.add_line_title"))));
     s.push_str("<div class=\"form-grid-3\">");
     for field in &entity.lines {
         s.push_str(&format!(
             "<label class=\"field\"><span>{}</span>{}</label>",
-            esc(&field.name),
+            esc(&field_label(lang, &field.name)),
             input_html(state, field, &field.name).await?
         ));
     }
     s.push_str("</div>");
-    s.push_str("<div class=\"form-actions\"><button class=\"btn btn-primary\">Add line</button></div>");
+    s.push_str(&format!(
+        "<div class=\"form-actions\"><button class=\"btn btn-primary\">{}</button></div>",
+        esc(&t("common.add_line"))
+    ));
     s.push_str("</form>");
     Ok(s)
 }
@@ -903,11 +1007,15 @@ pub async fn add_line_form(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
-    match add_line_form_inner(&state, &entity_name, &id, form, auth.username(), auth.role()).await {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match add_line_form_inner(&state, &entity_name, &id, form, auth.username(), auth.role(), lang)
+        .await
+    {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -918,35 +1026,47 @@ async fn add_line_form_inner(
     form: HashMap<String, String>,
     username: Option<&str>,
     role: Option<&str>,
+    lang: &str,
 ) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let entity = crate::metadata::resolve_entity(&state.schema_snapshot(), entity_name)
-        .ok_or_else(|| ApiError::not_found(format!("entity '{}' not found", entity_name)))?;
+        .ok_or_else(|| ApiError::not_found(t("err.entity_not_found").replace("{name}", entity_name)))?;
     if entity.kind != EntityKind::Document {
-        return Err(ApiError::bad_request("only documents have lines"));
+        return Err(ApiError::bad_request(t("err.only_documents_lines")));
     }
     let mut fields: Vec<(String, DynValue)> = vec![];
     for field in &entity.lines {
         let raw = form.get(&field.name).map(|s| s.as_str()).unwrap_or("");
-        let value = coerce_str(field.field_type, raw)
-            .map_err(|e| ApiError::bad_request(format!("line field '{}': {}", field.name, e)))?;
+        let value = coerce_str_lang(lang, field.field_type, raw).map_err(|e| {
+            ApiError::bad_request(
+                t("err.line_field")
+                    .replace("{field}", &field.name)
+                    .replace("{msg}", &e),
+            )
+        })?;
         fields.push((field.name.clone(), value));
     }
-    crate::values::validate_enum_fields(&state.schema_snapshot(), &entity.lines, &fields)
+    crate::values::validate_enum_fields_lang(lang, &state.schema_snapshot(), &entity.lines, &fields)
         .map_err(ApiError::bad_request)?;
+    // v1.0 bugfix: an "Add line" form submitted without any value must
+    // not insert an all-NULL line.
+    if fields.iter().all(|(_, v)| matches!(v, DynValue::Null)) {
+        return Err(ApiError::bad_request(t("entity.line_empty")));
+    }
     // The line and the audit entry (step 8.3) go in one transaction.
     let mut tx = state.pool.begin().await?;
     let result: Result<(), ApiError> = async {
         let old = crate::api::read_full_row(&mut tx, &entity, id)
             .await?
-            .ok_or_else(|| ApiError::not_found("document not found"))?;
+            .ok_or_else(|| ApiError::not_found(t("err.document_not_found")))?;
         if old.get("posted").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
-            return Err(ApiError::bad_request("cannot edit a posted document"));
+            return Err(ApiError::bad_request(t("err.cannot_edit_posted")));
         }
         let line_no = db::next_line_no(&mut *tx, &entity, id).await?;
         db::insert_line(&mut *tx, &entity, id, line_no, &fields).await?;
         let new = crate::api::read_full_row(&mut tx, &entity, id)
             .await?
-            .ok_or_else(|| ApiError::internal("document vanished"))?;
+            .ok_or_else(|| ApiError::internal(t("err.document_vanished")))?;
         db::audit_log(
             &mut tx,
             &entity.name,
@@ -969,7 +1089,7 @@ async fn add_line_form_inner(
             return Err(e);
         }
     }
-    entity_detail_inner(state, &entity_name, id, role).await
+    entity_detail_inner(state, &entity_name, id, role, lang).await
 }
 
 /// POST /ui/{entity}/{id}/post — post the document, refresh the detail view.
@@ -977,7 +1097,9 @@ pub async fn post_document_form(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
     match crate::posting::post_document(
         &state.pool,
         &state.schema_snapshot(),
@@ -988,11 +1110,15 @@ pub async fn post_document_form(
     )
     .await
     {
-        Ok(_) => match entity_detail_inner(&state, &entity_name, &id, auth.role()).await {
-            Ok(html) => Html(format!("{}{}", ok_html("Document posted successfully."), html)),
-            Err(e) => err_html(&e.message),
+        Ok(_) => match entity_detail_inner(&state, &entity_name, &id, auth.role(), lang).await {
+            Ok(html) => Html(format!(
+                "{}{}",
+                ok_html(&crate::i18n::t(lang, "entity.posted_ok")),
+                html
+            )),
+            Err(e) => err_html(lang, &e.message),
         },
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -1001,17 +1127,19 @@ pub async fn unpost_document_form(
     State(state): State<ApiState>,
     Extension(auth): Extension<crate::auth::Auth>,
     Path((entity_name, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
     match crate::posting::unpost_document(&state.pool, &state.schema_snapshot(), &entity_name, &id).await {
-        Ok(_) => match entity_detail_inner(&state, &entity_name, &id, auth.role()).await {
+        Ok(_) => match entity_detail_inner(&state, &entity_name, &id, auth.role(), lang).await {
             Ok(html) => Html(format!(
                 "{}{}",
-                ok_html("Document unposted. Its register movements were deleted."),
+                ok_html(&crate::i18n::t(lang, "entity.unposted_ok")),
                 html
             )),
-            Err(e) => err_html(&e.message),
+            Err(e) => err_html(lang, &e.message),
         },
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -1024,7 +1152,7 @@ pub async fn dashboard_fragment(
     let lang = crate::i18n::lang_from_headers(&headers);
     match dashboard_inner(&state, lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -1082,51 +1210,69 @@ async fn dashboard_inner(state: &ApiState, lang: &str) -> Result<String, ApiErro
     s.push_str(&format!(
         "<div class=\"card\" style=\"margin-bottom: 20px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;\">\
          <span id=\"integrity-badge\" class=\"badge\">{}</span>\
-         <span class=\"small muted\">Hash-chained ledger (audit log + general ledger), verified against /api/system/verify-integrity.</span>\
+         <span class=\"small muted\">{}</span>\
          <span style=\"flex: 1;\"></span>\
          <button class=\"btn btn-sm\" id=\"verify-btn\" type=\"button\">{}</button>\
          </div>",
         esc(&t("dashboard.integrity_not_checked")),
+        esc(&t("dashboard.integrity_desc")),
         esc(&t("dashboard.verify_integrity")),
     ));
-    s.push_str(
+    let js_verifying = serde_json::to_string(&t("dashboard.verifying")).unwrap_or_default();
+    let js_verified = serde_json::to_string(&t("dashboard.verified")).unwrap_or_default();
+    let js_failed = serde_json::to_string(&t("dashboard.integrity_failed")).unwrap_or_default();
+    let js_broken = serde_json::to_string(&t("dashboard.chain_broken")).unwrap_or_default();
+    let js_check_failed =
+        serde_json::to_string(&t("dashboard.integrity_check_failed")).unwrap_or_default();
+    s.push_str(&format!(
         "<script>\
-         (function () {\
+         (function () {{\
            var btn = document.getElementById('verify-btn');\
            var badge = document.getElementById('integrity-badge');\
            if (!btn || !badge) return;\
-           btn.addEventListener('click', function () {\
-             badge.textContent = 'Verifying…';\
+           btn.addEventListener('click', function () {{\
+             badge.textContent = {};\
              badge.className = 'badge';\
-             fetch('/api/system/verify-integrity').then(function (r) { return r.json(); }).then(function (d) {\
-               if (d.ok) { badge.textContent = 'SHA-256 Chain Verified (' + d.checked + ' rows)'; badge.className = 'badge badge-success'; }\
-               else { badge.textContent = 'Integrity FAILED — ' + (d.broken && d.broken.length ? d.broken[0].table + ' #' + d.broken[0].id : 'chain broken'); badge.className = 'badge badge-danger'; }\
-             }).catch(function () { badge.textContent = 'Integrity check failed'; badge.className = 'badge badge-danger'; });\
-           });\
-         })();\
+             fetch('/api/system/verify-integrity').then(function (r) {{ return r.json(); }}).then(function (d) {{\
+               if (d.ok) {{ badge.textContent = {}.replace('{{n}}', d.checked); badge.className = 'badge badge-success'; }}\
+               else {{ badge.textContent = {}.replace('{{detail}}', (d.broken && d.broken.length ? d.broken[0].table + ' #' + d.broken[0].id : {})); badge.className = 'badge badge-danger'; }}\
+             }}).catch(function () {{ badge.textContent = {}; badge.className = 'badge badge-danger'; }});\
+           }});\
+         }})();\
          </script>",
-    );
+        js_verifying, js_verified, js_failed, js_broken, js_check_failed
+    ));
 
     // Charts (v0.5.0, step 10.2): uPlot, vendored in static/vendor/,
     // data fetched from the JSON APIs. Colors follow the theme.
     s.push_str(&format!(
         "<div class=\"chart-grid\">\
-         <div class=\"card\"><div class=\"chart-title\">{}</div><div class=\"chart-sub\">Balances by product, all warehouses.</div><div class=\"chart-box\" id=\"chart-stock\"></div></div>\
-         <div class=\"card\"><div class=\"chart-title\">{}</div><div class=\"chart-sub\">FIFO costing, per sale (newest first).</div><div class=\"chart-box\" id=\"chart-cogs\"></div></div>\
+         <div class=\"card\"><div class=\"chart-title\">{}</div><div class=\"chart-sub\">{}</div><div class=\"chart-box\" id=\"chart-stock\"></div></div>\
+         <div class=\"card\"><div class=\"chart-title\">{}</div><div class=\"chart-sub\">{}</div><div class=\"chart-box\" id=\"chart-cogs\"></div></div>\
          </div>",
         esc(&t("dashboard.stock_overview")),
+        esc(&t("dashboard.stock_chart_sub")),
         esc(&t("dashboard.cogs_profit")),
+        esc(&t("dashboard.cogs_chart_sub")),
     ));
 
     // Stock balance table (compact, with live search).
     let balances = db::stock_report(&state.pool, &state.schema_snapshot(), None).await?;
-    s.push_str("<h3>Stock balances</h3>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("nav.stock"))));
     if balances.is_empty() {
-        s.push_str("<p class=\"small muted\">No stock movements yet — post a goods receipt to see balances here.</p>");
+        s.push_str(&format!(
+            "<p class=\"small muted\">{}</p>",
+            esc(&t("dashboard.no_stock"))
+        ));
     } else {
         s.push_str("<div class=\"search-scope\">");
-        s.push_str(&toolbar_html(Some("/api/reports/stock/export.csv")));
-        s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Product</th><th>Warehouse</th><th class=\"num\">Balance</th></tr></thead><tbody>");
+        s.push_str(&toolbar_html(lang, Some("/api/reports/stock/export.csv")));
+        s.push_str(&format!(
+            "<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th class=\"num\">{}</th></tr></thead><tbody>",
+            esc(&t("col.product")),
+            esc(&t("col.warehouse")),
+            esc(&t("col.balance"))
+        ));
         for row in &balances {
             let product = row
                 .get("product_name")
@@ -1149,57 +1295,65 @@ async fn dashboard_inner(state: &ApiState, lang: &str) -> Result<String, ApiErro
 
     // Chart boot: fetch the two reports, draw uPlot bar charts.
     // window.__metaInitDashboard re-runs on theme toggle (colors change).
-    s.push_str(
+    let js_no_stock = serde_json::to_string(&t("chart.no_stock")).unwrap_or_default();
+    let js_balance = serde_json::to_string(&t("col.balance")).unwrap_or_default();
+    let js_no_sales = serde_json::to_string(&t("chart.no_sales")).unwrap_or_default();
+    let js_sale = serde_json::to_string(&t("chart.sale")).unwrap_or_default();
+    let js_revenue = serde_json::to_string(&t("col.revenue")).unwrap_or_default();
+    let js_cogs = serde_json::to_string(&t("col.cogs")).unwrap_or_default();
+    let js_profit = serde_json::to_string(&t("col.profit")).unwrap_or_default();
+    s.push_str(&format!(
         "<script>\
          window.__metaCharts = window.__metaCharts || [];\
-         window.__metaInitDashboard = function () {\
+         window.__metaInitDashboard = function () {{\
            if (typeof uPlot === 'undefined') return;\
-           (window.__metaCharts || []).forEach(function (c) { try { c.destroy(); } catch (e) {} });\
+           (window.__metaCharts || []).forEach(function (c) {{ try {{ c.destroy(); }} catch (e) {{}} }});\
            window.__metaCharts = [];\
            var dark = document.documentElement.getAttribute('data-theme') === 'dark';\
            var grid = dark ? '#27272a' : '#e2e8f0';\
            var txt = dark ? '#a1a1aa' : '#64748b';\
            var blue = '#2563eb', green = '#059669', slate = '#64748b';\
-           function bars(opts) { return uPlot.paths.bars(Object.assign({ size: [0.55] }, opts || {})); }\
-           fetch('/api/reports/stock').then(function (r) { return r.json(); }).then(function (rows) {\
+           function bars(opts) {{ return uPlot.paths.bars(Object.assign({{ size: [0.55] }}, opts || {{}})); }}\
+           fetch('/api/reports/stock').then(function (r) {{ return r.json(); }}).then(function (rows) {{\
              var box = document.getElementById('chart-stock');\
              if (!box) return;\
-             var labels = rows.map(function (r) { return r.product_name || '?'; });\
-             var vals = rows.map(function (r) { return Number(r.balance) || 0; });\
-             if (!rows.length) { box.innerHTML = '<p class=\"small muted\">No stock yet.</p>'; return; }\
-             var u = new uPlot({\
+             var labels = rows.map(function (r) {{ return r.product_name || '?'; }});\
+             var vals = rows.map(function (r) {{ return Number(r.balance) || 0; }});\
+             if (!rows.length) {{ box.innerHTML = '<p class=\"small muted\">' + {} + '</p>'; return; }}\
+             var u = new uPlot({{\
                width: box.clientWidth || 480, height: 220,\
-               axes: [ { stroke: txt, grid: { show: false }, values: function (u, vals) { return vals.map(function (v) { return labels[v] || ''; }); } }, { grid: { stroke: grid }, stroke: txt, size: 44 } ],\
-               series: [ {}, { label: 'Balance', fill: blue, stroke: blue, paths: bars(), points: { show: false } } ],\
-               legend: { show: false }\
-             }, [ labels.map(function (_, i) { return i; }), vals ], box);\
+               axes: [ {{ stroke: txt, grid: {{ show: false }}, values: function (u, vals) {{ return vals.map(function (v) {{ return labels[v] || ''; }}); }} }}, {{ grid: {{ stroke: grid }}, stroke: txt, size: 44 }} ],\
+               series: [ {{}}, {{ label: {}, fill: blue, stroke: blue, paths: bars(), points: {{ show: false }} }} ],\
+               legend: {{ show: false }}\
+             }}, [ labels.map(function (_, i) {{ return i; }}), vals ], box);\
              window.__metaCharts.push(u);\
-           });\
-           fetch('/api/reports/cogs').then(function (r) { return r.json(); }).then(function (d) {\
+           }});\
+           fetch('/api/reports/cogs').then(function (r) {{ return r.json(); }}).then(function (d) {{\
              var box = document.getElementById('chart-cogs');\
              if (!box) return;\
              var rows = (d.rows || []).slice(0, 10);\
-             if (!rows.length) { box.innerHTML = '<p class=\"small muted\">No sales yet — post a sales invoice to see revenue, COGS and profit.</p>'; return; }\
-             var labels = rows.map(function (r) { return String(r.document_id || '').slice(0, 8); });\
-             var rev = rows.map(function (r) { return Number(r.revenue) || 0; });\
-             var cogs = rows.map(function (r) { return Number(r.cogs) || 0; });\
-             var prof = rows.map(function (r) { return Number(r.profit) || 0; });\
-             var x = labels.map(function (_, i) { return i; });\
-             var u = new uPlot({\
+             if (!rows.length) {{ box.innerHTML = '<p class=\"small muted\">' + {} + '</p>'; return; }}\
+             var labels = rows.map(function (r) {{ return String(r.document_id || '').slice(0, 8); }});\
+             var rev = rows.map(function (r) {{ return Number(r.revenue) || 0; }});\
+             var cogs = rows.map(function (r) {{ return Number(r.cogs) || 0; }});\
+             var prof = rows.map(function (r) {{ return Number(r.profit) || 0; }});\
+             var x = labels.map(function (_, i) {{ return i; }});\
+             var u = new uPlot({{\
                width: box.clientWidth || 480, height: 220,\
-               axes: [ { stroke: txt, grid: { show: false }, values: function (u, vals) { return vals.map(function (v) { return labels[v] || ''; }); } }, { grid: { stroke: grid }, stroke: txt, size: 44 } ],\
-               series: [ { label: 'Sale', value: function (u, v) { return labels[v] || ''; } },\
-                 { label: 'Revenue', fill: blue, stroke: blue, paths: bars({ size: [0.6] }), points: { show: false } },\
-                 { label: 'COGS', fill: slate, stroke: slate, paths: bars({ size: [0.38] }), points: { show: false } },\
-                 { label: 'Profit', fill: green, stroke: green, paths: bars({ size: [0.18] }), points: { show: false } } ],\
-               legend: { show: true }\
-             }, [ x, rev, cogs, prof ], box);\
+               axes: [ {{ stroke: txt, grid: {{ show: false }}, values: function (u, vals) {{ return vals.map(function (v) {{ return labels[v] || ''; }}); }} }}, {{ grid: {{ stroke: grid }}, stroke: txt, size: 44 }} ],\
+               series: [ {{ label: {}, value: function (u, v) {{ return labels[v] || ''; }} }},\
+                 {{ label: {}, fill: blue, stroke: blue, paths: bars({{ size: [0.6] }}), points: {{ show: false }} }},\
+                 {{ label: {}, fill: slate, stroke: slate, paths: bars({{ size: [0.38] }}), points: {{ show: false }} }},\
+                 {{ label: {}, fill: green, stroke: green, paths: bars({{ size: [0.18] }}), points: {{ show: false }} }} ],\
+               legend: {{ show: true }}\
+             }}, [ x, rev, cogs, prof ], box);\
              window.__metaCharts.push(u);\
-           });\
-         };\
+           }});\
+         }};\
          window.__metaInitDashboard();\
          </script>",
-    );
+        js_no_stock, js_balance, js_no_sales, js_sale, js_revenue, js_cogs, js_profit
+    ));
     Ok(s)
 }
 
@@ -1207,22 +1361,32 @@ async fn dashboard_inner(state: &ApiState, lang: &str) -> Result<String, ApiErro
 /// Step 9.2: `?as_of=<ISO8601>` shows the balances as of then.
 pub async fn stock_report_fragment(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
     match crate::api::stock_report(State(state.clone()), Query(params)).await {
         Ok(Json(JsonValue::Array(rows))) => {
-            let mut s = String::from(
-                "<h1 class=\"page-title\">Stock balances</h1><div class=\"search-scope\">",
+            let mut s = format!(
+                "<h1 class=\"page-title\">{}</h1><div class=\"search-scope\">",
+                esc(&t("nav.stock"))
             );
-            s.push_str(&toolbar_html(Some("/api/reports/stock/export.csv")));
-            s.push_str(
+            s.push_str(&toolbar_html(lang, Some("/api/reports/stock/export.csv")));
+            s.push_str(&format!(
                 "<div class=\"table-wrap\"><table class=\"tbl\">\
                  <thead><tr>\
-                 <th>Product</th><th>Warehouse</th><th class=\"num\">Balance</th>\
+                 <th>{}</th><th>{}</th><th class=\"num\">{}</th>\
                  </tr></thead><tbody>",
-            );
+                esc(&t("col.product")),
+                esc(&t("col.warehouse")),
+                esc(&t("col.balance"))
+            ));
             if rows.is_empty() {
-                s.push_str("<tr class=\"empty-row\"><td colspan=\"3\">No stock movements yet</td></tr>");
+                s.push_str(&format!(
+                    "<tr class=\"empty-row\"><td colspan=\"3\">{}</td></tr>",
+                    esc(&t("report.stock_empty"))
+                ));
             }
             for row in &rows {
                 let product = row
@@ -1244,8 +1408,8 @@ pub async fn stock_report_fragment(
             s.push_str("</tbody></table></div></div>");
             Html(s)
         }
-        Ok(_) => err_html("unexpected report shape"),
-        Err(e) => err_html(&e.message),
+        Ok(_) => err_html(lang, &t("err.unexpected_report")),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -1254,8 +1418,11 @@ pub async fn stock_report_fragment(
 /// Step 9.2: `?as_of=<ISO8601>` shows the trial balance as of then.
 pub async fn trial_balance_fragment(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
     match crate::api::trial_balance(State(state.clone()), Query(params)).await {
         Ok(Json(report)) => {
             let accounts = report
@@ -1263,18 +1430,27 @@ pub async fn trial_balance_fragment(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut s = String::from(
-                "<h1 class=\"page-title\">Trial balance</h1><div class=\"search-scope\">",
+            let mut s = format!(
+                "<h1 class=\"page-title\">{}</h1><div class=\"search-scope\">",
+                esc(&t("nav.trial_balance"))
             );
-            s.push_str(&toolbar_html(Some("/api/reports/trial-balance/export.csv")));
-            s.push_str(
+            s.push_str(&toolbar_html(lang, Some("/api/reports/trial-balance/export.csv")));
+            s.push_str(&format!(
                 "<div class=\"table-wrap\"><table class=\"tbl\">\
                  <thead><tr>\
-                 <th>Account</th><th>Name</th><th class=\"num\">Debit</th><th class=\"num\">Credit</th><th class=\"num\">Balance</th>\
+                 <th>{}</th><th>{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
                  </tr></thead><tbody>",
-            );
+                esc(&t("col.account")),
+                esc(&t("col.name")),
+                esc(&t("col.debit")),
+                esc(&t("col.credit")),
+                esc(&t("col.balance"))
+            ));
             if accounts.is_empty() {
-                s.push_str("<tr class=\"empty-row\"><td colspan=\"5\">No ledger entries yet</td></tr>");
+                s.push_str(&format!(
+                    "<tr class=\"empty-row\"><td colspan=\"5\">{}</td></tr>",
+                    esc(&t("report.tb_empty"))
+                ));
             }
             for row in &accounts {
                 let account = row.get("account").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1295,7 +1471,8 @@ pub async fn trial_balance_fragment(
             let total_credit = report.get("total_credit").cloned().unwrap_or(JsonValue::Null);
             let total_balance = report.get("total_balance").cloned().unwrap_or(JsonValue::Null);
             s.push_str(&format!(
-                "</tbody><tfoot><tr><td colspan=\"2\">Total</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                "</tbody><tfoot><tr><td colspan=\"2\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                esc(&t("common.total")),
                 esc(&total_debit.to_string()),
                 esc(&total_credit.to_string()),
                 esc(&total_balance.to_string())
@@ -1303,7 +1480,7 @@ pub async fn trial_balance_fragment(
             s.push_str("</tfoot></table></div></div>");
             Html(s)
         }
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -1311,8 +1488,11 @@ pub async fn trial_balance_fragment(
 /// as an HTML table: the group_by columns first, then the metrics.
 pub async fn custom_report_fragment(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
     match crate::api::custom_report(State(state.clone()), Path(name.clone())).await {
         Ok(Json(report)) => {
             let title = crate::metadata::find_report(&state.schema_snapshot(), &name)
@@ -1338,16 +1518,17 @@ pub async fn custom_report_fragment(
                 "<h1 class=\"page-title\">{}</h1><div class=\"search-scope\">",
                 esc(&title)
             );
-            s.push_str(&toolbar_html(Some(&format!(
+            s.push_str(&toolbar_html(lang, Some(&format!(
                 "/api/reports/custom/{}/export.csv",
                 name
             ))));
             // v1.0, block 1: the same report in the Report Designer
             // (filters, pivot, chart, saved variants, drill-down).
             s.push_str(&format!(
-                "<div style=\"margin-bottom: 12px;\"><a class=\"btn btn-sm\" href=\"/ui/reports/designer/{}\">{} Report Designer</a></div>",
+                "<div style=\"margin-bottom: 12px;\"><a class=\"btn btn-sm\" href=\"/ui/reports/designer/{}\">{} {}</a></div>",
                 esc(&name),
-                icon("chart")
+                icon("chart"),
+                esc(&t("report.open_designer"))
             ));
             s.push_str(
                 "<div class=\"table-wrap\"><table class=\"tbl\">\
@@ -1362,8 +1543,9 @@ pub async fn custom_report_fragment(
             s.push_str("</tr></thead><tbody>");
             if rows.is_empty() {
                 s.push_str(&format!(
-                    "<tr class=\"empty-row\"><td colspan=\"{}\">No rows yet</td></tr>",
-                    columns.len().max(1)
+                    "<tr class=\"empty-row\"><td colspan=\"{}\">{}</td></tr>",
+                    columns.len().max(1),
+                    esc(&t("table.no_rows"))
                 ));
             }
             for row in &rows {
@@ -1383,28 +1565,39 @@ pub async fn custom_report_fragment(
             s.push_str("</tbody></table></div></div>");
             Html(s)
         }
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
 /// GET /ui/jobs — scheduled jobs (step 7.4): each job with its latest
 /// run, plus the recent run history.
-pub async fn jobs_fragment(State(state): State<ApiState>) -> Html<String> {
-    match jobs_inner(&state).await {
+pub async fn jobs_fragment(State(state): State<ApiState>, headers: HeaderMap) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match jobs_inner(&state, lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
-async fn jobs_inner(state: &ApiState) -> Result<String, ApiError> {
+async fn jobs_inner(state: &ApiState, lang: &str) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let jobs = crate::jobs::list_jobs(state).await?;
     let runs = crate::jobs::recent_runs(state, 20).await?;
-    let mut s = String::from("<h1 class=\"page-title\">Scheduled jobs</h1>");
+    let mut s = format!("<h1 class=\"page-title\">{}</h1>", esc(&t("jobs.title")));
     if jobs.is_empty() {
-        s.push_str("<p class=\"small muted\">No jobs in schema.yaml — add a <code>jobs:</code> section to schedule backups or scripts.</p>");
+        s.push_str(&format!(
+            "<p class=\"small muted\">{}</p>",
+            t("jobs.empty")
+        ));
         return Ok(s);
     }
-    s.push_str("<div class=\"table-wrap\" style=\"margin-bottom: 20px;\"><table class=\"tbl\"><thead><tr><th>Job</th><th>Type</th><th class=\"num\">Interval</th><th>Last run</th><th></th></tr></thead><tbody>");
+    s.push_str(&format!(
+        "<div class=\"table-wrap\" style=\"margin-bottom: 20px;\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th class=\"num\">{}</th><th>{}</th><th></th></tr></thead><tbody>",
+        esc(&t("jobs.col.job")),
+        esc(&t("jobs.col.type")),
+        esc(&t("jobs.col.interval")),
+        esc(&t("jobs.col.last_run"))
+    ));
     for job in &jobs {
         let name = job.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let kind = job.get("type").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1415,41 +1608,66 @@ async fn jobs_inner(state: &ApiState) -> Result<String, ApiError> {
                 let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                 let started = run.get("started_at").and_then(|v| v.as_str()).unwrap_or("?");
                 let badge = if status == "ok" {
-                    "<span class=\"badge badge-success\">ok</span>"
+                    format!(
+                        "<span class=\"badge badge-success\">{}</span>",
+                        esc(&t("jobs.status.ok"))
+                    )
                 } else {
-                    "<span class=\"badge badge-danger\">error</span>"
+                    format!(
+                        "<span class=\"badge badge-danger\">{}</span>",
+                        esc(&t("jobs.status.error"))
+                    )
                 };
                 format!("{} {}", badge, esc(started))
             }
-            _ => "<span class=\"muted\">never run</span>".to_string(),
+            _ => format!(
+                "<span class=\"muted\">{}</span>",
+                esc(&t("jobs.never_run"))
+            ),
         };
         s.push_str(&format!(
-            "<tr><td style=\"font-weight: 600;\">{}</td><td>{}</td><td class=\"num\">{}s</td><td>{}</td>\
-             <td><button hx-post=\"/ui/jobs/{}/run\" hx-target=\"#content\" class=\"btn btn-sm btn-primary\">Run now</button></td></tr>",
+            "<tr><td style=\"font-weight: 600;\">{}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td>\
+             <td><button hx-post=\"/ui/jobs/{}/run\" hx-target=\"#content\" class=\"btn btn-sm btn-primary\">{}</button></td></tr>",
             esc(name),
             esc(kind),
-            esc(&interval),
+            esc(&t("jobs.seconds").replace("{n}", &interval)),
             last_html,
-            esc(name)
+            esc(name),
+            esc(&t("jobs.run_now"))
         ));
     }
     s.push_str("</tbody></table></div>");
-    s.push_str("<h3>Run history</h3>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("jobs.run_history"))));
     if runs.is_empty() {
-        s.push_str("<p class=\"small muted\">No runs yet.</p>");
+        s.push_str(&format!(
+            "<p class=\"small muted\">{}</p>",
+            esc(&t("jobs.no_runs"))
+        ));
     } else {
         s.push_str("<div class=\"search-scope\">");
-        s.push_str(&toolbar_html(None));
-        s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Job</th><th>Started</th><th>Status</th><th>Output</th></tr></thead><tbody>");
+        s.push_str(&toolbar_html(lang, None));
+        s.push_str(&format!(
+            "<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+            esc(&t("jobs.col.job")),
+            esc(&t("jobs.col.started")),
+            esc(&t("jobs.col.status")),
+            esc(&t("jobs.col.output"))
+        ));
         for run in &runs {
             let job = run.get("job_name").and_then(|v| v.as_str()).unwrap_or("?");
             let started = run.get("started_at").and_then(|v| v.as_str()).unwrap_or("?");
             let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("?");
             let output = run.get("output").and_then(|v| v.as_str()).unwrap_or("");
             let badge = if status == "ok" {
-                "<span class=\"badge badge-success\">ok</span>"
+                format!(
+                    "<span class=\"badge badge-success\">{}</span>",
+                    esc(&t("jobs.status.ok"))
+                )
             } else {
-                "<span class=\"badge badge-danger\">error</span>"
+                format!(
+                    "<span class=\"badge badge-danger\">{}</span>",
+                    esc(&t("jobs.status.error"))
+                )
             };
             s.push_str(&format!(
                 "<tr><td>{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"small\" style=\"white-space: pre-wrap;\">{}</td></tr>",
@@ -1468,31 +1686,40 @@ async fn jobs_inner(state: &ApiState) -> Result<String, ApiError> {
 pub async fn run_job_form(
     State(state): State<ApiState>,
     Path(name): Path<String>,
+    headers: HeaderMap,
 ) -> Html<String> {
-    match run_job_form_inner(&state, &name).await {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match run_job_form_inner(&state, &name, lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
-async fn run_job_form_inner(state: &ApiState, name: &str) -> Result<String, ApiError> {
+async fn run_job_form_inner(state: &ApiState, name: &str, lang: &str) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let job = state
         .schema_snapshot()
         .jobs
         .iter()
         .find(|j| j.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| ApiError::not_found(format!("job '{}' not found", name)))?
+        .ok_or_else(|| ApiError::not_found(t("err.job_not_found").replace("{name}", name)))?
         .clone();
     let (status, _output) = crate::jobs::run_job(state, &job).await;
-    let banner = ok_html(&format!("Job '{}' finished: {}.", job.name, status));
-    let mut html = jobs_inner(state).await?;
+    let banner = ok_html(
+        &t("jobs.finished")
+            .replace("{name}", &job.name)
+            .replace("{status}", &status),
+    );
+    let mut html = jobs_inner(state, lang).await?;
     html.insert_str(0, &banner);
     Ok(html)
 }
 
 /// GET /ui/reports/cogs — FIFO costing (step 9.1) as an HTML table:
 /// every sale's revenue, COGS and profit, plus totals.
-pub async fn cogs_fragment(State(state): State<ApiState>) -> Html<String> {
+pub async fn cogs_fragment(State(state): State<ApiState>, headers: HeaderMap) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
     match crate::api::cogs_report(State(state.clone())).await {
         Ok(Json(report)) => {
             let rows = report
@@ -1500,18 +1727,30 @@ pub async fn cogs_fragment(State(state): State<ApiState>) -> Html<String> {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut s = String::from(
-                "<h1 class=\"page-title\">COGS &amp; profit</h1><p class=\"page-sub\">FIFO costing — revenue, cost of goods sold and profit per sale.</p><div class=\"search-scope\">",
+            let mut s = format!(
+                "<h1 class=\"page-title\">{}</h1><p class=\"page-sub\">{}</p><div class=\"search-scope\">",
+                esc(&t("nav.cogs")),
+                esc(&t("report.cogs_sub"))
             );
-            s.push_str(&toolbar_html(Some("/api/reports/cogs/export.csv")));
-            s.push_str(
+            s.push_str(&toolbar_html(lang, Some("/api/reports/cogs/export.csv")));
+            s.push_str(&format!(
                 "<div class=\"table-wrap\"><table class=\"tbl\">\
                  <thead><tr>\
-                 <th>Document</th><th>Item</th><th>Warehouse</th><th class=\"num\">Qty</th><th class=\"num\">Revenue</th><th class=\"num\">COGS</th><th class=\"num\">Profit</th>\
+                 <th>{}</th><th>{}</th><th>{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
                  </tr></thead><tbody>",
-            );
+                esc(&t("col.document")),
+                esc(&t("col.item")),
+                esc(&t("col.warehouse")),
+                esc(&t("col.qty")),
+                esc(&t("col.revenue")),
+                esc(&t("col.cogs")),
+                esc(&t("col.profit"))
+            ));
             if rows.is_empty() {
-                s.push_str("<tr class=\"empty-row\"><td colspan=\"7\">No sales yet — post a sales invoice to see costing here.</td></tr>");
+                s.push_str(&format!(
+                    "<tr class=\"empty-row\"><td colspan=\"7\">{}</td></tr>",
+                    esc(&t("report.cogs_empty"))
+                ));
             }
             for row in &rows {
                 let doc = row.get("document_type").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1533,19 +1772,22 @@ pub async fn cogs_fragment(State(state): State<ApiState>) -> Html<String> {
             let tc = report.get("total_cogs").cloned().unwrap_or(JsonValue::Null);
             let tp = report.get("total_profit").cloned().unwrap_or(JsonValue::Null);
             s.push_str(&format!(
-                "</tbody><tfoot><tr><td colspan=\"4\">Total</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                "</tbody><tfoot><tr><td colspan=\"4\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                esc(&t("common.total")),
                 esc(&tr.to_string()), esc(&tc.to_string()), esc(&tp.to_string())
             ));
             s.push_str("</tfoot></table></div></div>");
             Html(s)
         }
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
 /// GET /ui/system/verify — the hash-chain verdict (step 9.3) as a page:
 /// ok → green badge with the row count; broken → the tampered rows.
-pub async fn verify_fragment(State(state): State<ApiState>) -> Html<String> {
+pub async fn verify_fragment(State(state): State<ApiState>, headers: HeaderMap) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
     match crate::system::verify_integrity(&state.pool, &state.schema_snapshot()).await {
         Ok(report) => {
             let ok = report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1556,21 +1798,51 @@ pub async fn verify_fragment(State(state): State<ApiState>) -> Html<String> {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut s = String::from("<h1 class=\"page-title\">Ledger integrity</h1><p class=\"page-sub\">SHA-256 hash chain over the audit log and the general ledger. A tampered row breaks the chain and is named here.</p>");
+            let mut s = format!(
+                "<h1 class=\"page-title\">{}</h1><p class=\"page-sub\">{}</p>",
+                esc(&t("verify.title")),
+                esc(&t("verify.sub"))
+            );
             if ok {
+                let rows_text = t("verify.rows_checked")
+                    .replace(
+                        "{checked}",
+                        &format!("<span class=\"num\">{}</span>", esc(&checked.to_string())),
+                    )
+                    .replace(
+                        "{legacy}",
+                        &format!("<span class=\"num\">{}</span>", esc(&legacy.to_string())),
+                    );
                 s.push_str(&format!(
-                    "<div class=\"card\" style=\"margin-bottom: 16px;\"><span class=\"badge badge-success\">SHA-256 Chain Verified</span>\
-                     <p style=\"margin: 12px 0 0;\"><span class=\"num\">{}</span> rows checked, <span class=\"num\">{}</span> legacy rows (written before v0.4.0, no hash).</p></div>",
-                    esc(&checked.to_string()),
-                    esc(&legacy.to_string())
+                    "<div class=\"card\" style=\"margin-bottom: 16px;\"><span class=\"badge badge-success\">{}</span>\
+                     <p style=\"margin: 12px 0 0;\">{}</p></div>",
+                    esc(&t("verify.verified_badge")),
+                    rows_text
                 ));
             } else {
-                s.push_str("<div class=\"alert alert-error\">Integrity FAILED — the chain is broken. Tampered rows:</div>");
-                s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Table</th><th>ID</th><th>Reason</th><th>Expected</th><th>Stored</th></tr></thead><tbody>");
+                s.push_str(&format!(
+                    "<div class=\"alert alert-error\">{}</div>",
+                    esc(&t("verify.failed"))
+                ));
+                s.push_str(&format!(
+                    "<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+                    esc(&t("verify.col.table")),
+                    esc(&t("verify.col.id")),
+                    esc(&t("verify.col.reason")),
+                    esc(&t("verify.col.expected")),
+                    esc(&t("verify.col.stored"))
+                ));
                 for row in &broken {
                     let table = row.get("table").and_then(|v| v.as_str()).unwrap_or("?");
                     let id = row.get("id").cloned().unwrap_or(JsonValue::Null);
                     let reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
+                    let reason_text = if reason.contains("prev_hash") {
+                        t("verify.reason.prev_hash")
+                    } else if reason.contains("row_hash") {
+                        t("verify.reason.row_hash")
+                    } else {
+                        reason.to_string()
+                    };
                     let expected = row
                         .get("expected")
                         .or_else(|| row.get("expected_prev"))
@@ -1585,30 +1857,50 @@ pub async fn verify_fragment(State(state): State<ApiState>) -> Html<String> {
                         "<tr><td>{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"hash\">{}</td><td class=\"hash\">{}</td></tr>",
                         esc(table),
                         esc(&id.to_string()),
-                        esc(reason),
+                        esc(&reason_text),
                         esc(&expected.as_str().unwrap_or("")),
                         esc(&stored.as_str().unwrap_or(""))
                     ));
                 }
                 s.push_str("</tbody></table></div>");
             }
-            s.push_str("<button class=\"btn\" hx-get=\"/ui/system/verify\" hx-target=\"#content\">Run again</button>");
+            s.push_str(&format!(
+                "<button class=\"btn\" hx-get=\"/ui/system/verify\" hx-target=\"#content\">{}</button>",
+                esc(&t("verify.run_again"))
+            ));
             Html(s)
         }
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
 /// GET /ui/outbox — the transactional outbox (step 8.4): newest rows,
 /// their status, attempts and last error.
-pub async fn outbox_fragment(State(state): State<ApiState>) -> Html<String> {
+pub async fn outbox_fragment(State(state): State<ApiState>, headers: HeaderMap) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
     match crate::outbox::list_outbox(&state, 50).await {
         Ok(rows) => {
-            let mut s = String::from("<h1 class=\"page-title\">Webhook outbox</h1><p class=\"page-sub\">Events queued by emit_event, delivered by the background worker with retry + backoff.</p><div class=\"search-scope\">");
-            s.push_str(&toolbar_html(None));
-            s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Topic</th><th>URL</th><th>Status</th><th class=\"num\">Attempts</th><th>Created</th><th>Last error</th></tr></thead><tbody>");
+            let mut s = format!(
+                "<h1 class=\"page-title\">{}</h1><p class=\"page-sub\">{}</p><div class=\"search-scope\">",
+                esc(&t("nav.outbox")),
+                esc(&t("outbox.sub"))
+            );
+            s.push_str(&toolbar_html(lang, None));
+            s.push_str(&format!(
+                "<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th class=\"num\">{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+                esc(&t("outbox.col.topic")),
+                esc(&t("outbox.col.url")),
+                esc(&t("jobs.col.status")),
+                esc(&t("outbox.col.attempts")),
+                esc(&t("outbox.col.created")),
+                esc(&t("outbox.col.last_error"))
+            ));
             if rows.is_empty() {
-                s.push_str("<tr class=\"empty-row\"><td colspan=\"6\">Outbox is empty — post a document with a subscribed webhook to see events here.</td></tr>");
+                s.push_str(&format!(
+                    "<tr class=\"empty-row\"><td colspan=\"6\">{}</td></tr>",
+                    esc(&t("outbox.empty"))
+                ));
             }
             for row in &rows {
                 let topic = row.get("topic").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1618,9 +1910,22 @@ pub async fn outbox_fragment(State(state): State<ApiState>) -> Html<String> {
                 let created = row.get("created_at").and_then(|v| v.as_str()).unwrap_or("?");
                 let last_error = row.get("last_error").and_then(|v| v.as_str()).unwrap_or("");
                 let badge = match status {
-                    "sent" => "<span class=\"badge badge-success\">sent</span>",
-                    "pending" => "<span class=\"badge badge-warning\">pending</span>",
-                    _ => "<span class=\"badge badge-danger\">failed</span>",
+                    "sent" => format!(
+                        "<span class=\"badge badge-success\">{}</span>",
+                        esc(&t("outbox.status.sent"))
+                    ),
+                    "pending" => format!(
+                        "<span class=\"badge badge-warning\">{}</span>",
+                        esc(&t("outbox.status.pending"))
+                    ),
+                    "sending" => format!(
+                        "<span class=\"badge badge-warning\">{}</span>",
+                        esc(&t("outbox.status.sending"))
+                    ),
+                    _ => format!(
+                        "<span class=\"badge badge-danger\">{}</span>",
+                        esc(&t("outbox.status.failed"))
+                    ),
                 };
                 s.push_str(&format!(
                     "<tr><td>{}</td><td class=\"small\">{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"small\">{}</td></tr>",
@@ -1629,10 +1934,13 @@ pub async fn outbox_fragment(State(state): State<ApiState>) -> Html<String> {
                 ));
             }
             s.push_str("</tbody></table></div></div>");
-            s.push_str("<div class=\"form-actions\"><button class=\"btn\" hx-post=\"/api/outbox/deliver\" hx-target=\"#content\" hx-swap=\"none\">Deliver now</button></div>");
+            s.push_str(&format!(
+                "<div class=\"form-actions\"><button class=\"btn\" hx-post=\"/api/outbox/deliver\" hx-target=\"#content\" hx-swap=\"none\">{}</button></div>",
+                esc(&t("outbox.deliver_now"))
+            ));
             Html(s)
         }
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -1643,20 +1951,40 @@ pub async fn outbox_fragment(State(state): State<ApiState>) -> Html<String> {
 /// refresh this fragment with htmx.ajax — the same pattern the
 /// report designer uses for its JSON API calls (stock htmx posts
 /// form-encoded bodies, which the JSON API does not accept).
-pub async fn approval_fragment(State(state): State<ApiState>) -> Html<String> {
-    match approval_inner(&state).await {
+pub async fn approval_fragment(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match approval_inner(&state, lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
-async fn approval_inner(state: &ApiState) -> Result<String, ApiError> {
+async fn approval_inner(state: &ApiState, lang: &str) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let rows = crate::approval::list_queue_rows(&state.pool).await?;
-    let mut s = String::from("<h1 class=\"page-title\">AI approval queue</h1><p class=\"page-sub\">Documents proposed by AI wait here until a human approves them — nothing reaches the database before approval, and an approved document is created as a draft, never auto-posted.</p><div class=\"search-scope\">");
-    s.push_str(&toolbar_html(None));
-    s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Document</th><th>Proposed by</th><th>Status</th><th>Proposed</th><th>Payload</th><th>Decision</th></tr></thead><tbody>");
+    let mut s = format!(
+        "<h1 class=\"page-title\">{}</h1><p class=\"page-sub\">{}</p><div class=\"search-scope\">",
+        esc(&t("approval.title")),
+        esc(&t("approval.sub"))
+    );
+    s.push_str(&toolbar_html(lang, None));
+    s.push_str(&format!(
+        "<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+        esc(&t("approval.col.document")),
+        esc(&t("approval.col.proposed_by")),
+        esc(&t("jobs.col.status")),
+        esc(&t("approval.col.proposed")),
+        esc(&t("approval.col.payload")),
+        esc(&t("approval.col.decision"))
+    ));
     if rows.is_empty() {
-        s.push_str("<tr class=\"empty-row\"><td colspan=\"6\">Queue is empty — an AI client proposes documents via POST /api/documents/{doc}/propose.</td></tr>");
+        s.push_str(&format!(
+            "<tr class=\"empty-row\"><td colspan=\"6\">{}</td></tr>",
+            esc(&t("approval.empty"))
+        ));
     }
     for row in &rows {
         let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1672,21 +2000,33 @@ async fn approval_inner(state: &ApiState) -> Result<String, ApiError> {
             payload_text
         };
         let badge = match status {
-            "pending" => "<span class=\"badge badge-warning\">pending</span>",
-            "approved" => "<span class=\"badge badge-success\">approved</span>",
-            _ => "<span class=\"badge badge-danger\">rejected</span>",
+            "pending" => format!(
+                "<span class=\"badge badge-warning\">{}</span>",
+                esc(&t("approval.status.pending"))
+            ),
+            "approved" => format!(
+                "<span class=\"badge badge-success\">{}</span>",
+                esc(&t("approval.status.approved"))
+            ),
+            _ => format!(
+                "<span class=\"badge badge-danger\">{}</span>",
+                esc(&t("approval.status.rejected"))
+            ),
         };
         let decision = match status {
             "pending" => format!(
                 "<div style=\"display: flex; gap: 6px; align-items: center; flex-wrap: wrap;\">\
-                 <button class=\"btn btn-sm btn-primary\" type=\"button\" onclick=\"metaApproveQueue('{}');\">{} Approve</button>\
-                 <input type=\"text\" id=\"reject-reason-{}\" placeholder=\"Rejection reason\" autocomplete=\"off\" style=\"max-width: 180px;\">\
-                 <button class=\"btn btn-sm\" type=\"button\" onclick=\"metaRejectQueue('{}');\">Reject</button>\
+                 <button class=\"btn btn-sm btn-primary\" type=\"button\" onclick=\"metaApproveQueue('{}');\">{} {}</button>\
+                 <input type=\"text\" id=\"reject-reason-{}\" placeholder=\"{}\" autocomplete=\"off\" style=\"max-width: 180px;\">\
+                 <button class=\"btn btn-sm\" type=\"button\" onclick=\"metaRejectQueue('{}');\">{}</button>\
                  </div>",
                 esc(id),
                 icon("check"),
+                esc(&t("approval.approve")),
                 esc(id),
-                esc(id)
+                esc(&t("approval.reject_placeholder")),
+                esc(id),
+                esc(&t("approval.reject"))
             ),
             _ => {
                 let reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("");
@@ -1705,33 +2045,37 @@ async fn approval_inner(state: &ApiState) -> Result<String, ApiError> {
     }
     s.push_str("</tbody></table></div></div>");
     s.push_str("<p id=\"approval-status\" class=\"small muted\"></p>");
-    s.push_str(
+    let js_approve_failed = serde_json::to_string(&t("approval.approve_failed")).unwrap_or_default();
+    let js_reject_failed = serde_json::to_string(&t("approval.reject_failed")).unwrap_or_default();
+    let js_unknown = serde_json::to_string(&t("common.unknown_error")).unwrap_or_default();
+    s.push_str(&format!(
         "<script>\
-         window.metaApproveQueue = function (id) {\
+         window.metaApproveQueue = function (id) {{\
            var status = document.getElementById('approval-status');\
-           fetch('/api/approval/' + encodeURIComponent(id) + '/approve', { method: 'POST' })\
-             .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })\
-             .then(function (res) {\
-               if (!res.ok) { if (status) status.textContent = 'Approve failed: ' + (res.d.error || 'unknown error'); return; }\
-               htmx.ajax('GET', '/ui/approval', { target: '#content', swap: 'innerHTML' });\
-             });\
-         };\
-         window.metaRejectQueue = function (id) {\
+           fetch('/api/approval/' + encodeURIComponent(id) + '/approve', {{ method: 'POST' }})\
+             .then(function (r) {{ return r.json().then(function (d) {{ return {{ ok: r.ok, d: d }}; }}); }})\
+             .then(function (res) {{\
+               if (!res.ok) {{ if (status) status.textContent = {} + (res.d.error || {}); return; }}\
+               htmx.ajax('GET', '/ui/approval', {{ target: '#content', swap: 'innerHTML' }});\
+             }});\
+         }};\
+         window.metaRejectQueue = function (id) {{\
            var status = document.getElementById('approval-status');\
            var el = document.getElementById('reject-reason-' + id);\
            var reason = el ? el.value.trim() : '';\
-           fetch('/api/approval/' + encodeURIComponent(id) + '/reject', {\
-             method: 'POST', headers: { 'Content-Type': 'application/json' },\
-             body: JSON.stringify({ reason: reason })\
-           })\
-             .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })\
-             .then(function (res) {\
-               if (!res.ok) { if (status) status.textContent = 'Reject failed: ' + (res.d.error || 'unknown error'); return; }\
-               htmx.ajax('GET', '/ui/approval', { target: '#content', swap: 'innerHTML' });\
-             });\
-         };\
+           fetch('/api/approval/' + encodeURIComponent(id) + '/reject', {{\
+             method: 'POST', headers: {{ 'Content-Type': 'application/json' }},\
+             body: JSON.stringify({{ reason: reason }})\
+           }})\
+             .then(function (r) {{ return r.json().then(function (d) {{ return {{ ok: r.ok, d: d }}; }}); }})\
+             .then(function (res) {{\
+               if (!res.ok) {{ if (status) status.textContent = {} + (res.d.error || {}); return; }}\
+               htmx.ajax('GET', '/ui/approval', {{ target: '#content', swap: 'innerHTML' }});\
+             }});\
+         }};\
          </script>",
-    );
+        js_approve_failed, js_unknown, js_reject_failed, js_unknown
+    ));
     Ok(s)
 }
 
@@ -1762,13 +2106,25 @@ async fn ref_display_name(state: &ApiState, field: &crate::metadata::FieldDef, v
 pub async fn print_invoice(
     State(state): State<ApiState>,
     Path((doc_name, id)): Path<(String, String)>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
-    match print_invoice_inner(&state, &doc_name, &id, params.get("template").map(|s| s.as_str())).await {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match print_invoice_inner(
+        &state,
+        &doc_name,
+        &id,
+        params.get("template").map(|s| s.as_str()),
+        lang,
+    )
+    .await
+    {
         Ok(html) => Html(html),
         Err(e) => Html(format!(
-            "<!DOCTYPE html><html><head><title>Error</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><div class=\"content\"><div class=\"alert alert-error\">Error: {}</div></div></body></html>",
-            esc(&e.message)
+            "<!DOCTYPE html><html lang=\"{}\"><head><title>{}</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><div class=\"content\"><div class=\"alert alert-error\">{}</div></div></body></html>",
+            crate::i18n::lang_attr(lang),
+            esc(&crate::i18n::t(lang, "common.error")),
+            crate::i18n::t(lang, "common.error_prefix").replace("{msg}", &esc(&e.message))
         )),
     }
 }
@@ -1778,12 +2134,14 @@ async fn print_invoice_inner(
     doc_name: &str,
     id: &str,
     template_name: Option<&str>,
+    lang: &str,
 ) -> Result<String, ApiError> {
     use rust_decimal::Decimal;
+    let t = |key: &str| crate::i18n::t(lang, key);
     let schema = state.schema_snapshot();
     let entity = crate::metadata::resolve_entity(&schema, doc_name)
         .filter(|e| e.kind == EntityKind::Document)
-        .ok_or_else(|| ApiError::not_found(format!("document '{}' not found", doc_name)))?;
+        .ok_or_else(|| ApiError::not_found(t("err.entity_not_found").replace("{name}", doc_name)))?;
     // v1.0, block 1: a print template from schema.yaml shapes the
     // page — `?template=` picks one by name, otherwise the first
     // template declared for this document wins, otherwise the plain
@@ -1792,46 +2150,72 @@ async fn print_invoice_inner(
         Some(name) => Some(
             schema
                 .find_print_template(name)
-                .ok_or_else(|| ApiError::not_found(format!("print template '{}' not found", name)))?,
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        t("err.print_template_not_found").replace("{name}", name),
+                    )
+                })?,
         ),
         None => schema
             .print_templates
             .iter()
             .find(|t| t.document.eq_ignore_ascii_case(doc_name)),
     };
-    let title = template.map(|t| t.title.as_str()).unwrap_or("INVOICE");
+    let title = template
+        .map(|t| t.title.as_str())
+        .unwrap_or("__default__");
+    let title = if title.is_empty() || title == "__default__" {
+        t("print.default_title")
+    } else {
+        title.to_string()
+    };
     let row = db::get_row(&state.pool, &entity, id)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("{} '{}' not found", entity.name, id)))?;
+        .ok_or_else(|| {
+            ApiError::not_found(
+                t("err.not_found")
+                    .replace("{entity}", &entity.name)
+                    .replace("{id}", id),
+            )
+        })?;
     let lines = db::get_lines(&state.pool, &entity, id).await?;
     let date = row.get("date").and_then(|v| v.as_str()).unwrap_or("");
     let posted = row.get("posted").and_then(|v| v.as_i64()).unwrap_or(0);
 
-    let mut s = String::from(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+    let mut s = format!(
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Invoice — ",
+         <title>{} — ",
+        crate::i18n::lang_attr(lang),
+        esc(&t("print.invoice_title"))
     );
     s.push_str(&esc(id));
-    s.push_str(
+    s.push_str(&format!(
         "</title><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><div class=\"content\">\
-         <div class=\"no-print\" style=\"margin-bottom: 16px;\"><button class=\"btn btn-primary\" onclick=\"window.print()\">Print</button></div>",
-    );
+         <div class=\"no-print\" style=\"margin-bottom: 16px;\"><button class=\"btn btn-primary\" onclick=\"window.print()\">{}</button></div>",
+        esc(&t("common.print"))
+    ));
     // Header.
+    let badge = if posted == 1 {
+        format!(
+            "<span class=\"badge badge-success\">{}</span>",
+            esc(&t("common.posted"))
+        )
+    } else {
+        format!("<span class=\"badge\">{}</span>", esc(&t("common.draft")))
+    };
     s.push_str(&format!(
         "<div class=\"invoice-head\"><div><div class=\"invoice-title\">{}</div><div class=\"muted small\">{} · {}</div></div>\
-         <div style=\"text-align: right;\"><div style=\"font-weight: 700;\">Meta-ERP</div><div class=\"muted small\">Document <span class=\"hash\">{}</span></div>\
-         <div class=\"muted small\">Date <span class=\"num\">{}</span></div><div style=\"margin-top: 6px;\">{}</div></div></div>",
-        esc(title),
+         <div style=\"text-align: right;\"><div style=\"font-weight: 700;\">Meta-ERP</div><div class=\"muted small\">{} <span class=\"hash\">{}</span></div>\
+         <div class=\"muted small\">{} <span class=\"num\">{}</span></div><div style=\"margin-top: 6px;\">{}</div></div></div>",
+        esc(&title),
         esc(&entity.label),
         esc(&entity.name),
+        esc(&t("print.document")),
         esc(id),
+        esc(&t("col.date")),
         esc(date),
-        if posted == 1 {
-            "<span class=\"badge badge-success\">Posted</span>"
-        } else {
-            "<span class=\"badge\">Draft</span>"
-        }
+        badge
     ));
     // Bill-to: the template's header fields when it names any
     // (references resolved to names), else every reference field.
@@ -1858,7 +2242,11 @@ async fn print_invoice_inner(
                 } else {
                     esc(&v.to_string())
                 };
-                bill_to.push_str(&format!("<dt>{}</dt><dd>{}</dd>", esc(&field.name), value));
+                bill_to.push_str(&format!(
+                    "<dt>{}</dt><dd>{}</dd>",
+                    esc(&field_label(lang, &field.name)),
+                    value
+                ));
             }
         }
     }
@@ -1882,10 +2270,17 @@ async fn print_invoice_inner(
     s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr>");
     for f in &line_field_defs {
         let num = matches!(f.field_type, crate::metadata::FieldType::Number | crate::metadata::FieldType::Integer);
-        s.push_str(&format!("<th{}>{}</th>", if num { " class=\"num\"" } else { "" }, esc(&f.name)));
+        s.push_str(&format!(
+            "<th{}>{}</th>",
+            if num { " class=\"num\"" } else { "" },
+            esc(&field_label(lang, &f.name))
+        ));
     }
     if show_amount {
-        s.push_str("<th class=\"num\">amount</th>");
+        s.push_str(&format!(
+            "<th class=\"num\">{}</th>",
+            esc(&t("print.amount"))
+        ));
     }
     s.push_str("</tr></thead><tbody>");
     for line in &lines {
@@ -1913,8 +2308,9 @@ async fn print_invoice_inner(
     }
     if show_amount {
         s.push_str(&format!(
-            "</tbody><tfoot><tr><td colspan=\"{}\">Total</td><td class=\"num\">{}</td></tr></tfoot></table></div>",
+            "</tbody><tfoot><tr><td colspan=\"{}\">{}</td><td class=\"num\">{}</td></tr></tfoot></table></div>",
             line_field_defs.len(),
+            esc(&t("common.total")),
             total
         ));
     } else {
@@ -1923,10 +2319,11 @@ async fn print_invoice_inner(
     let footer = template
         .map(|t| t.footer.as_str())
         .filter(|f| !f.is_empty())
-        .unwrap_or("Generated by Meta-ERP — exact Decimal totals, no rounding.");
+        .map(|f| f.to_string())
+        .unwrap_or_else(|| t("print.footer"));
     s.push_str(&format!(
         "<p class=\"small muted\" style=\"margin-top: 16px;\">{}</p>",
-        esc(footer)
+        esc(&footer)
     ));
     s.push_str("</div></body></html>");
     Ok(s)

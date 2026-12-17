@@ -84,10 +84,30 @@ pub fn spawn_outbox_worker(state: ApiState) {
     });
 }
 
+/// How long a claimed row stays leased to one delivery pass (seconds).
+/// A row left in `sending` longer than this (the worker crashed
+/// mid-POST) becomes due again.
+const OUTBOX_LEASE_SECONDS: i64 = 300;
+
 /// One delivery pass: POST every due pending row (at most 10) to its
 /// webhook URL. Returns (delivered, failed, still pending afterwards).
+///
+/// A row is CLAIMED (`status = 'sending'` + a lease in
+/// `next_attempt_at`) before the POST, so the manual
+/// `POST /api/outbox/deliver` and the 5 s worker cannot both deliver
+/// the same event. On success the row becomes `sent`; on failure it
+/// goes back to `pending` with the backoff schedule.
 pub async fn deliver_pending(state: &ApiState) -> (usize, usize, usize) {
     let now = chrono::Utc::now().to_rfc3339();
+    // Recover rows whose lease expired (crash mid-POST). A row being
+    // delivered right now has a future lease and is left alone.
+    let _ = sqlx::query(
+        "UPDATE _outbox SET status = 'pending' \
+         WHERE status = 'sending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= $1",
+    )
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
     let rows = sqlx::query(&format!(
         "SELECT * FROM _outbox WHERE status = 'pending' \
          AND (next_attempt_at IS NULL OR next_attempt_at <= $1) \
@@ -100,11 +120,12 @@ pub async fn deliver_pending(state: &ApiState) -> (usize, usize, usize) {
     let Ok(rows) = rows else {
         return (0, 0, 0);
     };
+    let schema = state.schema_snapshot();
     let mut delivered = 0usize;
     let mut failed = 0usize;
     for row in rows {
         let j = db::row_to_json(&row);
-        let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let url = j
             .get("webhook_url")
             .and_then(|v| v.as_str())
@@ -116,23 +137,56 @@ pub async fn deliver_pending(state: &ApiState) -> (usize, usize, usize) {
             .unwrap_or("")
             .to_string();
         let attempts = j.get("attempts").and_then(|v| v.as_i64()).unwrap_or(0);
-        let payload: JsonValue =
-            serde_json::from_str(&payload_text).unwrap_or(JsonValue::Null);
-        let result = state.http.post(&url).json(&payload).send().await;
+        // Claim the row: only the pass that flips pending -> sending
+        // sends it.
+        let lease_until =
+            (chrono::Utc::now() + chrono::Duration::seconds(OUTBOX_LEASE_SECONDS)).to_rfc3339();
+        let claimed = sqlx::query(
+            "UPDATE _outbox SET status = 'sending', next_attempt_at = $1 \
+             WHERE id = $2 AND status = 'pending'",
+        )
+        .bind(&lease_until)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map(|r| r.rows_affected())
+        .unwrap_or(0);
+        if claimed == 0 {
+            // Another pass claimed it first.
+            continue;
+        }
+        // Sign the request when the webhook entry has a `secret`:
+        // `X-Meta-ERP-Signature: sha256=<hex HMAC-SHA256 of the body>`.
+        let secret = schema
+            .webhooks
+            .iter()
+            .find(|h| h.url == url)
+            .and_then(|h| h.secret.clone());
+        let mut request = state
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(payload_text.clone());
+        if let Some(secret) = &secret {
+            let sig =
+                crate::uz_payments::hmac_sha256_hex(secret.as_bytes(), payload_text.as_bytes());
+            request = request.header("X-Meta-ERP-Signature", format!("sha256={}", sig));
+        }
+        let result = request.send().await;
         match result {
             Ok(resp) if resp.status().is_success() => {
                 let _ = sqlx::query("UPDATE _outbox SET status = 'sent' WHERE id = $1")
-                    .bind(id)
+                    .bind(&id)
                     .execute(&state.pool)
                     .await;
                 delivered += 1;
             }
             Ok(resp) => {
-                mark_failed(&state.pool, id, attempts, &format!("HTTP {}", resp.status())).await;
+                mark_failed(&state.pool, &id, attempts, &format!("HTTP {}", resp.status())).await;
                 failed += 1;
             }
             Err(e) => {
-                mark_failed(&state.pool, id, attempts, &e.to_string()).await;
+                mark_failed(&state.pool, &id, attempts, &e.to_string()).await;
                 failed += 1;
             }
         }
@@ -141,15 +195,15 @@ pub async fn deliver_pending(state: &ApiState) -> (usize, usize, usize) {
     (delivered, failed, pending)
 }
 
-/// A failed delivery: one more attempt, the error recorded, the next
-/// attempt scheduled with backoff (30 s x attempts, capped at 1 h).
-/// The row stays `pending` — the worker keeps retrying.
+/// A failed delivery: one more attempt, the error recorded, the row
+/// back to `pending`, the next attempt scheduled with backoff
+/// (30 s x attempts, capped at 1 h). The worker keeps retrying.
 async fn mark_failed(pool: &AnyPool, id: &str, attempts: i64, error: &str) {
     let next = attempts + 1;
     let delay = std::cmp::min(30 * next, 3600);
     let next_at = (chrono::Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339();
     let _ = sqlx::query(
-        "UPDATE _outbox SET attempts = $1, last_error = $2, next_attempt_at = $3 WHERE id = $4",
+        "UPDATE _outbox SET status = 'pending', attempts = $1, last_error = $2, next_attempt_at = $3 WHERE id = $4",
     )
     .bind(next)
     .bind(error)

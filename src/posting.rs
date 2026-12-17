@@ -481,21 +481,25 @@ async fn post_inner(
     //    movement must never drive stock below zero. Step 9.1: the
     //    comparison is exact Decimal arithmetic — no epsilon is needed
     //    (the old -1e-9 fudge existed only because floats lie).
+    //    The check is CUMULATIVE per (product, warehouse): the movements
+    //    of one document are replayed in order against the pre-posting
+    //    balance, so two lines of the same product cannot both pass
+    //    against the same balance (6 + 6 against stock 10 would leave -2).
+    let mut planned: HashMap<(String, String), Decimal> = HashMap::new();
     for m in &movements {
-        if m.quantity < Decimal::ZERO {
-            let have = balances
-                .get(&(m.product.clone(), m.warehouse.clone()))
-                .copied()
-                .unwrap_or(Decimal::ZERO);
-            if have + m.quantity < Decimal::ZERO {
-                return Err(ApiError::bad_request(format!(
-                    "Omborda tovar yetarli emas: {} (mavjud: {}, kerak: {})",
-                    m.product,
-                    have,
-                    -m.quantity
-                )));
-            }
+        let key = (m.product.clone(), m.warehouse.clone());
+        let have = balances.get(&key).copied().unwrap_or(Decimal::ZERO);
+        let already = planned.get(&key).copied().unwrap_or(Decimal::ZERO);
+        let after = have - already + m.quantity;
+        if after < Decimal::ZERO {
+            return Err(ApiError::bad_request(format!(
+                "Omborda tovar yetarli emas: {} (mavjud: {}, kerak: {})",
+                m.product,
+                have - already,
+                -m.quantity
+            )));
         }
+        planned.insert(key, already - m.quantity);
     }
 
     // 6b. WASM plugins (step 9.5): after the Rhai script and the
@@ -847,25 +851,23 @@ async fn unpost_inner(
     let register = crate::metadata::stock_register(schema);
     let mut removed = 0u64;
     if let Some(register) = &register {
-        // This document's movements, grouped by (item, warehouse).
+        // This document's movements, summed per (item, warehouse) in
+        // Rust with Decimal — SQL SUM over a REAL column is float
+        // arithmetic (0.1 + 0.2 = 0.30000000000000004), and the guard
+        // below compares the total with the exact Decimal balance.
         let rows = sqlx::query(&format!(
-            "SELECT {}, {} , SUM({}) AS qty FROM {} \
-             WHERE document_type = $1 AND document_id = $2 GROUP BY {}, {}",
+            "SELECT {}, {}, {} FROM {} WHERE document_type = $1 AND document_id = $2",
             register.item_dim,
             register.warehouse_dim,
             register.resource,
             register.table(),
-            register.item_dim,
-            register.warehouse_dim
         ))
         .bind(&entity.name)
         .bind(id)
         .fetch_all(&mut **tx)
         .await?;
         let balances = load_balances(tx, &register).await?;
-
-        // Protection: removing these movements must not drive stock negative.
-        // (current balance already includes this document's movements.)
+        let mut by_key: HashMap<(String, String), Decimal> = HashMap::new();
         for row in &rows {
             let json = db::row_to_json(row);
             let product = json
@@ -879,18 +881,24 @@ async fn unpost_inner(
                 .unwrap_or("")
                 .to_string();
             let qty = json
-                .get("qty")
+                .get(&register.resource)
                 .and_then(json_to_decimal)
                 .unwrap_or(Decimal::ZERO);
+            *by_key.entry((product, warehouse)).or_insert(Decimal::ZERO) += qty;
+        }
+
+        // Protection: removing these movements must not drive stock negative.
+        // (current balance already includes this document's movements.)
+        for ((product, warehouse), qty) in &by_key {
             let have = balances
                 .get(&(product.clone(), warehouse.clone()))
                 .copied()
                 .unwrap_or(Decimal::ZERO);
-            if have - qty < Decimal::ZERO {
+            if have - *qty < Decimal::ZERO {
                 return Err(ApiError::bad_request(format!(
                     "Unposting would drive stock negative: {} (would be {})",
                     product,
-                    have - qty
+                    have - *qty
                 )));
             }
         }
@@ -940,6 +948,20 @@ async fn unpost_inner(
         }
         if reg.register_type == RegisterType::Accounting {
             removed_ledger += n;
+        }
+    }
+
+    // Step 9.3: the ledger is a hash chain over insertion order — removing
+    // a document's rows from the middle would leave the next row pointing
+    // at a hash that no longer exists, and `verify-integrity` would report
+    // a false tamper alarm. Re-chain the remaining rows in the same
+    // transaction: rows before the removed block keep their hashes, only
+    // the tail is rewritten (an unpost of the newest rows writes nothing).
+    if removed_ledger > 0 {
+        for reg in &schema.registers {
+            if reg.register_type == RegisterType::Accounting {
+                db::rechain_ledger(tx, &format!("register_{}", reg.name)).await?;
+            }
         }
     }
 

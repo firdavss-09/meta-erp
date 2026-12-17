@@ -60,6 +60,13 @@ impl IntoResponse for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
+        // A UNIQUE / PRIMARY KEY violation is a conflict (409), not a
+        // server error: e.g. a create with an id that already exists.
+        if let sqlx::Error::Database(db) = &err {
+            if db.is_unique_violation() {
+                return Self::conflict(format!("already exists: {}", db.message()));
+            }
+        }
         Self::internal(err.to_string())
     }
 }

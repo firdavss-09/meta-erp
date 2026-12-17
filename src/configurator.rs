@@ -160,8 +160,11 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(n);
+                // Decode on BYTES, never by slicing the &str: a
+                // multi-byte character right after "%X" (e.g. "%1é")
+                // made `&s[i + 1..i + 3]` panic on a char boundary.
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push(hi * 16 + lo);
                     i += 3;
                 } else {
                     out.push(bytes[i]);
@@ -181,6 +184,16 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// One ASCII hex digit as its value, or None.
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn is_htmx(headers: &HeaderMap) -> bool {
     headers
         .get("hx-request")
@@ -198,25 +211,29 @@ async fn mutation_response(
     headers: &HeaderMap,
     result: Result<JsonValue, ApiError>,
 ) -> Result<Response, ApiError> {
+    let lang = crate::i18n::lang_from_headers(headers);
     match result {
         Ok(body) => {
             if is_htmx(headers) {
                 let message = body
                     .get("message")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Saved.")
-                    .to_string();
-                Ok(Html(configurator_fragment(state, Some((true, message)), None)).into_response())
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| crate::i18n::t(lang, "common.saved"));
+                Ok(Html(configurator_fragment(state, Some((true, message)), None, lang)).into_response())
             } else {
                 Ok(Json(body).into_response())
             }
         }
         Err(e) => {
             if is_htmx(headers) {
-                Ok(
-                    Html(configurator_fragment(state, Some((false, e.message.clone())), None))
-                        .into_response(),
-                )
+                Ok(Html(configurator_fragment(
+                    state,
+                    Some((false, e.message.clone())),
+                    None,
+                    lang,
+                ))
+                .into_response())
             } else {
                 Err(e)
             }
@@ -386,7 +403,8 @@ async fn add_catalog_inner(
     let name = req_string(&body, "name")?;
     let label = opt_string(&body, "label");
     let fields = parse_fields(&body, "fields")?;
-    let message = format!("Catalog '{}' added.", name);
+    let message = crate::i18n::t(crate::i18n::lang_from_headers(headers), "config.catalog_added")
+        .replace("{name}", &name);
     apply_mutation(state, move |schema| {
         ensure_entity_name_free(schema, &name)?;
         schema.catalogs.push(CatalogDef {
@@ -426,7 +444,8 @@ async fn add_document_inner(
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| ApiError::bad_request(format!("'based_on': {}", e)))?,
     };
-    let message = format!("Document '{}' added.", name);
+    let message = crate::i18n::t(crate::i18n::lang_from_headers(headers), "config.document_added")
+        .replace("{name}", &name);
     apply_mutation(state, move |schema| {
         ensure_entity_name_free(schema, &name)?;
         schema.documents.push(DocumentDef {
@@ -463,7 +482,8 @@ async fn add_enum_inner(
     if values.is_empty() {
         return Err(ApiError::bad_request("an enum needs at least one value"));
     }
-    let message = format!("Enum '{}' added.", name);
+    let message = crate::i18n::t(crate::i18n::lang_from_headers(headers), "config.enum_added")
+        .replace("{name}", &name);
     apply_mutation(state, move |schema| {
         check_identifier(&name, "enum")?;
         if schema
@@ -515,7 +535,8 @@ async fn add_field_inner(
         .map_err(|e| ApiError::bad_request(format!("'field': {}", e)))?;
     check_identifier(&field.name, "field")
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let message = format!("Field added to '{}'.", entity);
+    let message = crate::i18n::t(crate::i18n::lang_from_headers(headers), "config.field_added")
+        .replace("{name}", &entity);
     apply_mutation(state, move |schema| {
         let fields: &mut Vec<FieldDef> = match kind.as_str() {
             "catalog" => {
@@ -593,7 +614,9 @@ async fn add_template_inner(
         Ok(())
     })
     .await?;
-    Ok(json!({ "ok": true, "message": format!("Print template '{}' added.", name) }))
+    let message = crate::i18n::t(crate::i18n::lang_from_headers(headers), "config.template_added")
+        .replace("{name}", &name);
+    Ok(json!({ "ok": true, "message": message }))
 }
 
 /// DELETE /api/configurator/{kind}/{name}
@@ -604,7 +627,8 @@ pub async fn delete_item(
     headers: HeaderMap,
     Path((kind, name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let result = delete_item_inner(&state, &kind, &name).await;
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let result = delete_item_inner(&state, &kind, &name, lang).await;
     mutation_response(&state, &headers, result).await
 }
 
@@ -612,6 +636,7 @@ async fn delete_item_inner(
     state: &ApiState,
     kind: &str,
     name: &str,
+    lang: &str,
 ) -> Result<JsonValue, ApiError> {
     if !["catalog", "document", "enum", "template"].contains(&kind) {
         return Err(ApiError::bad_request(
@@ -666,10 +691,10 @@ async fn delete_item_inner(
             e
         }
     })?;
-    let note = format!(
-        "{} '{}' removed from the schema. Its table and existing data stay in the database.",
-        kind, name
-    );
+    let kind_label = crate::i18n::t(lang, &format!("config.kind.{}", kind));
+    let note = crate::i18n::t(lang, "config.item_removed")
+        .replace("{kind}", &kind_label)
+        .replace("{name}", name);
     Ok(json!({ "ok": true, "message": note.clone(), "note": note }))
 }
 
@@ -678,34 +703,43 @@ async fn delete_item_inner(
 // ---------------------------------------------------------------------------
 
 /// GET /ui/configurator — the configurator page fragment.
-pub async fn configurator_page(State(state): State<ApiState>) -> Html<String> {
-    Html(configurator_fragment(&state, None, None))
+pub async fn configurator_page(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    Html(configurator_fragment(&state, None, None, lang))
 }
 
 /// POST /ui/configurator/apply-yaml — apply the YAML editor content
 /// (form field "yaml"), then show the fragment with a banner.
 pub async fn apply_yaml_form(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
     let yaml = form.get("yaml").cloned().unwrap_or_default();
     match metadata::parse_schema(&yaml) {
         Ok(new_schema) => match persist_schema(&state, new_schema).await {
             Ok(()) => Html(configurator_fragment(
                 &state,
-                Some((true, "Schema saved and applied.".to_string())),
+                Some((true, crate::i18n::t(lang, "config.saved").to_string())),
                 None,
+                lang,
             )),
             Err(e) => Html(configurator_fragment(
                 &state,
                 Some((false, e.message.clone())),
                 Some(&yaml),
+                lang,
             )),
         },
         Err(e) => Html(configurator_fragment(
             &state,
             Some((false, e.to_string())),
             Some(&yaml),
+            lang,
         )),
     }
 }
@@ -718,8 +752,10 @@ pub(crate) fn configurator_fragment(
     state: &ApiState,
     banner: Option<(bool, String)>,
     yaml_override: Option<&str>,
+    lang: &str,
 ) -> String {
     let schema = state.schema_snapshot();
+    let t = |key: &str| crate::i18n::t(lang, key);
     let mut s = String::from("<div id=\"configurator-root\">");
     if let Some((ok, text)) = banner {
         s.push_str(&format!(
@@ -728,14 +764,25 @@ pub(crate) fn configurator_fragment(
             esc(&text)
         ));
     }
-    s.push_str("<h1 class=\"page-title\">Configurator</h1>");
-    s.push_str("<p class=\"page-sub\">Edit the business model — catalogs, documents, enums and print templates. Changes are saved to schema.yaml, applied to the database and take effect immediately, without restarting the server.</p>");
+    s.push_str(&format!(
+        "<h1 class=\"page-title\">{}</h1>",
+        esc(&t("nav.configurator"))
+    ));
+    s.push_str(&format!("<p class=\"page-sub\">{}</p>", esc(&t("config.sub"))));
 
     // Catalogs.
-    s.push_str("<h3>Catalogs</h3>");
-    s.push_str("<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Name</th><th>Label</th><th>Fields</th><th></th></tr></thead><tbody>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("nav.catalogs"))));
+    s.push_str(&format!(
+        "<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th></th></tr></thead><tbody>",
+        esc(&t("col.name")),
+        esc(&t("config.col.label")),
+        esc(&t("config.col.fields"))
+    ));
     if schema.catalogs.is_empty() {
-        s.push_str("<tr class=\"empty-row\"><td colspan=\"4\">No catalogs yet</td></tr>");
+        s.push_str(&format!(
+            "<tr class=\"empty-row\"><td colspan=\"4\">{}</td></tr>",
+            esc(&t("config.empty.catalogs"))
+        ));
     }
     for c in &schema.catalogs {
         s.push_str(&format!(
@@ -743,17 +790,26 @@ pub(crate) fn configurator_fragment(
             esc(&c.name),
             esc(&c.label),
             esc(&field_names(&c.fields)),
-            delete_button("catalog", &c.name)
+            delete_button("catalog", &c.name, lang)
         ));
     }
     s.push_str("</tbody></table></div></div>");
-    s.push_str(&add_catalog_form());
+    s.push_str(&add_catalog_form(lang));
 
     // Documents.
-    s.push_str("<h3>Documents</h3>");
-    s.push_str("<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Name</th><th>Label</th><th>Fields</th><th>Lines</th><th></th></tr></thead><tbody>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("nav.documents"))));
+    s.push_str(&format!(
+        "<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th></th></tr></thead><tbody>",
+        esc(&t("col.name")),
+        esc(&t("config.col.label")),
+        esc(&t("config.col.fields")),
+        esc(&t("config.col.lines"))
+    ));
     if schema.documents.is_empty() {
-        s.push_str("<tr class=\"empty-row\"><td colspan=\"5\">No documents yet</td></tr>");
+        s.push_str(&format!(
+            "<tr class=\"empty-row\"><td colspan=\"5\">{}</td></tr>",
+            esc(&t("config.empty.documents"))
+        ));
     }
     for d in &schema.documents {
         s.push_str(&format!(
@@ -762,69 +818,91 @@ pub(crate) fn configurator_fragment(
             esc(&d.label),
             esc(&field_names(&d.fields)),
             esc(&field_names(&d.lines)),
-            delete_button("document", &d.name)
+            delete_button("document", &d.name, lang)
         ));
     }
     s.push_str("</tbody></table></div></div>");
-    s.push_str(&add_document_form());
+    s.push_str(&add_document_form(lang));
 
     // Enums.
-    s.push_str("<h3>Enums</h3>");
-    s.push_str("<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Name</th><th>Values</th><th></th></tr></thead><tbody>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("config.enums"))));
+    s.push_str(&format!(
+        "<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th></th></tr></thead><tbody>",
+        esc(&t("col.name")),
+        esc(&t("config.col.values"))
+    ));
     if schema.enums.is_empty() {
-        s.push_str("<tr class=\"empty-row\"><td colspan=\"3\">No enums yet</td></tr>");
+        s.push_str(&format!(
+            "<tr class=\"empty-row\"><td colspan=\"3\">{}</td></tr>",
+            esc(&t("config.empty.enums"))
+        ));
     }
     for e in &schema.enums {
         s.push_str(&format!(
             "<tr><td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
             esc(&e.name),
             esc(&e.values.join(", ")),
-            delete_button("enum", &e.name)
+            delete_button("enum", &e.name, lang)
         ));
     }
     s.push_str("</tbody></table></div></div>");
-    s.push_str(&add_enum_form());
+    s.push_str(&add_enum_form(lang));
 
     // Print templates.
-    s.push_str("<h3>Print templates</h3>");
-    s.push_str("<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>Name</th><th>Label</th><th>Document</th><th>Title</th><th></th></tr></thead><tbody>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("config.print_templates"))));
+    s.push_str(&format!(
+        "<div class=\"search-scope\"><div class=\"table-wrap\"><table class=\"tbl\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th></th></tr></thead><tbody>",
+        esc(&t("col.name")),
+        esc(&t("config.col.label")),
+        esc(&t("config.col.document")),
+        esc(&t("config.col.title"))
+    ));
     if schema.print_templates.is_empty() {
-        s.push_str("<tr class=\"empty-row\"><td colspan=\"5\">No print templates yet</td></tr>");
+        s.push_str(&format!(
+            "<tr class=\"empty-row\"><td colspan=\"5\">{}</td></tr>",
+            esc(&t("config.empty.templates"))
+        ));
     }
-    for t in &schema.print_templates {
+    for tp in &schema.print_templates {
         s.push_str(&format!(
             "<tr><td class=\"num\">{}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&t.name),
-            esc(&t.label),
-            esc(&t.document),
-            esc(&t.title),
-            delete_button("template", &t.name)
+            esc(&tp.name),
+            esc(&tp.label),
+            esc(&tp.document),
+            esc(&tp.title),
+            delete_button("template", &tp.name, lang)
         ));
     }
     s.push_str("</tbody></table></div></div>");
-    s.push_str(&add_template_form());
+    s.push_str(&add_template_form(lang));
 
     // Add field to an existing entity.
-    s.push_str("<h3>Add field</h3>");
-    s.push_str(&add_field_form());
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("config.add_field_title"))));
+    s.push_str(&add_field_form(lang));
 
     // YAML editor.
     let yaml_text = match yaml_override {
         Some(text) => text.to_string(),
         None => std::fs::read_to_string(&state.schema_path)
-            .unwrap_or_else(|_| "# could not read schema.yaml".to_string()),
+            .unwrap_or_else(|_| t("config.read_error").to_string()),
     };
-    s.push_str("<h3>Schema YAML</h3>");
+    s.push_str(&format!("<h3>{}</h3>", esc(&t("config.schema_yaml"))));
     s.push_str(
         "<form hx-post=\"/ui/configurator/apply-yaml\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" class=\"form-card\">",
     );
-    s.push_str("<label class=\"field\"><span>Edit the whole schema as YAML, then apply it. The previous version is kept as schema.yaml.bak.</span>");
+    s.push_str(&format!(
+        "<label class=\"field\"><span>{}</span>",
+        esc(&t("config.yaml_label"))
+    ));
     s.push_str(&format!(
         "<textarea name=\"yaml\" rows=\"24\" style=\"width: 100%; font-family: monospace; font-size: 12.5px;\" spellcheck=\"false\">{}</textarea>",
         esc(&yaml_text)
     ));
     s.push_str("</label>");
-    s.push_str("<div class=\"form-actions\"><button class=\"btn btn-primary\">Apply YAML</button></div>");
+    s.push_str(&format!(
+        "<div class=\"form-actions\"><button class=\"btn btn-primary\">{}</button></div>",
+        esc(&t("config.apply_yaml"))
+    ));
     s.push_str("</form>");
 
     s.push_str("</div>");
@@ -839,87 +917,124 @@ fn field_names(fields: &[FieldDef]) -> String {
         .join(", ")
 }
 
-fn delete_button(kind: &str, name: &str) -> String {
+fn delete_button(kind: &str, name: &str, lang: &str) -> String {
+    let t = |key: &str| crate::i18n::t(lang, key);
+    let kind_label = t(&format!("config.kind.{}", kind));
+    let confirm = t("config.confirm_delete")
+        .replace("{kind}", &kind_label)
+        .replace("{name}", name);
     format!(
-        "<button class=\"btn btn-sm btn-danger\" type=\"button\" hx-delete=\"/api/configurator/{}/{}\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" hx-confirm=\"Remove {} '{}' from the schema? Its table and data stay in the database.\">{} Delete</button>",
+        "<button class=\"btn btn-sm btn-danger\" type=\"button\" hx-delete=\"/api/configurator/{}/{}\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" hx-confirm=\"{}\">{} {}</button>",
         esc(kind),
         esc(name),
-        esc(kind),
-        esc(name),
-        icon("x")
+        esc(&confirm),
+        icon("x"),
+        esc(&t("common.delete"))
     )
 }
 
-fn add_catalog_form() -> String {
+fn add_catalog_form(lang: &str) -> String {
+    let t = |key: &str| crate::i18n::t(lang, key);
     format!(
         "<form hx-post=\"/api/configurator/catalog\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" class=\"form-card\">\
-         <h3>Add catalog</h3><div class=\"form-grid\">\
-         <label class=\"field\"><span>Name</span><input type=\"text\" name=\"name\" required></label>\
-         <label class=\"field\"><span>Label</span><input type=\"text\" name=\"label\"></label>\
+         <h3>{add_catalog}</h3><div class=\"form-grid\">\
+         <label class=\"field\"><span>{name}</span><input type=\"text\" name=\"name\" required></label>\
+         <label class=\"field\"><span>{label}</span><input type=\"text\" name=\"label\"></label>\
          </div>\
-         <label class=\"field\"><span>Fields (JSON array)</span><textarea name=\"fields\" rows=\"3\" style=\"width: 100%; font-family: monospace;\" placeholder='[{{\"name\":\"name\",\"type\":\"string\"}}]'>[{{\"name\":\"name\",\"type\":\"string\"}}]</textarea></label>\
-         <div class=\"form-actions\"><button class=\"btn btn-primary\">{} Add catalog</button></div>\
+         <label class=\"field\"><span>{fields}</span><textarea name=\"fields\" rows=\"3\" style=\"width: 100%; font-family: monospace;\" placeholder='[{{\"name\":\"name\",\"type\":\"string\"}}]'>[{{\"name\":\"name\",\"type\":\"string\"}}]</textarea></label>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\">{icon} {add_catalog}</button></div>\
          </form>",
-        icon("plus")
+        add_catalog = esc(&t("config.add_catalog")),
+        name = esc(&t("col.name")),
+        label = esc(&t("config.col.label")),
+        fields = esc(&t("config.fields_json")),
+        icon = icon("plus"),
     )
 }
 
-fn add_document_form() -> String {
+fn add_document_form(lang: &str) -> String {
+    let t = |key: &str| crate::i18n::t(lang, key);
     format!(
         "<form hx-post=\"/api/configurator/document\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" class=\"form-card\">\
-         <h3>Add document</h3><div class=\"form-grid\">\
-         <label class=\"field\"><span>Name</span><input type=\"text\" name=\"name\" required></label>\
-         <label class=\"field\"><span>Label</span><input type=\"text\" name=\"label\"></label>\
+         <h3>{add_document}</h3><div class=\"form-grid\">\
+         <label class=\"field\"><span>{name}</span><input type=\"text\" name=\"name\" required></label>\
+         <label class=\"field\"><span>{label}</span><input type=\"text\" name=\"label\"></label>\
          </div>\
-         <label class=\"field\"><span>Header fields (JSON array)</span><textarea name=\"fields\" rows=\"3\" style=\"width: 100%; font-family: monospace;\" placeholder='[{{\"name\":\"client\",\"type\":\"reference\",\"ref\":\"clients\"}}]'>[]</textarea></label>\
-         <label class=\"field\"><span>Lines (JSON array)</span><textarea name=\"lines\" rows=\"3\" style=\"width: 100%; font-family: monospace;\" placeholder='[{{\"name\":\"product\",\"type\":\"reference\",\"ref\":\"products\"}},{{\"name\":\"quantity\",\"type\":\"number\"}}]'>[]</textarea></label>\
-         <div class=\"form-actions\"><button class=\"btn btn-primary\">{} Add document</button></div>\
+         <label class=\"field\"><span>{fields}</span><textarea name=\"fields\" rows=\"3\" style=\"width: 100%; font-family: monospace;\" placeholder='[{{\"name\":\"client\",\"type\":\"reference\",\"ref\":\"clients\"}}]'>[]</textarea></label>\
+         <label class=\"field\"><span>{lines}</span><textarea name=\"lines\" rows=\"3\" style=\"width: 100%; font-family: monospace;\" placeholder='[{{\"name\":\"product\",\"type\":\"reference\",\"ref\":\"products\"}},{{\"name\":\"quantity\",\"type\":\"number\"}}]'>[]</textarea></label>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\">{icon} {add_document}</button></div>\
          </form>",
-        icon("plus")
+        add_document = esc(&t("config.add_document")),
+        name = esc(&t("col.name")),
+        label = esc(&t("config.col.label")),
+        fields = esc(&t("config.header_fields_json")),
+        lines = esc(&t("config.lines_json")),
+        icon = icon("plus"),
     )
 }
 
-fn add_enum_form() -> String {
+fn add_enum_form(lang: &str) -> String {
+    let t = |key: &str| crate::i18n::t(lang, key);
     format!(
         "<form hx-post=\"/api/configurator/enum\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" class=\"form-card\">\
-         <h3>Add enum</h3><div class=\"form-grid\">\
-         <label class=\"field\"><span>Name</span><input type=\"text\" name=\"name\" required></label>\
-         <label class=\"field\"><span>Values (comma-separated)</span><input type=\"text\" name=\"values\" placeholder=\"cash, card, transfer\" required></label>\
+         <h3>{add_enum}</h3><div class=\"form-grid\">\
+         <label class=\"field\"><span>{name}</span><input type=\"text\" name=\"name\" required></label>\
+         <label class=\"field\"><span>{values}</span><input type=\"text\" name=\"values\" placeholder=\"cash, card, transfer\" required></label>\
          </div>\
-         <div class=\"form-actions\"><button class=\"btn btn-primary\">{} Add enum</button></div>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\">{icon} {add_enum}</button></div>\
          </form>",
-        icon("plus")
+        add_enum = esc(&t("config.add_enum")),
+        name = esc(&t("col.name")),
+        values = esc(&t("config.values_csv")),
+        icon = icon("plus"),
     )
 }
 
-fn add_template_form() -> String {
+fn add_template_form(lang: &str) -> String {
+    let t = |key: &str| crate::i18n::t(lang, key);
     format!(
         "<form hx-post=\"/api/configurator/template\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" class=\"form-card\">\
-         <h3>Add print template</h3><div class=\"form-grid\">\
-         <label class=\"field\"><span>Name</span><input type=\"text\" name=\"name\" required></label>\
-         <label class=\"field\"><span>Label</span><input type=\"text\" name=\"label\"></label>\
-         <label class=\"field\"><span>Document</span><input type=\"text\" name=\"document\" required></label>\
-         <label class=\"field\"><span>Title</span><input type=\"text\" name=\"title\"></label>\
-         <label class=\"field\"><span>Header fields (comma-separated)</span><input type=\"text\" name=\"header_fields\" placeholder=\"id, date\"></label>\
-         <label class=\"field\"><span>Line fields (comma-separated)</span><input type=\"text\" name=\"line_fields\" placeholder=\"product, quantity, price\"></label>\
+         <h3>{add_template}</h3><div class=\"form-grid\">\
+         <label class=\"field\"><span>{name}</span><input type=\"text\" name=\"name\" required></label>\
+         <label class=\"field\"><span>{label}</span><input type=\"text\" name=\"label\"></label>\
+         <label class=\"field\"><span>{document}</span><input type=\"text\" name=\"document\" required></label>\
+         <label class=\"field\"><span>{title}</span><input type=\"text\" name=\"title\"></label>\
+         <label class=\"field\"><span>{header_fields}</span><input type=\"text\" name=\"header_fields\" placeholder=\"id, date\"></label>\
+         <label class=\"field\"><span>{line_fields}</span><input type=\"text\" name=\"line_fields\" placeholder=\"product, quantity, price\"></label>\
          </div>\
-         <label class=\"field\"><span>Footer</span><input type=\"text\" name=\"footer\"></label>\
-         <div class=\"form-actions\"><button class=\"btn btn-primary\">{} Add template</button></div>\
+         <label class=\"field\"><span>{footer}</span><input type=\"text\" name=\"footer\"></label>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\">{icon} {add_template}</button></div>\
          </form>",
-        icon("plus")
+        add_template = esc(&t("config.add_template")),
+        name = esc(&t("col.name")),
+        label = esc(&t("config.col.label")),
+        document = esc(&t("config.col.document")),
+        title = esc(&t("config.col.title")),
+        header_fields = esc(&t("config.header_fields_csv")),
+        line_fields = esc(&t("config.line_fields_csv")),
+        footer = esc(&t("config.col.footer")),
+        icon = icon("plus"),
     )
 }
 
-fn add_field_form() -> String {
+fn add_field_form(lang: &str) -> String {
+    let t = |key: &str| crate::i18n::t(lang, key);
     format!(
         "<form hx-post=\"/api/configurator/field\" hx-target=\"#configurator-root\" hx-swap=\"outerHTML\" class=\"form-card\">\
          <div class=\"form-grid\">\
-         <label class=\"field\"><span>Entity name</span><input type=\"text\" name=\"entity\" required></label>\
-         <label class=\"field\"><span>Kind</span><select name=\"kind\"><option value=\"catalog\">Catalog fields</option><option value=\"document\">Document header fields</option><option value=\"lines\">Document lines</option></select></label>\
+         <label class=\"field\"><span>{entity}</span><input type=\"text\" name=\"entity\" required></label>\
+         <label class=\"field\"><span>{kind}</span><select name=\"kind\"><option value=\"catalog\">{catalog_fields}</option><option value=\"document\">{document_fields}</option><option value=\"lines\">{lines}</option></select></label>\
          </div>\
-         <label class=\"field\"><span>Field (JSON object)</span><textarea name=\"field\" rows=\"2\" style=\"width: 100%; font-family: monospace;\" placeholder='{{\"name\":\"code\",\"type\":\"string\"}}'>{{\"name\":\"code\",\"type\":\"string\"}}</textarea></label>\
-         <div class=\"form-actions\"><button class=\"btn btn-primary\">{} Add field</button></div>\
+         <label class=\"field\"><span>{field_json}</span><textarea name=\"field\" rows=\"2\" style=\"width: 100%; font-family: monospace;\" placeholder='{{\"name\":\"code\",\"type\":\"string\"}}'>{{\"name\":\"code\",\"type\":\"string\"}}</textarea></label>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\">{icon} {add_field}</button></div>\
          </form>",
-        icon("plus")
+        entity = esc(&t("config.entity_name")),
+        kind = esc(&t("config.kind")),
+        catalog_fields = esc(&t("config.kind.catalog_fields")),
+        document_fields = esc(&t("config.kind.document_fields")),
+        lines = esc(&t("config.kind.lines")),
+        field_json = esc(&t("config.field_json")),
+        add_field = esc(&t("config.add_field")),
+        icon = icon("plus"),
     )
 }

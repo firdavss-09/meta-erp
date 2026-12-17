@@ -195,10 +195,14 @@ pub fn validate_marking_code(code: &str) -> Result<(), &'static str> {
     if rest.len() < 14 {
         return Err("marking code is too short for a 14-digit GTIN");
     }
-    let gtin = &rest[..14];
-    if !gtin.bytes().all(|b| b.is_ascii_digit()) {
+    // The GTIN must be 14 ASCII digits: check the BYTES first. Slicing
+    // `&rest[..14]` before this check panics when a multi-byte character
+    // straddles byte 14 (e.g. "01" + 13 digits + "é").
+    if !rest.as_bytes()[..14].iter().all(|b| b.is_ascii_digit()) {
         return Err("GTIN-14 must contain only digits 0-9");
     }
+    // Safe now: the first 14 bytes are ASCII, so index 14 is a boundary.
+    let gtin = &rest[..14];
     if !gtin_check_digit_valid(gtin) {
         return Err("GTIN-14 check digit is wrong");
     }

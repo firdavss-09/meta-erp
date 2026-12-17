@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="__LANG__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Meta-ERP — Dashboard</title>
+  <title>{{shell.title}}</title>
   <script>
     // Theme boot (v0.5.0): localStorage wins; ?theme=dark|light overrides
     // once (so screenshots and shared links can force a theme).
@@ -22,30 +22,30 @@
 <body>
   <div class="app">
     <aside id="menu" class="sidebar" hx-get="/ui/menu" hx-trigger="load">
-      <div class="nav-group"><div class="nav-group-label">Loading</div></div>
+      <div class="nav-group"><div class="nav-group-label">{{shell.loading}}</div></div>
     </aside>
     <div class="main">
       <header class="topbar">
-        <div class="brand">Meta-ERP<small>Metadata-driven ERP — single binary, SQLite, Rust + Axum</small></div>
+        <div class="brand">Meta-ERP<small>{{app.tagline}}</small></div>
         <div class="spacer"></div>
-        <button class="btn btn-sm" id="palette-open" type="button" title="Search commands (Ctrl+K)">
+        <button class="btn btn-sm" id="palette-open" type="button" title="{{shell.search_title}}">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          Search <span class="kbd">Ctrl K</span>
+          {{shell.search_btn}} <span class="kbd">Ctrl K</span>
         </button>
         <!-- Language switcher (v1.0, block 3): sets the `lang` cookie
-             and reloads; the sidebar, dashboard and login page follow it. -->
-        <select id="lang-select" class="lang-select" title="Language">
+             and reloads; every page, fragment and the shell follow it. -->
+        <select id="lang-select" class="lang-select" title="{{common.language}}">
           <option value="uz-latn">O'zbekcha</option>
           <option value="uz-cyrl">Ўзбекча</option>
           <option value="ru">Русский</option>
           <option value="en">English</option>
         </select>
-        <button class="icon-btn" id="theme-toggle" type="button" title="Toggle dark / light mode"></button>
-        <span class="status-text"><span class="status-dot"></span> Server running</span>
-        <a href="/api/schema" class="btn btn-sm">Schema JSON</a>
+        <button class="icon-btn" id="theme-toggle" type="button" title="{{shell.theme_title}}"></button>
+        <span class="status-text"><span class="status-dot"></span> {{common.server_running}}</span>
+        <a href="/api/schema" class="btn btn-sm">{{common.schema_json}}</a>
       </header>
       <main id="content" class="content" hx-get="/ui/dashboard" hx-trigger="load">
-        <h1 class="page-title">Loading dashboard…</h1>
+        <h1 class="page-title">{{common.loading}}</h1>
       </main>
     </div>
   </div>
@@ -55,18 +55,33 @@
   <!-- Command palette (v0.5.0): Ctrl+K / Cmd+K. Commands come from
        window.META_COMMANDS, rendered by /ui/menu from the schema. -->
   <div class="palette-overlay" id="palette-overlay">
-    <div class="palette" role="dialog" aria-label="Command palette">
+    <div class="palette" role="dialog" aria-label="{{shell.palette_aria}}">
       <div class="palette-input-row">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-        <input id="palette-input" class="palette-input" type="text" placeholder="Type a command or search…" autocomplete="off" spellcheck="false">
+        <input id="palette-input" class="palette-input" type="text" placeholder="{{shell.palette_placeholder}}" autocomplete="off" spellcheck="false">
         <span class="kbd">esc</span>
       </div>
       <div class="palette-list" id="palette-list"></div>
-      <div class="palette-foot"><span><span class="kbd">↑↓</span> navigate</span><span><span class="kbd">↵</span> open</span><span><span class="kbd">esc</span> close</span></div>
+      <div class="palette-foot"><span><span class="kbd">↑↓</span> {{shell.palette_navigate}}</span><span><span class="kbd">↵</span> {{shell.palette_open}}</span><span><span class="kbd">esc</span> {{shell.palette_close}}</span></div>
     </div>
   </div>
 
+  __I18N_SCRIPT__
   <script>
+    // ---------- Client-side translations ----------
+    // window.__I18N is the active locale's key -> string table, embedded
+    // by the server (i18n::render_shell). T(key, vars) fills {name} slots.
+    var I18N = window.__I18N || {};
+    function T(key, vars) {
+      var s = Object.prototype.hasOwnProperty.call(I18N, key) ? I18N[key] : key;
+      if (vars) {
+        Object.keys(vars).forEach(function (k) {
+          s = s.split('{' + k + '}').join(vars[k]);
+        });
+      }
+      return s;
+    }
+
     // ---------- Theme toggle ----------
     var ICON_SUN = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
     var ICON_MOON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
@@ -84,9 +99,9 @@
     renderThemeBtn();
 
     // ---------- Language switcher (v1.0, block 3) ----------
-    // The `lang` cookie is read server-side by /ui/menu, /ui/dashboard
-    // and /login. Changing it reloads the page so the new language
-    // applies everywhere at once.
+    // The `lang` cookie is read server-side by every page, fragment
+    // and this shell. Changing it reloads the page so the new
+    // language applies everywhere at once.
     (function () {
       var sel = document.getElementById('lang-select');
       if (!sel) return;
@@ -116,7 +131,7 @@
       else if (ok) { showToast(ok.textContent.trim(), 'success'); ok.remove(); }
     });
     document.body.addEventListener('htmx:responseError', function (e) {
-      showToast('Request failed: ' + (e.detail.xhr.status || 'network error'), 'error');
+      showToast(T('shell.request_failed', { status: e.detail.xhr.status || T('shell.network_error') }), 'error');
     });
 
     // ---------- Live search (v0.5.0) ----------
@@ -163,7 +178,7 @@
             '<span>' + c.title + '</span>' + (c.hint ? '<span class="hint">' + c.hint + '</span>' : '') + '</div>';
         });
       });
-      pList.innerHTML = html || '<div class="palette-empty">No matching commands</div>';
+      pList.innerHTML = html || '<div class="palette-empty">' + T('shell.palette_empty') + '</div>';
       selIdx = 0;
       markSelected();
       pList.querySelectorAll('.palette-item').forEach(function (el) {
@@ -180,9 +195,9 @@
       closePalette();
       if (c.kind === 'verify') {
         fetch('/api/system/verify-integrity').then(function (r) { return r.json(); }).then(function (d) {
-          if (d.ok) showToast('SHA-256 Chain Verified (' + d.checked + ' rows)', 'success');
-          else showToast('Integrity FAILED: ' + (d.broken && d.broken.length ? d.broken[0].table + ' #' + d.broken[0].id : 'chain broken'), 'error');
-        }).catch(function () { showToast('Integrity check failed (network error)', 'error'); });
+          if (d.ok) showToast(T('shell.verified_toast', { n: d.checked }), 'success');
+          else showToast(T('shell.integrity_failed', { detail: (d.broken && d.broken.length) ? d.broken[0].table + ' #' + d.broken[0].id : T('shell.chain_broken') }), 'error');
+        }).catch(function () { showToast(T('shell.integrity_check_failed'), 'error'); });
         return;
       }
       if (c.url) htmx.ajax('GET', c.url, { target: '#content', swap: 'innerHTML' });

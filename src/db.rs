@@ -1601,6 +1601,84 @@ pub async fn insert_ledger_row(
     Ok(())
 }
 
+/// A JSON value as the canonical decimal text the ledger chain hashes:
+/// "1.0" -> "1", "0.30" -> "0.3"; a numeric string is parsed first.
+/// The insert-time hash (`insert_ledger_row`), the unpost-time re-chain
+/// (`rechain_ledger`) and `verify-integrity` all go through this one
+/// function, so the three always agree.
+pub fn canonical_number(value: &JsonValue) -> String {
+    let text = match value {
+        JsonValue::Number(n) => n.to_string(),
+        JsonValue::String(s) => s.clone(),
+        other => return other.to_string(),
+    };
+    Decimal::from_str(&text)
+        .map(|d| d.normalize().to_string())
+        .unwrap_or(text)
+}
+
+/// Re-chain an accounting register after rows were legitimately removed
+/// (unposting a document). The chain is a linked list over insertion
+/// order: deleting a row from the middle would leave every later row
+/// pointing at a hash that no longer exists, and `verify-integrity`
+/// would report a false tamper alarm. This walks the remaining rows in
+/// insertion order and rewrites `prev_hash` / `row_hash` from
+/// "GENESIS"; rows whose hashes are already right are left untouched
+/// (an unpost of the newest document writes nothing). Runs inside the
+/// unpost transaction, so the ledger is never observed with a gap.
+pub async fn rechain_ledger(tx: &mut Tx<'_>, table: &str) -> Result<(), ApiError> {
+    let rows = sqlx::query(&format!(
+        "SELECT id, document_id, document_type, date, memo, account, debit, credit, \
+         prev_hash, row_hash FROM {} ORDER BY {}",
+        table,
+        rowid_expr("ASC")
+    ))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut prev = "GENESIS".to_string();
+    for row in rows {
+        let j = row_to_json(&row);
+        let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let document_id = j.get("document_id").and_then(|v| v.as_str()).unwrap_or("");
+        let document_type = j
+            .get("document_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let date = j.get("date").and_then(|v| v.as_str()).unwrap_or("");
+        let memo = j.get("memo").and_then(|v| v.as_str()).unwrap_or("");
+        let account = j.get("account").and_then(|v| v.as_str()).unwrap_or("");
+        let debit = j.get("debit").map(canonical_number).unwrap_or_default();
+        let credit = j.get("credit").map(canonical_number).unwrap_or_default();
+        let row_hash = chain_hash(
+            &prev,
+            &[
+                document_id,
+                document_type,
+                date,
+                memo,
+                account,
+                debit.as_str(),
+                credit.as_str(),
+            ],
+        );
+        let stored_prev = j.get("prev_hash").and_then(|v| v.as_str()).unwrap_or("");
+        let stored_hash = j.get("row_hash").and_then(|v| v.as_str()).unwrap_or("");
+        if stored_prev != prev || stored_hash != row_hash {
+            sqlx::query(&format!(
+                "UPDATE {} SET prev_hash = $1, row_hash = $2 WHERE id = $3",
+                table
+            ))
+            .bind(&prev)
+            .bind(&row_hash)
+            .bind(&id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        prev = row_hash;
+    }
+    Ok(())
+}
+
 /// Trial balance (step 8.2): per account, total debit, total credit
 /// and balance (debit - credit), plus totals. Accounts with no
 /// entries appear with zeros. The balances always sum to zero —
@@ -1783,7 +1861,13 @@ pub async fn latest_info_row(
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    sql.push_str(&format!(" ORDER BY date DESC, {} LIMIT 1", rowid_expr("DESC")));
+    // Sort by the instant, not the raw text: mixed timezone offsets
+    // ("+05:00" vs "Z") order wrongly as strings.
+    sql.push_str(&format!(
+        " ORDER BY {} DESC, {} LIMIT 1",
+        datetime_expr("date"),
+        rowid_expr("DESC")
+    ));
     let mut query = sqlx::query(&sql);
     for v in &values {
         query = query.bind(v);
@@ -1815,9 +1899,10 @@ where
         cols.push("row_hash".to_string());
     }
     let rows = sqlx::query(&format!(
-        "SELECT {} FROM register_{} ORDER BY date DESC, {}",
+        "SELECT {} FROM register_{} ORDER BY {} DESC, {}",
         select_list(&cols),
         register.name,
+        datetime_expr("date"),
         rowid_expr("DESC")
     ))
     .fetch_all(executor)
