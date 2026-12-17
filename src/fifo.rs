@@ -195,7 +195,11 @@ where
 /// The COGS report: every recorded sale with its revenue, FIFO cost
 /// and profit, plus totals. Newest first.
 pub async fn cogs_report(pool: &crate::db::AnyPool) -> Result<JsonValue, ApiError> {
-    let rows = sqlx::query(&format!("SELECT * FROM _cogs ORDER BY date DESC, {}", crate::db::rowid_expr("DESC")))
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM _cogs ORDER BY {} DESC, {}",
+        crate::db::datetime_expr("date"),
+        crate::db::rowid_expr("DESC")
+    ))
         .fetch_all(pool)
         .await?;
     let mut out = vec![];

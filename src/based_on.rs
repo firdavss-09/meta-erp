@@ -293,7 +293,13 @@ pub async fn batches_report(
             return Err(ApiError::bad_request("?days= must not be negative"));
         }
         let cutoff = chrono::Utc::now().date_naive() + chrono::Duration::days(days);
-        clauses.push(format!("expiry_date IS NOT NULL AND expiry_date <= ${}", values.len() + 1));
+        // Compare the calendar-day prefix: an expiry stored with a time
+        // part ("2026-12-31T00:00:00Z") must not fall outside the cutoff
+        // day ("2026-12-31" < "2026-12-31T00:00:00Z").
+        clauses.push(format!(
+            "expiry_date IS NOT NULL AND substr(expiry_date, 1, 10) <= ${}",
+            values.len() + 1
+        ));
         values.push(cutoff.format("%Y-%m-%d").to_string());
     }
     if !clauses.is_empty() {

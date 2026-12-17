@@ -315,10 +315,11 @@ fn login_html(lang: &str, error: Option<&str>) -> String {
     // v1.0, block 3 (i18n): the login strings follow the `lang` cookie.
     let t = |key: &str| crate::i18n::t(lang, key);
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Login — meta-erp</title>\
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{}</title>\
          <link rel=\"stylesheet\" href=\"/static/app.css\"></head>\
          <body style=\"display: flex; align-items: center; justify-content: center; min-height: 100vh;\">\
+         {}\
          <div class=\"card\" style=\"width: 100%; max-width: 360px;\">\
          <h1 style=\"font-size: 20px; font-weight: 700; margin: 0 0 4px;\">meta-erp</h1>\
          <p class=\"small muted\" style=\"margin: 0 0 20px;\">{}</p>\
@@ -332,11 +333,40 @@ fn login_html(lang: &str, error: Option<&str>) -> String {
          <input type=\"text\" name=\"totp_code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" placeholder=\"123456\"></label>\
          <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">{}</button></div>\
          </form></div></body></html>",
+        crate::i18n::lang_attr(lang),
+        crate::ui::esc(&t("auth.login_title")),
+        lang_switcher_html(lang),
         crate::ui::esc(&t("login.subtitle")),
         crate::ui::esc(&t("login.username")),
         crate::ui::esc(&t("login.password")),
         crate::ui::esc(&t("login.totp")),
         crate::ui::esc(&t("login.submit")),
+    )
+}
+
+/// A compact language switcher for the standalone auth pages (login,
+/// change-password): sets the `lang` cookie and reloads the page, so
+/// the language can be chosen before signing in too.
+fn lang_switcher_html(lang: &str) -> String {
+    let label = crate::ui::esc(&crate::i18n::t(lang, "common.language"));
+    let mut opts = String::new();
+    for code in crate::i18n::SUPPORTED_LANGS {
+        let name = match code {
+            "uz-latn" => "O'zbekcha",
+            "uz-cyrl" => "Ўзбекча",
+            "ru" => "Русский",
+            _ => "English",
+        };
+        let sel = if code == lang { " selected" } else { "" };
+        opts.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            code, sel, name
+        ));
+    }
+    format!(
+        "<div style=\"position: fixed; top: 12px; right: 12px;\"><select id=\"lang-select\" class=\"lang-select\" title=\"{label}\" onchange=\"document.cookie='lang='+encodeURIComponent(this.value)+'; Path=/; Max-Age=31536000; SameSite=Lax'; window.location.reload();\">{opts}</select></div>",
+        label = label,
+        opts = opts,
     )
 }
 
@@ -396,9 +426,10 @@ pub async fn login_form(
                 if !ok {
                     return (
                         StatusCode::UNAUTHORIZED,
-                        Html(login_html(lang, Some(
-                            "Two-factor code required or invalid.",
-                        ))),
+                        Html(login_html(
+                            lang,
+                            Some(&crate::i18n::t(lang, "auth.totp_required")),
+                        )),
                     )
                         .into_response();
                 }
@@ -411,7 +442,10 @@ pub async fn login_form(
         }
         Ok(None) => (
             StatusCode::UNAUTHORIZED,
-            Html(login_html(lang, Some("Invalid username or password."))),
+            Html(login_html(
+                lang,
+                Some(&crate::i18n::t(lang, "auth.invalid_credentials")),
+            )),
         )
             .into_response(),
         Err(e) => (
@@ -541,24 +575,30 @@ const MIN_PASSWORD_LEN: usize = 8;
 /// lets a LIMITED session open this page (and nothing else); the
 /// form POSTs JSON to /api/change-password and sends the user back
 /// to /login on success, where they sign in with the new password.
-pub async fn change_password_page() -> Html<String> {
+pub async fn change_password_page(headers: HeaderMap) -> Html<String> {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    let t = |key: &str| crate::i18n::t(lang, key);
+    let change_failed =
+        serde_json::to_string(&t("auth.change_failed")).unwrap_or_else(|_| "\"\"".to_string());
     Html(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Change password — meta-erp</title>\
+        "<!DOCTYPE html><html lang=\"__LANG__\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>__TITLE__</title>\
          <link rel=\"stylesheet\" href=\"/static/app.css\"></head>\
          <body style=\"display: flex; align-items: center; justify-content: center; min-height: 100vh;\">\
+         __LANGSW__\
          <div class=\"card\" style=\"width: 100%; max-width: 360px;\">\
-         <h1 style=\"font-size: 20px; font-weight: 700; margin: 0 0 4px;\">Change your password</h1>\
-         <p class=\"small muted\" style=\"margin: 0 0 20px;\">Your administrator requires a new password before you can continue. At least 8 characters.</p>\
+         <h1 style=\"font-size: 20px; font-weight: 700; margin: 0 0 4px;\">__HEADING__</h1>\
+         <p class=\"small muted\" style=\"margin: 0 0 20px;\">__SUB__</p>\
          <p class=\"alert alert-error\" id=\"err\" style=\"display: none;\"></p>\
          <form id=\"pw-form\">\
-         <label class=\"field\"><span>Current password</span>\
+         <label class=\"field\"><span>__CURRENT__</span>\
          <input type=\"password\" name=\"old_password\" autofocus required></label>\
-         <label class=\"field\" style=\"margin-top: 12px;\"><span>New password</span>\
+         <label class=\"field\" style=\"margin-top: 12px;\"><span>__NEW__</span>\
          <input type=\"password\" name=\"new_password\" required></label>\
-         <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">Change password</button></div>\
+         <div class=\"form-actions\"><button class=\"btn btn-primary\" style=\"width: 100%; justify-content: center;\">__BTN__</button></div>\
          </form>\
          <script>\
+         var CHANGE_FAILED = __CHANGE_FAILED__;\
          document.getElementById('pw-form').addEventListener('submit', async (e) => {\
            e.preventDefault();\
            const f = new FormData(e.target);\
@@ -566,10 +606,18 @@ pub async fn change_password_page() -> Html<String> {
              body: JSON.stringify({ old_password: f.get('old_password'), new_password: f.get('new_password') }) });\
            if (r.ok) { window.location = '/login'; }\
            else { const d = await r.json().catch(() => ({})); const el = document.getElementById('err');\
-             el.textContent = d.error || 'Change failed.'; el.style.display = 'block'; }\
+             el.textContent = d.error || CHANGE_FAILED; el.style.display = 'block'; }\
          });\
          </script></div></body></html>"
-            .to_string(),
+            .replace("__LANG__", crate::i18n::lang_attr(lang))
+            .replace("__LANGSW__", &lang_switcher_html(lang))
+            .replace("__TITLE__", &crate::ui::esc(&t("auth.change_password_title")))
+            .replace("__HEADING__", &crate::ui::esc(&t("auth.change_password_heading")))
+            .replace("__SUB__", &crate::ui::esc(&t("auth.change_password_sub")))
+            .replace("__CURRENT__", &crate::ui::esc(&t("auth.current_password")))
+            .replace("__NEW__", &crate::ui::esc(&t("auth.new_password")))
+            .replace("__BTN__", &crate::ui::esc(&t("auth.change_password_btn")))
+            .replace("__CHANGE_FAILED__", &change_failed),
     )
 }
 
@@ -806,6 +854,23 @@ pub async fn twofa_disable(
 // authenticated and authorized.
 // ---------------------------------------------------------------------------
 
+/// The permission a declarative report needs: `read` / `update` on the
+/// entity the report reads from. A `<document>.lines` source maps to
+/// the parent document (roles grant permissions on the document, not
+/// on its tabular section). Unknown report -> None (the handler 404s).
+fn report_permission(
+    schema: &Schema,
+    name: &str,
+    action: &str,
+) -> Option<(String, String)> {
+    let report = crate::metadata::find_report(schema, name)?;
+    let entity = report
+        .source
+        .strip_suffix(".lines")
+        .unwrap_or(report.source.as_str());
+    Some((entity.to_string(), action.to_string()))
+}
+
 /// Which (entity, action) does this route need? None = "any logged-in
 /// user" (e.g. /api/schema, the dashboard). The caller also handles
 /// the public paths (/health, /login, /api/login, /logout) and `/`.
@@ -849,6 +914,13 @@ fn required_permission(
                 "update".to_string()
             },
         )),
+        // v1.0 bugfix: the 1C import creates products, clients and
+        // goods_receipt documents. It used to fall through to
+        // `_ => None` ("any logged-in user"); it now needs the same
+        // create permission the import performs (products:create).
+        ["api", "import", "1c"] if *method == Method::POST => {
+            Some(("products".to_string(), "create".to_string()))
+        }
         ["api", "reports", "stock"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
         }
@@ -871,12 +943,42 @@ fn required_permission(
         ["api", "reports", "cogs", "export.csv"] => {
             crate::metadata::stock_register(schema).map(|r| (r.name, "read".to_string()))
         }
-        ["api", "reports", "custom", _, "export.csv"] => None,
+        ["api", "reports", "custom", name, "export.csv"] => {
+            report_permission(schema, name, "read")
+        }
         ["api", entity, "export.csv"] if *method == Method::GET => {
             Some((entity.to_string(), "read".to_string()))
         }
-        ["api", "reports", "custom", _] => None,
-        ["ui", "reports", "custom", _] => None,
+        // v1.0 bugfix: a declarative report reads its `source` entity, so
+        // it needs the same `read` permission on that entity — these
+        // arms used to return None ("any logged-in user").
+        ["api", "reports", "custom", name] => {
+            report_permission(schema, name, "read")
+        }
+        ["ui", "reports", "custom", name] => {
+            report_permission(schema, name, "read")
+        }
+        // v1.0 bugfix: the report designer had no arms at all and fell
+        // through to `_ => None` ("any logged-in user"). Reading a
+        // designer report needs `read` on its source entity; saving or
+        // deleting a variant needs `update` on it.
+        ["api", "reports", "designer", name] if *method == Method::GET => {
+            report_permission(schema, name, "read")
+        }
+        ["api", "reports", "designer", name, "variants"] if *method == Method::GET => {
+            report_permission(schema, name, "read")
+        }
+        ["api", "reports", "designer", name, "variants"] => {
+            report_permission(schema, name, "update")
+        }
+        ["api", "reports", "designer", name, "variants", _]
+            if *method == Method::DELETE =>
+        {
+            report_permission(schema, name, "update")
+        }
+        ["ui", "reports", "designer", name] => {
+            report_permission(schema, name, "read")
+        }
         // Step 9.2 + 9.3: system endpoints — any logged-in user may
         // re-post from a date or verify the hash chain (they change
         // nothing without the underlying post/unpost permissions).
@@ -1018,7 +1120,7 @@ fn required_permission(
     }
 }
 
-fn auth_required(path: &str) -> Response {
+fn auth_required(path: &str, lang: &str) -> Response {
     if path.starts_with("/api/") {
         (
             StatusCode::UNAUTHORIZED,
@@ -1028,16 +1130,13 @@ fn auth_required(path: &str) -> Response {
     } else {
         (
             StatusCode::UNAUTHORIZED,
-            Html(
-                "<p class=\"p-4 text-sm\">Session expired. Please <a class=\"text-blue-600 underline\" href=\"/login\">log in</a>.</p>"
-                    .to_string(),
-            ),
+            Html(crate::i18n::t(lang, "auth.session_expired")),
         )
             .into_response()
     }
 }
 
-fn forbidden(path: &str) -> Response {
+fn forbidden(path: &str, lang: &str) -> Response {
     if path.starts_with("/api/") {
         (
             StatusCode::FORBIDDEN,
@@ -1047,10 +1146,10 @@ fn forbidden(path: &str) -> Response {
     } else {
         (
             StatusCode::FORBIDDEN,
-            Html(
-                "<div class=\"bg-red-100 border border-red-400 text-red-800 px-4 py-3 rounded\">Forbidden: your role cannot do that.</div>"
-                    .to_string(),
-            ),
+            Html(format!(
+                "<div class=\"bg-red-100 border border-red-400 text-red-800 px-4 py-3 rounded\">{}</div>",
+                crate::ui::esc(&crate::i18n::t(lang, "auth.forbidden"))
+            )),
         )
             .into_response()
     }
@@ -1063,6 +1162,7 @@ pub async fn auth_middleware(
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
+    let lang = crate::i18n::lang_from_headers(req.headers());
 
     // Public paths: health, the login form + its submit, the API login,
     // and logout. They need no session. /static/* is public too: the
@@ -1119,7 +1219,7 @@ pub async fn auth_middleware(
     }
 
     let Some(session) = session else {
-        return auth_required(&path);
+        return auth_required(&path, lang);
     };
     // v1.0, block 2: a LIMITED session (must_change_password) may
     // only change its password, open the change-password page, or
@@ -1141,10 +1241,10 @@ pub async fn auth_middleware(
             }
             return (
                 StatusCode::UNAUTHORIZED,
-                Html(
-                    "<p class=\"p-4 text-sm\">You must change your password first. Please <a class=\"text-blue-600 underline\" href=\"/ui/change-password\">change your password</a>.</p>"
-                        .to_string(),
-                ),
+                Html(format!(
+                    "<p class=\"p-4 text-sm\">{}</p>",
+                    crate::i18n::t(lang, "auth.must_change")
+                )),
             )
                 .into_response();
         }
@@ -1152,7 +1252,7 @@ pub async fn auth_middleware(
     let auth = Auth::User(session);
     if let Some((entity, action)) = required_permission(&state.schema_snapshot(), &path, &method) {
         if !auth.can(&state.schema_snapshot(), &entity, &action) {
-            return forbidden(&path);
+            return forbidden(&path, lang);
         }
     }
     req.extensions_mut().insert(auth);

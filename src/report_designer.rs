@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Html,
     Json,
 };
@@ -447,21 +447,23 @@ fn filters_query(filters_applied: &serde_json::Map<String, JsonValue>) -> String
     parts.join("&")
 }
 
-fn err_html(message: &str) -> Html<String> {
+fn err_html(lang: &str, message: &str) -> Html<String> {
     Html(format!(
-        "<div class=\"error-box alert alert-error\">Error: {}</div>",
-        esc(message)
+        "<div class=\"error-box alert alert-error\">{}</div>",
+        crate::i18n::t(lang, "common.error_prefix").replace("{msg}", &esc(message))
     ))
 }
 
 pub async fn designer_page(
     State(state): State<ApiState>,
     Path(name): Path<String>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
-    match designer_page_inner(&state, &name, &params).await {
+    let lang = crate::i18n::lang_from_headers(&headers);
+    match designer_page_inner(&state, &name, &params, lang).await {
         Ok(html) => Html(html),
-        Err(e) => err_html(&e.message),
+        Err(e) => err_html(lang, &e.message),
     }
 }
 
@@ -469,10 +471,12 @@ async fn designer_page_inner(
     state: &ApiState,
     name: &str,
     params: &HashMap<String, String>,
+    lang: &str,
 ) -> Result<String, ApiError> {
+    let t = |key: &str| crate::i18n::t(lang, key);
     let schema = state.schema_snapshot();
     let report = find_report(&schema, name)
-        .ok_or_else(|| ApiError::not_found(format!("report '{}' not found", name)))?;
+        .ok_or_else(|| ApiError::not_found(t("err.report_not_found").replace("{name}", name)))?;
     let title = if report.label.is_empty() {
         report.name.clone()
     } else {
@@ -508,15 +512,18 @@ async fn designer_page_inner(
     let variants = list_variants_inner(&state.pool, name).await.unwrap_or_default();
 
     let mut s = format!(
-        "<h1 class=\"page-title\">{} — Report designer</h1><p class=\"page-sub\">Filters, pivot table and chart for the \"{}\" report.</p>",
-        esc(&title),
-        esc(&report.name)
+        "<h1 class=\"page-title\">{}</h1><p class=\"page-sub\">{}</p>",
+        esc(&t("designer.title").replace("{title}", &title)),
+        esc(&t("designer.sub").replace("{name}", &report.name))
     );
 
     // Filter form: one input per report.filters column, submitting
     // with hx-get back to this page URL.
     if !report.filters.is_empty() {
-        s.push_str("<div class=\"card\" style=\"margin-bottom: 20px;\"><div class=\"chart-title\">Filters</div>");
+        s.push_str(&format!(
+            "<div class=\"card\" style=\"margin-bottom: 20px;\"><div class=\"chart-title\">{}</div>",
+            esc(&t("designer.filters"))
+        ));
         s.push_str(&format!(
             "<form hx-get=\"/ui/reports/designer/{}\" hx-target=\"#content\" hx-swap=\"innerHTML\">",
             esc(name)
@@ -536,13 +543,15 @@ async fn designer_page_inner(
         }
         s.push_str("</div><div class=\"form-actions\">");
         s.push_str(&format!(
-            "<button class=\"btn btn-primary\" type=\"submit\">{} Apply filters</button>",
-            icon("search")
+            "<button class=\"btn btn-primary\" type=\"submit\">{} {}</button>",
+            icon("search"),
+            esc(&t("designer.apply_filters"))
         ));
         if !filters_applied.is_empty() {
             s.push_str(&format!(
-                "<a class=\"btn\" href=\"#\" hx-get=\"/ui/reports/designer/{}\" hx-target=\"#content\">Clear filters</a>",
-                esc(name)
+                "<a class=\"btn\" href=\"#\" hx-get=\"/ui/reports/designer/{}\" hx-target=\"#content\">{}</a>",
+                esc(name),
+                esc(&t("designer.clear_filters"))
             ));
         }
         s.push_str("</div></form></div>");
@@ -550,9 +559,15 @@ async fn designer_page_inner(
 
     // Saved variants: links that apply their filters + a form to save
     // the current filters as a new variant.
-    s.push_str("<div class=\"card\" style=\"margin-bottom: 20px;\"><div class=\"chart-title\">Saved variants</div>");
+    s.push_str(&format!(
+        "<div class=\"card\" style=\"margin-bottom: 20px;\"><div class=\"chart-title\">{}</div>",
+        esc(&t("designer.saved_variants"))
+    ));
     if variants.is_empty() {
-        s.push_str("<p class=\"small muted\">No saved variants yet — apply filters above and save them here.</p>");
+        s.push_str(&format!(
+            "<p class=\"small muted\">{}</p>",
+            esc(&t("designer.no_variants"))
+        ));
     } else {
         s.push_str("<div class=\"toolbar\" style=\"flex-wrap: wrap;\">");
         for v in &variants {
@@ -572,10 +587,11 @@ async fn designer_page_inner(
             s.push_str(&format!(
                 "<span class=\"badge\" style=\"display: inline-flex; gap: 6px; align-items: center;\">\
                  <a href=\"#\" hx-get=\"{}\" hx-target=\"#content\">{}</a>\
-                 <a href=\"#\" title=\"Delete variant\" onclick=\"return metaDeleteVariant('{}', '{}');\" style=\"color: var(--muted);\">&#10005;</a>\
+                 <a href=\"#\" title=\"{}\" onclick=\"return metaDeleteVariant('{}', '{}');\" style=\"color: var(--muted);\">&#10005;</a>\
                  </span>",
                 esc(&href),
                 esc(vname),
+                esc(&t("designer.delete_variant")),
                 esc(name),
                 esc(vid)
             ));
@@ -584,14 +600,20 @@ async fn designer_page_inner(
     }
     s.push_str(&format!(
         "<div style=\"display: flex; gap: 8px; align-items: center; flex-wrap: wrap;\">\
-         <input type=\"text\" id=\"variant-name\" placeholder=\"Variant name\" autocomplete=\"off\" style=\"max-width: 220px;\">\
-         <button class=\"btn btn-sm\" type=\"button\" onclick=\"metaSaveVariant('{}');\">{} Save current filters</button>\
+         <input type=\"text\" id=\"variant-name\" placeholder=\"{}\" autocomplete=\"off\" style=\"max-width: 220px;\">\
+         <button class=\"btn btn-sm\" type=\"button\" onclick=\"metaSaveVariant('{}');\">{} {}</button>\
          <span id=\"variant-status\" class=\"small muted\"></span>\
          </div>",
+        esc(&t("designer.variant_name")),
         esc(name),
-        icon("plus")
+        icon("plus"),
+        esc(&t("designer.save_filters"))
     ));
     let page_url_js = serde_json::to_string(&page_url).unwrap_or_else(|_| "\"\"".to_string());
+    let js_name_required = serde_json::to_string(&t("designer.name_required")).unwrap_or_default();
+    let js_error_prefix = serde_json::to_string(&t("common.error_prefix")).unwrap_or_default();
+    let js_could_not_save = serde_json::to_string(&t("designer.could_not_save")).unwrap_or_default();
+    let js_save_network = serde_json::to_string(&t("designer.save_network")).unwrap_or_default();
     s.push_str(&format!(
         "<script>\
          var metaDesignerPage = {};\
@@ -599,7 +621,7 @@ async fn designer_page_inner(
            var nameEl = document.getElementById('variant-name');\
            var status = document.getElementById('variant-status');\
            var name = nameEl ? nameEl.value.trim() : '';\
-           if (!name) {{ if (status) status.textContent = 'Enter a variant name first.'; return; }}\
+           if (!name) {{ if (status) status.textContent = {}; return; }}\
            var filters = {{}};\
            document.querySelectorAll('#content form input[name^=\"filter_\"]').forEach(function (el) {{\
              if (el.value) filters[el.name.slice(7)] = el.value;\
@@ -608,10 +630,10 @@ async fn designer_page_inner(
              method: 'POST', headers: {{ 'Content-Type': 'application/json' }},\
              body: JSON.stringify({{ name: name, filters: filters }})\
            }}).then(function (r) {{ return r.json().then(function (d) {{ return {{ ok: r.ok, d: d }}; }}); }}).then(function (res) {{\
-             if (!res.ok) {{ if (status) status.textContent = 'Error: ' + (res.d.error || 'could not save'); return; }}\
+             if (!res.ok) {{ if (status) status.textContent = {}.replace('{{msg}}', (res.d.error || {})); return; }}\
              if (window.htmx) htmx.ajax('GET', metaDesignerPage, {{ target: '#content', swap: 'innerHTML' }});\
              else window.location.reload();\
-           }}).catch(function () {{ if (status) status.textContent = 'Save failed (network error).'; }});\
+           }}).catch(function () {{ if (status) status.textContent = {}; }});\
          }};\
          window.metaDeleteVariant = function (report, id) {{\
            fetch('/api/reports/designer/' + encodeURIComponent(report) + '/variants/' + encodeURIComponent(id), {{ method: 'DELETE' }})\
@@ -622,7 +644,11 @@ async fn designer_page_inner(
            return false;\
          }};\
          </script>",
-        page_url_js
+        page_url_js,
+        js_name_required,
+        js_error_prefix,
+        js_could_not_save,
+        js_save_network
     ));
     s.push_str("</div>");
 
@@ -631,21 +657,24 @@ async fn designer_page_inner(
     // dark mode).
     if let Some(chart_def) = &report.chart {
         let kind_label = match chart_def.kind {
-            ChartKind::Line => "Line chart",
-            ChartKind::Pie => "Pie chart (rendered as bars)",
-            ChartKind::Bar => "Bar chart",
+            ChartKind::Line => t("designer.chart.line"),
+            ChartKind::Pie => t("designer.chart.pie"),
+            ChartKind::Bar => t("designer.chart.bar"),
         };
         s.push_str(&format!(
-            "<div class=\"card\" style=\"margin-bottom: 20px;\"><div class=\"chart-title\">{} — {}</div><div class=\"chart-sub\">{} by {}.</div><div class=\"chart-box\" id=\"chart-designer-{}\"></div></div>",
+            "<div class=\"card\" style=\"margin-bottom: 20px;\"><div class=\"chart-title\">{} — {}</div><div class=\"chart-sub\">{}</div><div class=\"chart-box\" id=\"chart-designer-{}\"></div></div>",
             esc(&title),
-            kind_label,
-            esc(&chart_def.y),
-            esc(&chart_def.x),
+            esc(&kind_label),
+            esc(&t("designer.chart_sub")
+                .replace("{y}", &chart_def.y)
+                .replace("{x}", &chart_def.x)),
             esc(name)
         ));
         let chart_id = format!("chart-designer-{}", name);
         let api_url_js = serde_json::to_string(&api_url).unwrap_or_else(|_| "\"\"".to_string());
         let is_line = chart_def.kind == ChartKind::Line;
+        let js_no_match = serde_json::to_string(&t("designer.no_match")).unwrap_or_default();
+        let js_value = serde_json::to_string(&t("designer.value")).unwrap_or_default();
         s.push_str(&format!(
             "<script>\
              (function () {{\
@@ -655,12 +684,12 @@ async fn designer_page_inner(
                fetch({}).then(function (r) {{ return r.json(); }}).then(function (d) {{\
                  var labels = (d.chart && d.chart.labels) || [];\
                  var vals = (d.chart && d.chart.values || []).map(function (v) {{ return Number(v) || 0; }});\
-                 if (!labels.length) {{ box.innerHTML = '<p class=\"small muted\">No rows match the current filters.</p>'; return; }}\
+                 if (!labels.length) {{ box.innerHTML = '<p class=\"small muted\">' + {} + '</p>'; return; }}\
                  var dark = document.documentElement.getAttribute('data-theme') === 'dark';\
                  var grid = dark ? '#27272a' : '#e2e8f0';\
                  var txt = dark ? '#a1a1aa' : '#64748b';\
                  var blue = '#2563eb';\
-                 var series = {{ label: 'Value', fill: blue, stroke: blue, points: {{ show: false }} }};\
+                 var series = {{ label: {}, fill: blue, stroke: blue, points: {{ show: false }} }};\
                  if (!{}) {{ series.paths = uPlot.paths.bars({{ size: [0.55] }}); }}\
                  var u = new uPlot({{\
                    width: box.clientWidth || 480, height: 220,\
@@ -672,7 +701,7 @@ async fn designer_page_inner(
                }});\
              }})();\
              </script>",
-            chart_id, api_url_js, is_line
+            chart_id, api_url_js, js_no_match, js_value, is_line
         ));
     }
 
@@ -720,19 +749,30 @@ async fn designer_page_inner(
                 None => "<span class=\"num\">0</span>".to_string(),
             }
         };
-        s.push_str("<h3>Pivot table</h3><div class=\"search-scope\">");
+        s.push_str(&format!(
+            "<h3>{}</h3><div class=\"search-scope\">",
+            esc(&t("designer.pivot"))
+        ));
         s.push_str("<div class=\"table-wrap\"><table class=\"tbl\"><thead><tr>");
         for col in &report.pivot_rows {
             s.push_str(&format!("<th>{}</th>", esc(col)));
         }
         for ck in &p_cols {
             let label = ck.join(" / ");
+            let header = if label.is_empty() {
+                t("common.total")
+            } else {
+                label.clone()
+            };
             s.push_str(&format!(
                 "<th class=\"num\">{}</th>",
-                esc(if label.is_empty() { "Total" } else { &label })
+                esc(&header)
             ));
         }
-        s.push_str("<th class=\"num\">Total</th></tr></thead><tbody>");
+        s.push_str(&format!(
+            "<th class=\"num\">{}</th></tr></thead><tbody>",
+            esc(&t("common.total"))
+        ));
         for rk in &p_rows {
             s.push_str("<tr>");
             for v in rk {
@@ -751,7 +791,7 @@ async fn designer_page_inner(
         }
         s.push_str("</tbody><tfoot><tr>");
         for _ in &report.pivot_rows {
-            s.push_str("<td>Total</td>");
+            s.push_str(&format!("<td>{}</td>", esc(&t("common.total"))));
         }
         for ck in &p_cols {
             let ckey = ck.join("\u{1f}");
@@ -778,8 +818,11 @@ async fn designer_page_inner(
         .get("drill_column")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    s.push_str("<h3>All rows</h3><div class=\"search-scope\">");
-    s.push_str(&crate::ui::toolbar_html(Some(&format!(
+    s.push_str(&format!(
+        "<h3>{}</h3><div class=\"search-scope\">",
+        esc(&t("designer.all_rows"))
+    ));
+    s.push_str(&crate::ui::toolbar_html(lang, Some(&format!(
         "/api/reports/custom/{}/export.csv",
         name
     ))));
@@ -790,8 +833,9 @@ async fn designer_page_inner(
     s.push_str("</tr></thead><tbody>");
     if rows.is_empty() {
         s.push_str(&format!(
-            "<tr class=\"empty-row\"><td colspan=\"{}\">No rows yet</td></tr>",
-            columns.len().max(1)
+            "<tr class=\"empty-row\"><td colspan=\"{}\">{}</td></tr>",
+            columns.len().max(1),
+            esc(&t("table.no_rows"))
         ));
     }
     for row in &rows {

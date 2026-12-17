@@ -743,10 +743,25 @@ pub async fn run_job_now(
 // ---------------------------------------------------------------------------
 
 fn csv_escape(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    // CSV formula injection guard: a cell that starts with = + - @ (or a
+    // tab / carriage return) is executed as a formula by Excel / Calc
+    // when the export is opened. Prefix it with a single quote so the
+    // cell is text. Numbers are not strings here (csv_cell only calls
+    // this for JsonValue::String), so negative numbers stay intact.
+    let needs_guard = value
+        .chars()
+        .next()
+        .map(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+        .unwrap_or(false);
+    let guarded = if needs_guard {
+        format!("'{}", value)
     } else {
         value.to_string()
+    };
+    if guarded.contains(',') || guarded.contains('"') || guarded.contains('\n') || guarded.contains('\r') {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 

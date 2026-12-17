@@ -27,6 +27,11 @@
 // 0.30000000000000004 for the same numbers.
 let movements = [];
 let total = dec(0);
+// Running quantity planned per "product|warehouse" in THIS document: two
+// lines for the same product must be checked against what is left after
+// the earlier lines, not against the pre-posting balance twice (6 + 6
+// against stock 10 must not both pass and leave the stock at -2).
+let planned = #{};
 for item in doc.items {
     let factor = pkg_factor[item.product];
     if factor == () {
@@ -34,10 +39,21 @@ for item in doc.items {
     }
     let base_qty = dec(item.quantity) * dec(factor);
     let key = item.product + "|" + doc.warehouse;
-    let have = stock[key];
-    if have < base_qty {
-        throw `Omborda tovar yetarli emas: ${item.product} (mavjud: ${have}, kerak: ${base_qty})`;
+    let have = dec(0);
+    let raw_have = stock[key];
+    if raw_have != () {
+        have = dec(raw_have);
     }
+    let already = dec(0);
+    let raw_planned = planned[key];
+    if raw_planned != () {
+        already = dec(raw_planned);
+    }
+    let left = have - already;
+    if left < base_qty {
+        throw `Omborda tovar yetarli emas: ${item.product} (mavjud: ${left}, kerak: ${base_qty})`;
+    }
+    planned[key] = already + base_qty;
     let mv = #{ product: item.product, warehouse: doc.warehouse, quantity: -base_qty };
     if item.batch_no != () {
         mv["batch_no"] = item.batch_no;

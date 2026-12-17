@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     routing::{delete, get, post},
     Json, Router,
@@ -428,30 +428,31 @@ async fn main() -> anyhow::Result<()> {
         ))
         .with_state(state.clone());
 
-    // Step 8.4: the webhook worker (web mode only, only when the
-    // schema subscribes to at least one event).
-    if !state.schema_snapshot().webhooks.is_empty() {
-        tracing::info!(
-            "Webhooks: {} subscription(s) — outbox worker polling every 5 s",
-            state.schema_snapshot().webhooks.len()
-        );
-        outbox::spawn_outbox_worker(state.clone());
-    }
+    // Step 8.4: the webhook worker (web mode only). Always spawned: the
+    // schema can gain webhooks at runtime (Visual Configurator), and a
+    // worker that only started when the boot-time schema had webhooks
+    // would leave those events queued until a restart. With no pending
+    // rows each pass is one cheap SELECT.
+    tracing::info!(
+        "Webhooks: {} subscription(s) — outbox worker polling every 5 s",
+        state.schema_snapshot().webhooks.len()
+    );
+    outbox::spawn_outbox_worker(state.clone());
 
-    // Step 7.4: background jobs (web mode only).
-    if !state.schema_snapshot().jobs.is_empty() {
-        tracing::info!(
-            "Scheduled jobs: {}",
-            state
-                .schema_snapshot()
-                .jobs
-                .iter()
-                .map(|j| j.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        jobs::spawn_jobs(state);
-    }
+    // Step 7.4: background jobs (web mode only). One scheduler task
+    // reconciles against the live schema on every tick, so jobs added,
+    // edited or removed at runtime take effect without a restart.
+    tracing::info!(
+        "Scheduled jobs: {}",
+        state
+            .schema_snapshot()
+            .jobs
+            .iter()
+            .map(|j| j.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    jobs::spawn_jobs(state);
 
     let addr = format!(
         "0.0.0.0:{}",
@@ -476,6 +477,10 @@ async fn schema_handler(State(state): State<api::ApiState>) -> Json<serde_json::
     }))
 }
 
-async fn index_handler() -> Html<&'static str> {
-    Html(include_str!("../static/index.html"))
+async fn index_handler(headers: HeaderMap) -> Html<String> {
+    let lang = i18n::lang_from_headers(&headers);
+    Html(i18n::render_shell(
+        include_str!("../static/index.html"),
+        lang,
+    ))
 }

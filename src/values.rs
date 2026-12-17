@@ -105,6 +105,12 @@ pub fn coerce_fields(
     Ok(out)
 }
 pub fn coerce_str(field_type: FieldType, value: &str) -> Result<DynValue, String> {
+    coerce_str_lang("en", field_type, value)
+}
+
+/// Like `coerce_str`, with error messages in `lang` (used by the UI
+/// forms so a validation error follows the interface language).
+pub fn coerce_str_lang(lang: &str, field_type: FieldType, value: &str) -> Result<DynValue, String> {
     if value.is_empty() {
         return Ok(DynValue::Null);
     }
@@ -114,11 +120,15 @@ pub fn coerce_str(field_type: FieldType, value: &str) -> Result<DynValue, String
         FieldType::Number => value
             .parse::<Decimal>()
             .map(DynValue::Dec)
-            .map_err(|_| format!("'{}' is not a number", value)),
+            .map_err(|_| {
+                crate::i18n::t(lang, "err.not_number").replace("{value}", value)
+            }),
         FieldType::Integer => value
             .parse::<i64>()
             .map(DynValue::Int)
-            .map_err(|_| format!("'{}' is not an integer", value)),
+            .map_err(|_| {
+                crate::i18n::t(lang, "err.not_integer").replace("{value}", value)
+            }),
         FieldType::Boolean => Ok(DynValue::Bool(matches!(
             value,
             "on" | "true" | "1" | "yes"
@@ -131,6 +141,16 @@ pub fn coerce_str(field_type: FieldType, value: &str) -> Result<DynValue, String
 /// be one of the enum's values. `load_schema` already guarantees the
 /// enum exists, so a missing definition here is treated as "no check".
 pub fn validate_enum_fields(
+    schema: &Schema,
+    fields: &[FieldDef],
+    values: &[(String, DynValue)],
+) -> Result<(), String> {
+    validate_enum_fields_lang("en", schema, fields, values)
+}
+
+/// Like `validate_enum_fields`, with the error message in `lang`.
+pub fn validate_enum_fields_lang(
+    lang: &str,
     schema: &Schema,
     fields: &[FieldDef],
     values: &[(String, DynValue)],
@@ -152,13 +172,11 @@ pub fn validate_enum_fields(
             continue;
         };
         if !enum_def.values.iter().any(|v| v == value) {
-            return Err(format!(
-                "field '{}': value '{}' is not in enum {} ({})",
-                field.name,
-                value,
-                enum_def.name,
-                enum_def.values.join(", ")
-            ));
+            return Err(crate::i18n::t(lang, "err.enum_value")
+                .replace("{field}", &field.name)
+                .replace("{value}", value)
+                .replace("{enum}", &enum_def.name)
+                .replace("{values}", &enum_def.values.join(", ")));
         }
     }
     Ok(())

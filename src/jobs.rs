@@ -77,22 +77,56 @@ async fn record_run(
     Ok(())
 }
 
-/// Spawn one background task per job in the schema. Each task sleeps
-/// `interval_seconds`, runs the job, records it, and repeats.
-/// The first run happens after one interval, not at startup.
+/// Spawn the job scheduler (one task, web mode only). Every second it
+/// reconciles against the CURRENT schema snapshot, so jobs added,
+/// edited or removed by the Visual Configurator (or a hot-reloaded
+/// schema.yaml) take effect without a restart:
+///   - a new job starts its timer on first sighting (first run after
+///     one interval, not at startup);
+///   - a job whose interval / type / script changed is treated as a
+///     new job and starts its timer over;
+///   - a removed job simply stops being scheduled.
+/// Jobs run one at a time in this task; a long run delays the next
+/// tick, not the run itself.
 pub fn spawn_jobs(state: ApiState) {
-    for job in state.schema_snapshot().jobs.clone() {
-        let state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(job.interval_seconds))
-                    .await;
-                let (status, output) = run_job(&state, &job).await;
-                let first_line = output.lines().next().unwrap_or("");
-                tracing::info!("job '{}' finished: {} — {}", job.name, status, first_line);
+    tokio::spawn(async move {
+        // job name -> (signature of the definition, last run / first sighting)
+        let mut seen: HashMap<String, (String, std::time::Instant)> = HashMap::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let jobs = state.schema_snapshot().jobs.clone();
+            // Forget jobs that no longer exist in the schema.
+            seen.retain(|name, _| jobs.iter().any(|j| &j.name == name));
+            for job in jobs {
+                let sig = format!(
+                    "{:?}|{}|{}",
+                    job.job_type,
+                    job.interval_seconds,
+                    job.script.clone().unwrap_or_default()
+                );
+                let prev = seen.get(&job.name).cloned();
+                let now = std::time::Instant::now();
+                let due = match &prev {
+                    Some((old_sig, at)) => {
+                        old_sig == &sig
+                            && at.elapsed()
+                                >= std::time::Duration::from_secs(job.interval_seconds)
+                    }
+                    None => false,
+                };
+                if due {
+                    let (status, output) = run_job(&state, &job).await;
+                    let first_line = output.lines().next().unwrap_or("");
+                    tracing::info!("job '{}' finished: {} — {}", job.name, status, first_line);
+                    seen.insert(job.name.clone(), (sig, std::time::Instant::now()));
+                } else if prev.map(|(old_sig, _)| old_sig != sig).unwrap_or(true) {
+                    // First sighting, or the definition changed: start the
+                    // timer now (the first run happens after one interval).
+                    seen.insert(job.name.clone(), (sig, now));
+                }
             }
-        });
-    }
+        }
+    });
 }
 
 /// All jobs in the schema, each with its latest run (or null).
@@ -100,7 +134,8 @@ pub async fn list_jobs(state: &ApiState) -> Result<Vec<JsonValue>, ApiError> {
     let mut out = vec![];
     for job in &state.schema_snapshot().jobs {
         let last = sqlx::query(&format!(
-            "SELECT * FROM _job_runs WHERE job_name = $1 ORDER BY started_at DESC, {} LIMIT 1",
+            "SELECT * FROM _job_runs WHERE job_name = $1 ORDER BY {} DESC, {} LIMIT 1",
+            crate::db::datetime_expr("started_at"),
             crate::db::rowid_expr("DESC")
         ))
         .bind(&job.name)
@@ -121,7 +156,8 @@ pub async fn list_jobs(state: &ApiState) -> Result<Vec<JsonValue>, ApiError> {
 /// Recent runs across all jobs, newest first (for the UI Jobs page).
 pub async fn recent_runs(state: &ApiState, limit: i64) -> Result<Vec<JsonValue>, ApiError> {
     let rows = sqlx::query(&format!(
-        "SELECT * FROM _job_runs ORDER BY started_at DESC, {} LIMIT $1",
+        "SELECT * FROM _job_runs ORDER BY {} DESC, {} LIMIT $1",
+        crate::db::datetime_expr("started_at"),
         crate::db::rowid_expr("DESC")
     ))
     .bind(limit)
@@ -237,7 +273,10 @@ async fn run_script(state: &ApiState, job: &JobDef) -> Result<String, ApiError> 
             rhai::serde::to_dynamic(&items)
                 .map_err(|e| ApiError::internal(e.to_string()))?,
         );
-        let _: () = engine
+        // The script's last expression is ignored: `eval_with_scope::<Dynamic>`
+        // accepts any return value, so a job script ending in e.g.
+        // `items.len()` must not fail with "Output type incorrect".
+        let _: rhai::Dynamic = engine
             .eval_with_scope(&mut scope, &script)
             .map_err(|e| ApiError::bad_request(format!("job script error: {}", e)))?;
         let guard = logs

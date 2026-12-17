@@ -202,10 +202,15 @@ pub struct AccountDef {
 
 /// One outgoing webhook (step 8.4): every event with this name is
 /// POSTed to `url` as JSON by the background outbox worker.
+/// Optional `secret`: when set, the request carries
+/// `X-Meta-ERP-Signature: sha256=<hex HMAC-SHA256 of the body>` so the
+/// receiver can verify the call came from this server.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct WebhookDef {
     pub event: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 impl Schema {

@@ -1,25 +1,16 @@
 //! Step 9.2 + 9.3 — system endpoints: time-travel re-posting and
 //! the hash-chain integrity check. Both live under /api/system/*.
 
-use std::str::FromStr;
-
-use rust_decimal::Decimal;
 use serde_json::{json, Value as JsonValue};
 
 use crate::error::ApiError;
 use crate::metadata::Schema;
 
-/// A JSON number as its canonical decimal text: "1.0" -> "1",
-/// "0.30" -> "0.3". The ledger hashes are computed over this form,
-/// so a value that round-tripped through a REAL column still matches.
-fn canonical_number(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Number(n) => Decimal::from_str(&n.to_string())
-            .map(|d| d.normalize().to_string())
-            .unwrap_or_else(|_| n.to_string()),
-        other => other.to_string(),
-    }
-}
+// The ledger chain hashes decimal columns in their canonical text form
+// ("1.0" -> "1", "0.30" -> "0.3"). The same helper is used by the
+// insert-time hash and the unpost-time re-chain (db.rs), so verify
+// always agrees with both.
+use crate::db::canonical_number;
 
 /// Validate an `as_of` / `date` query parameter: a full RFC3339
 /// timestamp ("2026-12-05T10:00:00Z") or a plain date ("2026-12-05",
